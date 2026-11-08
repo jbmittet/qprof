@@ -11,7 +11,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, Borders, Cell, Clear, HighlightSpacing, List, ListItem, ListState, Paragraph,
-    Row as TuiRow, Scrollbar, ScrollbarOrientation, ScrollbarState, Table, Wrap,
+    Row as TuiRow, Scrollbar, ScrollbarOrientation, ScrollbarState, Table, TableState, Wrap,
 };
 
 const ACCENT: Color = Color::Cyan;
@@ -27,7 +27,29 @@ const SORT_POPUP_TITLE: &str =
 const SORT_POPUP_HINTS: &str =
     "Sort: ↑↓ · +/-/0-9 weight · Space pin · h hide · H all · L labels · W save · Esc";
 
-pub fn draw(f: &mut Frame, app: &mut App) {
+/// Presentation-only state that persists between frames: the scroll offsets
+/// ratatui keeps for each table. Owned by the event loop, not by `App`.
+#[derive(Debug, Default)]
+pub struct ViewState {
+    q_table: TableState,
+    s_table: TableState,
+    v_table: TableState,
+}
+
+/// Values the renderer had to fit to the actual screen. `App::apply_clamped`
+/// adopts them so the next key press starts from what is visible (e.g. the
+/// first `↑` after over-scrolling a detail moves immediately).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Clamped {
+    /// First scrollable Queries column actually shown.
+    pub q_col_offset: Option<usize>,
+    /// Scroll offset of the open detail popup.
+    pub detail_scroll: Option<u16>,
+}
+
+/// Draw one frame. Reads `app` only; layout feedback is returned.
+pub fn draw(f: &mut Frame, app: &App, view: &mut ViewState) -> Clamped {
+    let mut clamped = Clamped::default();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -39,17 +61,18 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
     draw_header(f, app, chunks[0]);
     match app.tab {
-        Tab::Queries => draw_queries(f, app, chunks[1]),
-        Tab::Sessions => draw_sessions(f, app, chunks[1]),
-        Tab::Views => draw_views(f, app, chunks[1]),
+        Tab::Queries => {
+            clamped.q_col_offset = Some(draw_queries(f, app, &mut view.q_table, chunks[1]));
+        }
+        Tab::Sessions => draw_sessions(f, app, &mut view.s_table, chunks[1]),
+        Tab::Views => draw_views(f, app, &mut view.v_table, chunks[1]),
     }
     draw_footer(f, app, chunks[2]);
 
-    if let Some(mut popup) = app.popup.clone() {
-        draw_popup(f, app, &mut popup);
-        // The detail view clamps its scroll offset to the wrapped line count.
-        app.popup = Some(popup);
+    if let Some(popup) = &app.popup {
+        clamped.detail_scroll = draw_popup(f, app, popup);
     }
+    clamped
 }
 
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
@@ -443,7 +466,8 @@ fn stable_query_width(
         .max(column_width(SortColumn::Query, labels, sort))
 }
 
-fn draw_queries(f: &mut Frame, app: &mut App, area: Rect) {
+/// Returns the width-clamped first scrollable column.
+fn draw_queries(f: &mut Frame, app: &App, state: &mut TableState, area: Rect) -> usize {
     let sort = app.sort;
     let header = |label: &str, col: SortColumn, alignment: Alignment| -> Cell<'static> {
         let sorted = sort.column == col;
@@ -486,9 +510,6 @@ fn draw_queries(f: &mut Frame, app: &mut App, area: Rect) {
         labels,
         sort.column,
     );
-    // Store the width-clamped offset so repeated `→`/`←` start from what is
-    // actually on screen after a resize.
-    app.q_col_offset = start;
 
     let mut rendered = Vec::with_capacity(1 + sticky.len() + (end - start));
     rendered.push(SortColumn::Query);
@@ -577,12 +598,12 @@ fn draw_queries(f: &mut Frame, app: &mut App, area: Rect) {
         )
         .highlight_symbol(HIGHLIGHT_SYMBOL);
 
-    app.q_table.select(if app.rows.is_empty() {
+    state.select(if app.rows.is_empty() {
         None
     } else {
         Some(app.q_selected)
     });
-    f.render_stateful_widget(table, area, &mut app.q_table);
+    f.render_stateful_widget(table, area, state);
 
     // The table has no vertical borders of its own, so paint a divider into
     // the middle of each inter-column gap. Doing it after the render keeps the
@@ -593,7 +614,7 @@ fn draw_queries(f: &mut Frame, app: &mut App, area: Rect) {
     let visible_rows = app
         .rows
         .len()
-        .saturating_sub(app.q_table.offset())
+        .saturating_sub(state.offset())
         .min(body_height as usize) as u16;
     draw_column_separators(f, area, &col_widths, visible_rows);
 
@@ -605,6 +626,7 @@ fn draw_queries(f: &mut Frame, app: &mut App, area: Rect) {
         };
         overlay_message(f, area, msg);
     }
+    start
 }
 
 /// Paint the column grid: a muted vertical rule in the middle of each
@@ -654,7 +676,7 @@ fn grid_cell(buf: &mut ratatui::buffer::Buffer, x: u16, y: u16, symbol: &str) {
     cell.set_style(Style::default().fg(MUTED).remove_modifier(Modifier::BOLD));
 }
 
-fn draw_sessions(f: &mut Frame, app: &mut App, area: Rect) {
+fn draw_sessions(f: &mut Frame, app: &App, state: &mut TableState, area: Rect) {
     let head = TuiRow::new(vec![
         Cell::from("PID"),
         Cell::from("User"),
@@ -721,19 +743,19 @@ fn draw_sessions(f: &mut Frame, app: &mut App, area: Rect) {
         )
         .highlight_symbol("▸ ");
 
-    app.s_table.select(if app.sessions.is_empty() {
+    state.select(if app.sessions.is_empty() {
         None
     } else {
         Some(app.s_selected)
     });
-    f.render_stateful_widget(table, area, &mut app.s_table);
+    f.render_stateful_widget(table, area, state);
 
     if app.sessions.is_empty() {
         overlay_message(f, area, "No sessions returned. Press r to refresh.");
     }
 }
 
-fn draw_views(f: &mut Frame, app: &mut App, area: Rect) {
+fn draw_views(f: &mut Frame, app: &App, state: &mut TableState, area: Rect) {
     let head = TuiRow::new(vec![
         Cell::from("Name"),
         Cell::from("Engine"),
@@ -795,12 +817,12 @@ fn draw_views(f: &mut Frame, app: &mut App, area: Rect) {
         )
         .highlight_symbol("▸ ");
 
-    app.v_table.select(if app.views.is_empty() {
+    state.select(if app.views.is_empty() {
         None
     } else {
         Some(app.v_selected)
     });
-    f.render_stateful_widget(table, area, &mut app.v_table);
+    f.render_stateful_widget(table, area, state);
 
     if app.views.is_empty() {
         overlay_message(
@@ -954,7 +976,8 @@ fn weight_style(column: SortColumn, weight: i32) -> Style {
     }
 }
 
-fn draw_popup(f: &mut Frame, app: &App, popup: &mut Popup) {
+/// Returns the clamped scroll offset when the popup is a detail.
+fn draw_popup(f: &mut Frame, app: &App, popup: &Popup) -> Option<u16> {
     match popup {
         Popup::Help { scroll } => {
             let area = centered(
@@ -1361,10 +1384,10 @@ fn draw_popup(f: &mut Frame, app: &App, popup: &mut Popup) {
             };
             let total_lines = paragraph.line_count(content_area.width);
             let max_scroll = total_lines.saturating_sub(inner.height as usize) as u16;
-            *scroll = (*scroll).min(max_scroll);
+            let scroll = (*scroll).min(max_scroll);
 
             let percent = if max_scroll > 0 {
-                let pct = ((*scroll as f64 / max_scroll as f64) * 100.0).round() as u32;
+                let pct = ((scroll as f64 / max_scroll as f64) * 100.0).round() as u32;
                 format!("{pct}% · ")
             } else {
                 String::new()
@@ -1384,7 +1407,7 @@ fn draw_popup(f: &mut Frame, app: &App, popup: &mut Popup) {
                 .title(format!(" {title} "))
                 .title_bottom(Line::from(Span::styled(hint, Style::default().fg(MUTED))));
             f.render_widget(block, area);
-            f.render_widget(paragraph.scroll((*scroll, 0)), content_area);
+            f.render_widget(paragraph.scroll((scroll, 0)), content_area);
 
             if needs_scrollbar && max_scroll > 0 {
                 let scrollbar_area = Rect {
@@ -1400,7 +1423,7 @@ fn draw_popup(f: &mut Frame, app: &App, popup: &mut Popup) {
                 // position==max_scroll maps to the very end of the track.
                 let scrollbar_positions = (max_scroll as usize).saturating_add(1);
                 let mut state = ScrollbarState::new(scrollbar_positions)
-                    .position(*scroll as usize)
+                    .position(scroll as usize)
                     .viewport_content_length(inner.height as usize);
                 let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
                     .thumb_style(Style::default().fg(ACCENT))
@@ -1409,6 +1432,7 @@ fn draw_popup(f: &mut Frame, app: &App, popup: &mut Popup) {
                     .end_style(Style::default().fg(MUTED));
                 f.render_stateful_widget(scrollbar, scrollbar_area, &mut state);
             }
+            return Some(scroll);
         }
         Popup::Error { title, body } => {
             let area = centered(
@@ -1434,6 +1458,7 @@ fn draw_popup(f: &mut Frame, app: &App, popup: &mut Popup) {
             );
         }
     }
+    None
 }
 
 fn render_popup_paragraph(
@@ -1613,6 +1638,7 @@ mod tests {
 
     struct Fixture {
         app: App,
+        view: ViewState,
         store_path: PathBuf,
         config_path: PathBuf,
     }
@@ -1667,20 +1693,25 @@ mod tests {
         let app = App::new(db, store, engine, "synthetic demo dataset".into(), startup);
         Fixture {
             app,
+            view: ViewState::default(),
             store_path,
             config_path,
         }
     }
 
-    fn render(app: &mut App, width: u16, height: u16) -> String {
-        let buffer = render_buffer(app, width, height);
+    fn render(fx: &mut Fixture, width: u16, height: u16) -> String {
+        let buffer = render_buffer(fx, width, height);
         screen_of(&buffer, width)
     }
 
-    fn render_buffer(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
+    fn render_buffer(fx: &mut Fixture, width: u16, height: u16) -> ratatui::buffer::Buffer {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| draw(f, app)).unwrap();
+        let mut clamped = Clamped::default();
+        terminal
+            .draw(|f| clamped = draw(f, &fx.app, &mut fx.view))
+            .unwrap();
+        fx.app.apply_clamped(clamped);
         terminal.backend().buffer().clone()
     }
 
@@ -1704,7 +1735,7 @@ mod tests {
     #[test]
     fn renders_query_table_and_tabs() {
         let mut fx = fixture();
-        let screen = render(&mut fx.app, 140, 40);
+        let screen = render(&mut fx, 140, 40);
         assert!(screen.contains("db_tools"));
         assert!(screen.contains("Queries"));
         assert!(screen.contains("Sessions"));
@@ -1728,7 +1759,7 @@ mod tests {
     fn sort_popup_changes_ordering() {
         let mut fx = fixture();
         fx.app.handle_key(key(KeyCode::Char('s')));
-        let screen = render(&mut fx.app, 140, 40);
+        let screen = render(&mut fx, 140, 40);
         assert!(screen.contains("Sort by"));
         assert!(screen.contains("Rows examined"));
         fx.app.handle_key(key(KeyCode::Down)); // Total time -> Calls (sticky)
@@ -1867,7 +1898,7 @@ mod tests {
     fn l_toggles_compact_and_full_column_labels_and_w_saves() {
         let mut fx = fixture();
 
-        let full = render(&mut fx.app, 95, 30);
+        let full = render(&mut fx, 95, 30);
         assert!(full.contains("Rows examined"));
         assert!(full.contains("cols 1-2/11 ▶"));
 
@@ -1875,7 +1906,7 @@ mod tests {
         assert_eq!(fx.app.column_labels, ColumnLabels::Compact);
         assert!(fx.app.status.contains("Column labels: compact"));
 
-        let compact = render(&mut fx.app, 95, 30);
+        let compact = render(&mut fx, 95, 30);
         assert!(compact.contains("Schema/DB"));
         assert!(compact.contains("Rows exam"));
         assert!(!compact.contains("Rows examined"));
@@ -1950,7 +1981,7 @@ mod tests {
         // Filter on query text.
         fx.app.handle_key(key(KeyCode::Char('f')));
         type_text(&mut fx.app, "orders");
-        let screen = render(&mut fx.app, 140, 40);
+        let screen = render(&mut fx, 140, 40);
         assert!(screen.contains("Filters"));
         fx.app.handle_key(key(KeyCode::Enter));
         assert_eq!(fx.app.filter.query_contains, "orders");
@@ -1967,7 +1998,7 @@ mod tests {
 
         // The saved view is listed, then applied from the Saved views tab.
         fx.app.handle_key(key(KeyCode::Char('3')));
-        let screen = render(&mut fx.app, 140, 40);
+        let screen = render(&mut fx, 140, 40);
         assert!(screen.contains("order drilldown"));
         assert!(screen.contains("order drilldown") && screen.contains("query ~"));
         fx.app.handle_key(key(KeyCode::Enter));
@@ -1977,7 +2008,7 @@ mod tests {
         // Delete it.
         fx.app.handle_key(key(KeyCode::Char('3')));
         fx.app.handle_key(key(KeyCode::Char('d')));
-        let screen = render(&mut fx.app, 140, 40);
+        let screen = render(&mut fx, 140, 40);
         assert!(screen.contains("Delete the saved view"));
         fx.app.handle_key(key(KeyCode::Char('y')));
         assert!(fx.app.views.is_empty());
@@ -1987,13 +2018,13 @@ mod tests {
     fn help_and_detail_popups_render() {
         let mut fx = fixture();
         fx.app.handle_key(key(KeyCode::Char('?')));
-        let screen = render(&mut fx.app, 140, 40);
+        let screen = render(&mut fx, 140, 40);
         assert!(screen.contains("Help"));
         assert!(screen.contains("save the current filters"));
         fx.app.handle_key(key(KeyCode::Esc));
 
         fx.app.handle_key(key(KeyCode::Enter));
-        let screen = render(&mut fx.app, 140, 40);
+        let screen = render(&mut fx, 140, 40);
         assert!(screen.contains("Query detail"));
         assert!(screen.contains("Digest:"));
         assert!(screen.contains("Rows examined (MySQL):"));
@@ -2012,7 +2043,7 @@ mod tests {
         }
         // Scroll to the end and make sure the metadata section is reachable.
         fx.app.handle_key(key(KeyCode::End));
-        let screen = render(&mut fx.app, 140, 40);
+        let screen = render(&mut fx, 140, 40);
         assert!(screen.contains("uq_customers_email"));
         fx.app.handle_key(key(KeyCode::Esc));
     }
@@ -2054,7 +2085,7 @@ mod tests {
     fn diagnosis_and_explain_popup_work() {
         let mut fx = fixture();
         fx.app.handle_key(key(KeyCode::Enter));
-        let screen = render(&mut fx.app, 140, 40);
+        let screen = render(&mut fx, 140, 40);
         assert!(screen.contains("Diagnosis"));
         assert!(screen.contains("Press x to run EXPLAIN"));
         match &fx.app.popup {
@@ -2066,7 +2097,7 @@ mod tests {
         }
 
         fx.app.handle_key(key(KeyCode::Char('x')));
-        let screen = render(&mut fx.app, 140, 40);
+        let screen = render(&mut fx, 140, 40);
         assert!(screen.contains("EXPLAIN"));
         assert!(screen.contains("Execution plan"));
         assert!(screen.contains("Estimated cost breakdown"));
@@ -2222,7 +2253,7 @@ mod tests {
             _ => panic!("expected query detail"),
         };
         assert!(fx.app.handle_mouse(wheel(MouseEventKind::ScrollDown)));
-        let screen = render(&mut fx.app, 140, 40);
+        let screen = render(&mut fx, 140, 40);
         let scroll_after = match &fx.app.popup {
             Some(Popup::Detail { scroll, .. }) => *scroll,
             _ => panic!("expected query detail"),
@@ -2238,7 +2269,7 @@ mod tests {
         assert!(!fx.app.handle_mouse(wheel(MouseEventKind::Moved)));
 
         assert!(fx.app.handle_mouse(wheel(MouseEventKind::ScrollUp)));
-        render(&mut fx.app, 140, 40);
+        render(&mut fx, 140, 40);
         match &fx.app.popup {
             Some(Popup::Detail { scroll, .. }) => assert_eq!(*scroll, 0),
             _ => panic!("expected query detail"),
@@ -2247,7 +2278,7 @@ mod tests {
         fx.app.handle_key(key(KeyCode::Esc));
         fx.app.handle_key(key(KeyCode::Char('?')));
         assert!(fx.app.handle_mouse(wheel(MouseEventKind::ScrollDown)));
-        render(&mut fx.app, 140, 40);
+        render(&mut fx, 140, 40);
         match &fx.app.popup {
             Some(Popup::Help { scroll }) => assert!(*scroll > 0),
             _ => panic!("expected help popup"),
@@ -2332,7 +2363,7 @@ mod tests {
         fx.app.handle_key(key(KeyCode::Char('x')));
         assert!(fx.app.is_plan_popup());
         assert!(fx.app.has_cached_explain());
-        let screen = render(&mut fx.app, 140, 40);
+        let screen = render(&mut fx, 140, 40);
         assert!(screen.contains("Esc back"));
         let first_lines = match &fx.app.popup {
             Some(Popup::Detail { lines, .. }) => lines.clone(),
@@ -2347,7 +2378,7 @@ mod tests {
         // Move inside the plan, leave it, and reopen it.
         fx.app.handle_key(key(KeyCode::Down));
         fx.app.handle_key(key(KeyCode::Down));
-        render(&mut fx.app, 140, 40);
+        render(&mut fx, 140, 40);
         let plan_scroll = match &fx.app.popup {
             Some(Popup::Detail { scroll, .. }) => *scroll,
             _ => panic!("expected EXPLAIN popup"),
@@ -2461,7 +2492,7 @@ mod tests {
             Some(Popup::ConfirmResetSettings { .. }) => {}
             _ => panic!("expected reset-settings confirmation"),
         }
-        let screen = render(&mut fx.app, 140, 40);
+        let screen = render(&mut fx, 140, 40);
         assert!(screen.contains("Reset settings?"));
         fx.app.handle_key(key(KeyCode::Char('y')));
         assert!(fx.app.status.contains("reset to defaults"));
@@ -2598,7 +2629,7 @@ mod tests {
             }
             _ => panic!("expected refresh interval popup"),
         }
-        let screen = render(&mut fx.app, 140, 40);
+        let screen = render(&mut fx, 140, 40);
         assert!(screen.contains("Refresh interval"));
         assert!(screen.contains("currently on"));
 
@@ -2641,7 +2672,7 @@ mod tests {
             }) => assert!(error.contains("at least 1")),
             _ => panic!("zero should keep the popup open with an error"),
         }
-        let screen = render(&mut fx.app, 140, 40);
+        let screen = render(&mut fx, 140, 40);
         assert!(screen.contains("at least 1 second"));
 
         fx.app.handle_key(key(KeyCode::Backspace));
@@ -2712,31 +2743,31 @@ mod tests {
             "1-3/Tab · j/k · Enter · r refresh · A auto · I delay · W save · ? help · q quit";
 
         fx.app.handle_key(key(KeyCode::Char('1')));
-        let queries = render(&mut fx.app, 140, 40);
+        let queries = render(&mut fx, 140, 40);
         assert!(queries.contains(global));
         assert!(queries.contains("Queries: s sort"));
 
         // The global line still fits an 80-column terminal (79 chars).
-        let narrow = render(&mut fx.app, 80, 40);
+        let narrow = render(&mut fx, 80, 40);
         assert!(
             narrow.contains("q quit"),
             "global hints must fit 80 columns"
         );
 
         fx.app.handle_key(key(KeyCode::Char('2')));
-        let sessions = render(&mut fx.app, 140, 40);
+        let sessions = render(&mut fx, 140, 40);
         assert!(sessions.contains(global));
         assert!(sessions.contains("Sessions: Enter full statement"));
 
         fx.app.handle_key(key(KeyCode::Char('3')));
-        let views = render(&mut fx.app, 140, 40);
+        let views = render(&mut fx, 140, 40);
         assert!(views.contains(global));
         assert!(views.contains("Views: Enter apply"));
 
         // The footer describes whatever a popup actually accepts.
         fx.app.handle_key(key(KeyCode::Char('1')));
         fx.app.handle_key(key(KeyCode::Char('s')));
-        let sort = render(&mut fx.app, 140, 40);
+        let sort = render(&mut fx, 140, 40);
         assert!(sort.contains("Sort:"));
         assert!(sort.contains("W save"));
     }
@@ -2766,7 +2797,7 @@ mod tests {
     fn detail_hides_foreign_engine_metrics() {
         let mut mysql = fixture_engine(Engine::MySql);
         mysql.app.handle_key(key(KeyCode::Enter));
-        let screen = render(&mut mysql.app, 140, 40);
+        let screen = render(&mut mysql, 140, 40);
         assert!(screen.contains("Rows examined (MySQL):"));
         assert!(screen.contains("No index used (MySQL):"));
         assert!(!screen.contains("Cache hit (PG):"));
@@ -2775,7 +2806,7 @@ mod tests {
 
         let mut pg = fixture_engine(Engine::Postgres);
         pg.app.handle_key(key(KeyCode::Enter));
-        let screen = render(&mut pg.app, 140, 40);
+        let screen = render(&mut pg, 140, 40);
         assert!(screen.contains("Database:"));
         assert!(screen.contains("User:"));
         assert!(screen.contains("Cache hit (PG):"));
@@ -2799,7 +2830,7 @@ mod tests {
             detail_len > 200,
             "expected a long detail popup, got {detail_len} lines"
         );
-        let screen = render(&mut fx.app, 140, 40);
+        let screen = render(&mut fx, 140, 40);
         assert!(screen.contains("fact_sales"));
         assert!(
             screen.contains("0% ·"),
@@ -2825,7 +2856,7 @@ mod tests {
         );
 
         fx.app.handle_key(key(KeyCode::End));
-        let screen = render(&mut fx.app, 140, 40);
+        let screen = render(&mut fx, 140, 40);
         assert!(screen.contains("Indexes ("));
         assert!(
             screen.contains("100% ·"),
@@ -2846,11 +2877,11 @@ mod tests {
             plan_len > 80,
             "expected a long synthetic plan, got {plan_len} lines"
         );
-        let screen = render(&mut fx.app, 140, 40);
+        let screen = render(&mut fx, 140, 40);
         assert!(screen.contains("Execution plan"));
 
         fx.app.handle_key(key(KeyCode::End));
-        let screen = render(&mut fx.app, 140, 40);
+        let screen = render(&mut fx, 140, 40);
         assert!(
             screen.contains("Approximate attribution"),
             "the colored query section should be reachable at the bottom"
@@ -2860,7 +2891,7 @@ mod tests {
     #[test]
     fn narrow_view_keeps_schema_and_table() {
         let mut fx = fixture();
-        let screen = render(&mut fx.app, 120, 30);
+        let screen = render(&mut fx, 120, 30);
         assert!(screen.contains("Schema / database"));
         assert!(screen.contains("Table"));
         assert!(screen.contains("shop"));
@@ -2871,7 +2902,7 @@ mod tests {
         let mut fx = fixture();
         fx.app.handle_key(key(KeyCode::Char('2')));
         assert!(fx.app.sessions_loaded);
-        let screen = render(&mut fx.app, 140, 40);
+        let screen = render(&mut fx, 140, 40);
         assert!(screen.contains("Sessions ·"));
         assert!(screen.contains("queue_worker"));
         assert!(screen.contains("48211"));
@@ -2896,7 +2927,7 @@ mod tests {
     fn window_contents_and_title_follow_the_terminal_width() {
         let mut fx = fixture();
 
-        let narrow = render(&mut fx.app, 95, 30);
+        let narrow = render(&mut fx, 95, 30);
         for header in ["Mean time", "Rows examined"] {
             assert!(narrow.contains(header), "95 cols must show {header}");
         }
@@ -2915,7 +2946,7 @@ mod tests {
         }
         assert!(narrow.contains("cols 1-2/11 ▶"));
 
-        let wide = render(&mut fx.app, 115, 30);
+        let wide = render(&mut fx, 115, 30);
         for header in ["Schema / database", "Rows examined"] {
             assert!(wide.contains(header), "115 cols must show {header}");
         }
@@ -2926,7 +2957,7 @@ mod tests {
             "Rows returned is still off-screen at 115"
         );
 
-        let wider = render(&mut fx.app, 160, 30);
+        let wider = render(&mut fx, 160, 30);
         for header in ["Rows returned", "User", "Max time"] {
             assert!(wider.contains(header), "160 cols must show {header}");
         }
@@ -2944,12 +2975,12 @@ mod tests {
     #[test]
     fn left_right_slide_and_clamp_the_column_window() {
         let mut fx = fixture();
-        let _ = render(&mut fx.app, 95, 30);
+        let _ = render(&mut fx, 95, 30);
 
         for _ in 0..10 {
             fx.app.handle_key(key(KeyCode::Right));
         }
-        let end = render(&mut fx.app, 95, 30);
+        let end = render(&mut fx, 95, 30);
         assert_eq!(fx.app.q_col_offset, 8, "offset clamps to the last window");
         assert!(end.contains("cols 9-11/11 ◀"));
         assert!(end.contains("←→ cols"));
@@ -2964,7 +2995,7 @@ mod tests {
         for _ in 0..10 {
             fx.app.handle_key(key(KeyCode::Left));
         }
-        let start = render(&mut fx.app, 95, 30);
+        let start = render(&mut fx, 95, 30);
         assert_eq!(fx.app.q_col_offset, 0);
         assert!(start.contains("cols 1-2/11 ▶"));
 
@@ -2972,8 +3003,8 @@ mod tests {
         for _ in 0..10 {
             fx.app.handle_key(key(KeyCode::Right));
         }
-        let _ = render(&mut fx.app, 95, 30);
-        let resized = render(&mut fx.app, 230, 30);
+        let _ = render(&mut fx, 95, 30);
+        let resized = render(&mut fx, 230, 30);
         assert_eq!(fx.app.q_col_offset, 0);
         assert!(!resized.contains('◀'));
         assert!(!resized.contains('▶'));
@@ -3013,7 +3044,7 @@ mod tests {
     #[test]
     fn query_column_width_is_stable_while_sliding() {
         let mut fx = fixture();
-        let start = render(&mut fx.app, 95, 30);
+        let start = render(&mut fx, 95, 30);
         let calls_at_start = header_x(&start, "Calls");
         let total_at_start = header_x(&start, "Total");
         assert!(calls_at_start > 0);
@@ -3021,7 +3052,7 @@ mod tests {
         for _ in 0..10 {
             fx.app.handle_key(key(KeyCode::Right));
         }
-        let end = render(&mut fx.app, 95, 30);
+        let end = render(&mut fx, 95, 30);
         assert_eq!(header_x(&end, "Calls"), calls_at_start);
         assert_eq!(header_x(&end, "Total"), total_at_start);
     }
@@ -3029,7 +3060,7 @@ mod tests {
     #[test]
     fn column_separators_are_padded_and_track_the_visible_columns() {
         let mut fx = fixture();
-        let screen = render(&mut fx.app, 160, 30);
+        let screen = render(&mut fx, 160, 30);
         let header = screen
             .lines()
             .find(|line| {
@@ -3067,7 +3098,7 @@ mod tests {
     #[test]
     fn header_alignment_matches_column_values() {
         let mut fx = fixture();
-        let screen = render(&mut fx.app, 160, 30);
+        let screen = render(&mut fx, 160, 30);
         let header = screen
             .lines()
             .find(|line| {
@@ -3110,7 +3141,7 @@ mod tests {
         for _ in 0..10 {
             fx.app.handle_key(key(KeyCode::Right));
         }
-        let screen = render(&mut fx.app, 160, 30);
+        let screen = render(&mut fx, 160, 30);
         for (header, value) in [
             ("Max time", "2.31 s"),
             ("No index used", "12.0K"),
@@ -3172,7 +3203,7 @@ mod tests {
     #[test]
     fn engine_specific_columns_are_hidden() {
         let mut mysql = fixture_engine(Engine::MySql);
-        let table = render(&mut mysql.app, 200, 30);
+        let table = render(&mut mysql, 200, 30);
         for header in ["Rows examined", "No index used", "Last seen"] {
             assert!(table.contains(header), "MySQL table must show {header}");
         }
@@ -3180,7 +3211,7 @@ mod tests {
             assert!(!table.contains(header), "MySQL table must hide {header}");
         }
         mysql.app.handle_key(key(KeyCode::Char('s')));
-        let popup = render(&mut mysql.app, 200, 30);
+        let popup = render(&mut mysql, 200, 30);
         assert!(popup.contains("Rows examined"));
         assert!(popup.contains("No index used"));
         assert!(popup.contains("Last seen"));
@@ -3188,7 +3219,7 @@ mod tests {
         assert!(!popup.contains("Cache hit %"));
 
         let mut postgres = fixture_engine(Engine::Postgres);
-        let table = render(&mut postgres.app, 200, 30);
+        let table = render(&mut postgres, 200, 30);
         for header in ["Blocks touched", "Cache hit %"] {
             assert!(
                 table.contains(header),
@@ -3202,7 +3233,7 @@ mod tests {
             );
         }
         postgres.app.handle_key(key(KeyCode::Char('s')));
-        let popup = render(&mut postgres.app, 200, 30);
+        let popup = render(&mut postgres, 200, 30);
         assert!(popup.contains("Blocks touched"));
         assert!(popup.contains("Cache hit %"));
         assert!(!popup.contains("Rows examined"));
@@ -3235,7 +3266,7 @@ mod tests {
     fn sort_column_is_the_first_sticky_column() {
         let mut fx = fixture();
         // Default sort is Total time, so it precedes Calls in the pinned area.
-        let screen = render(&mut fx.app, 140, 30);
+        let screen = render(&mut fx, 140, 30);
         let total = header_x(&screen, "Total");
         let calls = header_x(&screen, "Calls");
         assert!(
@@ -3250,7 +3281,7 @@ mod tests {
         fx.app.handle_key(key(KeyCode::Enter));
         assert_eq!(fx.app.sort.column, SortColumn::MeanTime);
 
-        let screen = render(&mut fx.app, 95, 30);
+        let screen = render(&mut fx, 95, 30);
         let mean = header_x(&screen, "Mean");
         let calls = header_x(&screen, "Calls");
         let total = header_x(&screen, "Total");
@@ -3286,7 +3317,7 @@ mod tests {
         assert_eq!(fx.app.hidden_columns.len(), 11);
         fx.app.handle_key(key(KeyCode::Esc));
 
-        let screen = render(&mut fx.app, 140, 30);
+        let screen = render(&mut fx, 140, 30);
         assert!(header_has(&screen, "Total"));
         assert!(screen.contains("⚠ 11 hidden"));
     }
@@ -3306,7 +3337,7 @@ mod tests {
         assert!(!fx.app.sort.desc, "d flips its direction");
 
         // Tall enough that the popup does not cover the table header row.
-        let selected = render(&mut fx.app, 95, 60);
+        let selected = render(&mut fx, 95, 60);
         assert!(
             header_x(&selected, "Mean") < header_x(&selected, "Total"),
             "the d-selected column becomes the first sticky column"
@@ -3319,7 +3350,7 @@ mod tests {
             SortColumn::MeanTime,
             "navigation must not select a new sort column"
         );
-        let navigated = render(&mut fx.app, 95, 60);
+        let navigated = render(&mut fx, 95, 60);
         assert!(
             header_x(&navigated, "Mean") < header_x(&navigated, "Total"),
             "the sort column stays pinned after navigating"
@@ -3369,7 +3400,7 @@ mod tests {
             "the sort column cannot stay hidden"
         );
 
-        let screen = render(&mut fx.app, 95, 30);
+        let screen = render(&mut fx, 95, 30);
         let max = header_x(&screen, "Max");
         let calls = header_x(&screen, "Calls");
         assert!(max < calls, "the new sort column becomes the first sticky");
@@ -3379,7 +3410,7 @@ mod tests {
     #[test]
     fn no_hidden_columns_means_no_warning() {
         let mut fx = fixture();
-        let screen = render(&mut fx.app, 140, 30);
+        let screen = render(&mut fx, 140, 30);
         assert!(!screen.contains('⚠'));
         assert!(!screen.contains("hidden (s, h/H)"));
     }
@@ -3394,7 +3425,7 @@ mod tests {
         assert!(fx.app.status.contains("Hid Mean time"));
         fx.app.handle_key(key(KeyCode::Esc));
 
-        let buffer = render_buffer(&mut fx.app, 140, 30);
+        let buffer = render_buffer(&mut fx, 140, 30);
         let screen = screen_of(&buffer, 140);
         assert!(
             !header_has(&screen, "Mean"),
@@ -3417,7 +3448,7 @@ mod tests {
         highlight_sort_column(&mut fx.app, SortColumn::MeanTime);
         fx.app.handle_key(key(KeyCode::Char('h')));
         fx.app.handle_key(key(KeyCode::Esc));
-        let screen = render(&mut fx.app, 140, 30);
+        let screen = render(&mut fx, 140, 30);
         assert!(header_has(&screen, "Mean"));
         assert!(!screen.contains('⚠'));
         assert!(!screen.contains("hidden (s, h/H)"));
@@ -3432,7 +3463,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let screen = render(&mut fx.app, 200, 30);
+        let screen = render(&mut fx, 200, 30);
         assert!(!header_has(&screen, "Max"));
         assert!(!header_has(&screen, "Last seen"));
         assert!(screen.contains("⚠ 2 hidden"));
@@ -3459,7 +3490,7 @@ mod tests {
         assert!(fx.app.status.contains("pinned"));
         fx.app.handle_key(key(KeyCode::Esc));
 
-        let screen = render(&mut fx.app, 140, 30);
+        let screen = render(&mut fx, 140, 30);
         assert!(header_has(&screen, "Calls"));
         assert!(!screen.contains('⚠'));
     }
@@ -3474,7 +3505,7 @@ mod tests {
             },
         );
         assert_eq!(fx.app.hidden_columns, vec![SortColumn::MaxTime]);
-        let screen = render(&mut fx.app, 200, 30);
+        let screen = render(&mut fx, 200, 30);
         assert!(header_has(&screen, "Calls"), "pinned wins over hidden");
         assert!(!header_has(&screen, "Max"));
         assert!(screen.contains("⚠ 1 hidden"));
@@ -3534,7 +3565,7 @@ mod tests {
         assert!(fx.app.hidden_columns.is_empty());
 
         fx.app.handle_key(key(KeyCode::Esc));
-        let screen = render(&mut fx.app, 140, 30);
+        let screen = render(&mut fx, 140, 30);
         assert!(header_has(&screen, "Mean"));
         assert!(!screen.contains('⚠'));
     }
@@ -3546,13 +3577,13 @@ mod tests {
         highlight_sort_column(&mut fx.app, SortColumn::Schema);
 
         // Tall enough that the popup does not cover the table header row.
-        let before = render(&mut fx.app, 160, 60);
+        let before = render(&mut fx, 160, 60);
         assert!(header_x(&before, "Mean") < header_x(&before, "Schema"));
 
         fx.app.handle_key(key(KeyCode::Char('+')));
         assert_eq!(fx.app.column_weights.get(&SortColumn::Schema), Some(&1));
         assert!(fx.app.status.contains("weight +1"));
-        let after = render(&mut fx.app, 160, 60);
+        let after = render(&mut fx, 160, 60);
         assert!(
             header_x(&after, "Schema") < header_x(&after, "Mean"),
             "a positive weight must move the column left"
@@ -3573,7 +3604,7 @@ mod tests {
         fx.app.handle_key(key(KeyCode::Char('s')));
         highlight_sort_column(&mut fx.app, SortColumn::Schema);
 
-        let before = render(&mut fx.app, 160, 60);
+        let before = render(&mut fx, 160, 60);
         assert!(header_x(&before, "Mean") < header_x(&before, "Schema"));
 
         fx.app.handle_key(key(KeyCode::Char('5')));
@@ -3590,7 +3621,7 @@ mod tests {
             panic!("sort popup closed");
         };
         assert_eq!(columns[*selected], SortColumn::Schema);
-        let after = render(&mut fx.app, 160, 60);
+        let after = render(&mut fx, 160, 60);
         assert!(
             header_x(&after, "Schema") < header_x(&after, "Mean"),
             "a direct weight must move the column left"
@@ -3647,7 +3678,7 @@ mod tests {
         assert!(!fx.app.column_weights.contains_key(&SortColumn::Query));
         assert!(fx.app.status.contains("always first"));
 
-        let screen = render(&mut fx.app, 160, 60);
+        let screen = render(&mut fx, 160, 60);
         assert!(screen.contains("w=—"));
     }
 
@@ -3667,7 +3698,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let screen = render(&mut fx.app, 160, 30);
+        let screen = render(&mut fx, 160, 30);
         // The sort key leads; a pinned column still precedes the sliding window,
         // and the window itself follows the weights.
         assert!(header_x(&screen, "Total") < header_x(&screen, "Calls"));
@@ -3692,7 +3723,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let screen = render(&mut fx.app, 140, 30);
+        let screen = render(&mut fx, 140, 30);
         assert!(header_x(&screen, "Total") < header_x(&screen, "Calls"));
     }
 
@@ -3724,7 +3755,7 @@ mod tests {
 
         let mut fx = fixture();
         fx.app.handle_key(key(KeyCode::Char('s')));
-        let screen = render(&mut fx.app, 80, 40);
+        let screen = render(&mut fx, 80, 40);
         assert!(screen.contains("weight"));
         assert!(screen.contains("Esc"));
     }
@@ -3799,7 +3830,7 @@ mod tests {
         assert!(fx.app.has_pending());
         assert!(fx.app.status.contains("Loading query digests"));
         // The screen can be drawn while loading.
-        render(&mut fx.app, 120, 30);
+        render(&mut fx, 120, 30);
 
         settle(&mut fx.app);
         assert!(!fx.app.rows.is_empty());
@@ -3872,5 +3903,55 @@ mod tests {
         fx.app.poll_db();
         assert!(fx.app.popup.is_none());
         assert!(!fx.app.has_cached_explain());
+    }
+
+    // ------------------------------------------- render feedback (Clamped)
+
+    fn detail_scroll(app: &App) -> u16 {
+        match &app.popup {
+            Some(Popup::Detail { scroll, .. }) => *scroll,
+            _ => panic!("detail expected"),
+        }
+    }
+
+    #[test]
+    fn over_scrolling_a_detail_is_clamped_so_up_moves_immediately() {
+        let mut fx = fixture();
+        fx.app.handle_key(key(KeyCode::Down));
+        fx.app.handle_key(key(KeyCode::Enter));
+        // Key handling does not know the wrapped height and over-scrolls.
+        for _ in 0..2_000 {
+            fx.app.handle_key(key(KeyCode::Down));
+        }
+        let unclamped = detail_scroll(&fx.app);
+        render(&mut fx, 140, 40);
+        let bottom = detail_scroll(&fx.app);
+        assert!(
+            bottom < unclamped,
+            "render must clamp ({bottom} vs {unclamped})"
+        );
+
+        fx.app.handle_key(key(KeyCode::Up));
+        render(&mut fx, 140, 40);
+        assert_eq!(detail_scroll(&fx.app), bottom - 1);
+    }
+
+    #[test]
+    fn table_scroll_offset_lives_in_view_state_between_frames() {
+        let mut fx = fixture();
+        let n = fx.app.rows.len();
+        // A short screen so the list must scroll: go to the end, then one up.
+        fx.app.handle_key(key(KeyCode::End));
+        render(&mut fx, 140, 16);
+        let offset_at_end = fx.view.q_table.offset();
+        assert!(offset_at_end > 0, "{n} rows should not fit");
+        fx.app.handle_key(key(KeyCode::Up));
+        render(&mut fx, 140, 16);
+        // Moving within the visible window keeps the window where it is.
+        assert_eq!(fx.view.q_table.offset(), offset_at_end);
+        // A fresh view state recomputes the window from the selection alone.
+        fx.view = ViewState::default();
+        render(&mut fx, 140, 16);
+        assert!(fx.view.q_table.offset() <= offset_at_end);
     }
 }

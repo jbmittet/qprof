@@ -228,11 +228,14 @@ fn disable_mouse_wheel() -> std::io::Result<()> {
 fn run_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
     const FRAME: Duration = Duration::from_millis(16);
     const DB_POLL: Duration = Duration::from_millis(30);
+    let mut view = ui::ViewState::default();
     let mut needs_draw = true;
     let mut last_draw = Instant::now() - FRAME;
     loop {
         if needs_draw && last_draw.elapsed() >= FRAME {
-            terminal.draw(|frame| ui::draw(frame, app))?;
+            let mut clamped = ui::Clamped::default();
+            terminal.draw(|frame| clamped = ui::draw(frame, app, &mut view))?;
+            app.apply_clamped(clamped);
             needs_draw = false;
             last_draw = Instant::now();
         }

@@ -3,6 +3,7 @@ use crate::config::{self, ExplainQueryPosition};
 use crate::palette;
 use crate::store::{Store, export_to_file, import_from_file, import_views, make_view};
 use crate::tab::Tab;
+use crate::ui::Clamped;
 use chrono::{DateTime, Local};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use db_tools_core::attribution;
@@ -15,7 +16,6 @@ use db_tools_core::model::{
 };
 use db_tools_db::worker::{DbHandle, DbPayload, DbRequest, DbResponse, RequestId};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::TableState;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -347,9 +347,6 @@ pub struct App {
     pub q_selected: usize,
     pub s_selected: usize,
     pub v_selected: usize,
-    pub q_table: TableState,
-    pub s_table: TableState,
-    pub v_table: TableState,
     /// Catalog metadata cached for this session, keyed by (default schema, requested table).
     pub schema_cache: HashMap<(Option<String>, String), TableSchema>,
     pub popup: Option<Popup>,
@@ -438,9 +435,6 @@ impl App {
             q_selected: 0,
             s_selected: 0,
             v_selected: 0,
-            q_table: TableState::default(),
-            s_table: TableState::default(),
-            v_table: TableState::default(),
             schema_cache: HashMap::new(),
             popup: None,
             explain_cache: None,
@@ -596,6 +590,18 @@ impl App {
         }
         // Anything else is a response to a request that was superseded or
         // abandoned (e.g. EXPLAIN cancelled with Esc): drop it.
+    }
+
+    /// Adopt values the renderer fitted to the screen (see `ui::Clamped`).
+    pub fn apply_clamped(&mut self, clamped: Clamped) {
+        if let Some(offset) = clamped.q_col_offset {
+            self.q_col_offset = offset;
+        }
+        if let (Some(value), Some(Popup::Detail { scroll, .. })) =
+            (clamped.detail_scroll, self.popup.as_mut())
+        {
+            *scroll = value;
+        }
     }
 
     fn mark_refreshed(&mut self, elapsed: Duration) {
