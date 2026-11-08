@@ -1,13 +1,13 @@
 //! PostgreSQL EXPLAIN parsing: FORMAT=JSON with a FORMAT=TEXT fallback.
 
-use crate::db::plan_common::{
+use crate::plan_common::{
     MAX_PLAN_LINES, cap_plan_lines, estimated_rows, finalize_plan_nodes, json_detail, json_f64,
     json_str, json_text_list, json_u64, sum_root_costs,
 };
-use crate::fmt::fmt_int;
-use crate::model::{PlanCostBasis, PlanCostSource, PlanNode, PlanNodeKind, PlanReport};
-use crate::sql::line_has_function;
 use anyhow::{Result, bail};
+use db_tools_core::fmt::fmt_int;
+use db_tools_core::model::{PlanCostBasis, PlanCostSource, PlanNode, PlanNodeKind, PlanReport};
+use db_tools_core::sql::line_has_function;
 use serde_json::Value;
 use std::collections::HashSet;
 

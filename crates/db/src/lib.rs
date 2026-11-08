@@ -1,10 +1,13 @@
+//! Query-performance sources: MySQL (performance_schema), PostgreSQL
+//! (pg_stat_statements) and a synthetic demo dataset.
+
 pub mod demo;
 pub mod mysql;
-pub mod plan_common;
+pub(crate) mod plan_common;
 pub mod postgres;
 
-use crate::model::{Engine, PlanReport, QueryRow, SessionRow, TableSchema};
 use anyhow::{Result, bail};
+use db_tools_core::model::{Engine, PlanReport, QueryRow, SessionRow, TableSchema};
 
 /// Maximum number of aggregate rows pulled per refresh. Sorting and filtering
 /// happen client-side so that ordering is exact across all fetched rows.

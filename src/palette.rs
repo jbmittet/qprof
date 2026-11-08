@@ -2,7 +2,7 @@
 //! `attribution` only tags text with step numbers; this module maps those
 //! numbers to ratatui styles.
 
-use crate::attribution::{Attribution, STEP_PALETTE_LEN, query_segments};
+use db_tools_core::attribution::{Attribution, STEP_PALETTE_LEN, query_segments};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 

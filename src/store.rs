@@ -1,6 +1,6 @@
-use crate::model::{Engine, FilterSet, SavedView, SortSpec};
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
+use db_tools_core::model::{Engine, FilterSet, SavedView, SortSpec};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -290,7 +290,7 @@ pub fn make_view(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{SortColumn, SortSpec};
+    use db_tools_core::model::{SortColumn, SortSpec};
 
     fn tmp_store() -> (Store, tempdir::TempDir) {
         let dir = tempdir::TempDir::new("db_tools_store");

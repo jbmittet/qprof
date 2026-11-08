@@ -1,8 +1,10 @@
 use crate::app::{App, FILTER_FIELDS, FilterForm, PathAction, Popup};
-use crate::fmt::{fmt_compact, fmt_compact_opt, fmt_ms};
-use crate::model::{ColumnLabels, QueryRow, SortColumn, scroll_columns_for, sticky_columns_for};
 use crate::tab::Tab;
 use chrono::{DateTime, Local, Utc};
+use db_tools_core::fmt::{fmt_compact, fmt_compact_opt, fmt_ms};
+use db_tools_core::model::{
+    ColumnLabels, QueryRow, SortColumn, scroll_columns_for, sticky_columns_for,
+};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -52,9 +54,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     let engine_color = match app.engine {
-        crate::model::Engine::MySql => Color::Yellow,
-        crate::model::Engine::Postgres => Color::Blue,
-        crate::model::Engine::Demo => Color::Magenta,
+        db_tools_core::model::Engine::MySql => Color::Yellow,
+        db_tools_core::model::Engine::Postgres => Color::Blue,
+        db_tools_core::model::Engine::Demo => Color::Magenta,
     };
     let mut tabs = Vec::new();
     for (i, (tab, label)) in [
@@ -1544,12 +1546,12 @@ mod tests {
     use super::*;
     use crate::app::StartupSettings;
     use crate::config;
-    use crate::db::demo::DemoSource;
-    use crate::model::{
-        COLUMN_ORDER, ColumnLabels, ColumnWeights, Engine, SortColumn, SortSpec, hideable_columns,
-    };
     use crate::store::Store;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+    use db_tools_core::model::{
+        COLUMN_ORDER, ColumnLabels, ColumnWeights, Engine, SortColumn, SortSpec, hideable_columns,
+    };
+    use db_tools_db::demo::DemoSource;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use std::path::PathBuf;

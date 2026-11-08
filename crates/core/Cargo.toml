@@ -1,0 +1,12 @@
+[package]
+name = "db_tools_core"
+description = "Engine-neutral model, SQL heuristics, diagnosis and plan attribution for db_tools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+# Keep this crate free of terminal and database driver dependencies.
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+serde.workspace = true

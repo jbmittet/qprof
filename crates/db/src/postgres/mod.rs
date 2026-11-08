@@ -2,12 +2,12 @@ mod plan;
 
 pub use plan::{postgres_json_plan_report, postgres_plan_report};
 
-use crate::db::QuerySource;
-use crate::model::{
+use crate::QuerySource;
+use anyhow::{Context, Result, bail};
+use db_tools_core::model::{
     ColumnSchema, Engine, IndexSchema, PlanReport, QueryRow, SessionRow, TableSchema,
 };
-use crate::sql::{extract_tables, normalize_for_explain, replace_pg_placeholders};
-use anyhow::{Context, Result, bail};
+use db_tools_core::sql::{extract_tables, normalize_for_explain, replace_pg_placeholders};
 use postgres::{Client, Row};
 use postgres_native_tls::MakeTlsConnector;
 

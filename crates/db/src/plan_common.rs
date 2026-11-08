@@ -1,7 +1,7 @@
 //! Engine-neutral helpers shared by the MySQL and PostgreSQL EXPLAIN parsers:
 //! cost roll-up, line capping and JSON field access.
 
-use crate::model::PlanNode;
+use db_tools_core::model::PlanNode;
 use serde_json::Value;
 use std::collections::HashSet;
 

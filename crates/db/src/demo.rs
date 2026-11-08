@@ -1,25 +1,26 @@
-use crate::db::QuerySource;
-use crate::db::postgres::postgres_json_plan_report;
-use crate::model::{
-    ColumnSchema, Engine, IndexSchema, PlanReport, QueryRow, SessionRow, TableSchema,
-};
-use crate::sql::{
-    extract_tables, normalize_for_explain, replace_mysql_placeholders, replace_pg_placeholders,
-};
+use crate::QuerySource;
+use crate::postgres::postgres_json_plan_report;
 use anyhow::Result;
 use chrono::{Duration, Utc};
+use db_tools_core::model::{
+    ColumnSchema, Engine, IndexSchema, PlanReport, QueryRow, SessionRow, TableSchema,
+};
+use db_tools_core::sql::{
+    extract_tables, normalize_for_explain, replace_mysql_placeholders, replace_pg_placeholders,
+};
 use serde_json::{Value, json};
 
 /// Synthetic source used by `--demo` (and by the tests) so the TUI can be
 /// exercised without a live database. It deliberately mixes MySQL-only and
 /// PostgreSQL-only metrics to show how unavailable values are rendered.
+#[derive(Default)]
 pub struct DemoSource {
     tick: u64,
 }
 
 impl DemoSource {
     pub fn new() -> Self {
-        Self { tick: 0 }
+        Self::default()
     }
 }
 

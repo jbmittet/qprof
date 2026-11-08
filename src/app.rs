@@ -1,19 +1,19 @@
-use crate::attribution;
 use crate::clipboard;
 use crate::config::{self, ExplainQueryPosition};
-use crate::db::QuerySource;
-use crate::diagnose;
-use crate::fmt::{empty_dash, fmt_bytes, fmt_cost, fmt_int, fmt_ms, fmt_opt};
-use crate::model::{
-    ColumnLabels, ColumnWeights, Engine, FilterSet, PlanReport, QueryRow, SavedView, SessionRow,
-    SortColumn, SortSpec, TableSchema, hideable_columns, normalize_hidden, normalize_sticky,
-    sanitize_weights, scroll_columns_for, sort_columns_for, sort_rows,
-};
 use crate::palette;
 use crate::store::{Store, export_to_file, import_from_file, import_views, make_view};
 use crate::tab::Tab;
 use chrono::{DateTime, Local};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use db_tools_core::attribution;
+use db_tools_core::diagnose;
+use db_tools_core::fmt::{empty_dash, fmt_bytes, fmt_cost, fmt_int, fmt_ms, fmt_opt};
+use db_tools_core::model::{
+    ColumnLabels, ColumnWeights, Engine, FilterSet, PlanReport, QueryRow, SavedView, SessionRow,
+    SortColumn, SortSpec, TableSchema, hideable_columns, normalize_hidden, normalize_sticky,
+    sanitize_weights, scroll_columns_for, sort_columns_for, sort_rows,
+};
+use db_tools_db::QuerySource;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::TableState;
 use std::collections::HashMap;
@@ -2728,7 +2728,7 @@ fn view_detail_lines(view: &SavedView) -> (String, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{
+    use db_tools_core::model::{
         ColumnSchema, IndexSchema, PlanCostBasis, PlanCostSource, PlanNode, PlanNodeKind,
     };
 

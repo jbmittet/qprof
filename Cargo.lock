@@ -492,15 +492,36 @@ dependencies = [
  "chrono",
  "clap",
  "crossterm",
- "mysql",
- "native-tls",
- "postgres",
- "postgres-native-tls",
+ "db_tools_core",
+ "db_tools_db",
  "ratatui",
  "rusqlite",
  "serde",
  "serde_json",
  "toml",
+]
+
+[[package]]
+name = "db_tools_core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "serde",
+]
+
+[[package]]
+name = "db_tools_db"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "db_tools_core",
+ "mysql",
+ "native-tls",
+ "postgres",
+ "postgres-native-tls",
+ "serde_json",
 ]
 
 [[package]]
