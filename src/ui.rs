@@ -1,0 +1,3726 @@
+use crate::app::{
+    App, FILTER_FIELDS, FilterForm, PathAction, Popup, Tab, fmt_compact, fmt_compact_opt, fmt_ms,
+};
+use crate::model::{ColumnLabels, QueryRow, SortColumn, scroll_columns_for, sticky_columns_for};
+use chrono::{DateTime, Local, Utc};
+use ratatui::Frame;
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Margin, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{
+    Block, Borders, Cell, Clear, HighlightSpacing, List, ListItem, ListState, Paragraph,
+    Row as TuiRow, Scrollbar, ScrollbarOrientation, ScrollbarState, Table, Wrap,
+};
+
+const ACCENT: Color = Color::Cyan;
+const MUTED: Color = Color::DarkGray;
+const ERROR: Color = Color::Red;
+const OK: Color = Color::Green;
+const SELECTED_BG: Color = Color::Rgb(30, 60, 90);
+/// Blank cells between columns. The middle cell is painted with a divider.
+const COLUMN_SPACING: u16 = 3;
+const HIGHLIGHT_SYMBOL: &str = "▸ ";
+const SORT_POPUP_TITLE: &str =
+    " Sort by — Enter apply · d asc/desc · +/- or 0-9 weight · W save · Esc ";
+const SORT_POPUP_HINTS: &str =
+    "Sort: ↑↓ · +/-/0-9 weight · Space pin · h hide · H all · L labels · W save · Esc";
+
+pub fn draw(f: &mut Frame, app: &mut App) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(5),
+            Constraint::Min(5),
+            Constraint::Length(3),
+        ])
+        .split(f.area());
+
+    draw_header(f, app, chunks[0]);
+    match app.tab {
+        Tab::Queries => draw_queries(f, app, chunks[1]),
+        Tab::Sessions => draw_sessions(f, app, chunks[1]),
+        Tab::Views => draw_views(f, app, chunks[1]),
+    }
+    draw_footer(f, app, chunks[2]);
+
+    if let Some(mut popup) = app.popup.clone() {
+        draw_popup(f, app, &mut popup);
+        // The detail view clamps its scroll offset to the wrapped line count.
+        app.popup = Some(popup);
+    }
+}
+
+fn draw_header(f: &mut Frame, app: &App, area: Rect) {
+    let engine_color = match app.engine {
+        crate::model::Engine::MySql => Color::Yellow,
+        crate::model::Engine::Postgres => Color::Blue,
+        crate::model::Engine::Demo => Color::Magenta,
+    };
+    let mut tabs = Vec::new();
+    for (i, (tab, label)) in [
+        (Tab::Queries, "Queries"),
+        (Tab::Sessions, "Sessions"),
+        (Tab::Views, "Saved views"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let active = app.tab == tab;
+        let style = if active {
+            Style::default()
+                .bg(ACCENT)
+                .fg(Color::Black)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(MUTED)
+        };
+        if i > 0 {
+            tabs.push(Span::raw(" "));
+        }
+        tabs.push(Span::styled(format!(" {} {} ", i + 1, label), style));
+    }
+
+    let auto = if app.auto_refresh {
+        format!("auto {}s", app.refresh_secs)
+    } else {
+        format!("auto off ({}s)", app.refresh_secs)
+    };
+    let count = match app.tab {
+        Tab::Queries => format!("{} / {} rows", app.rows.len(), app.rows_all.len()),
+        Tab::Sessions => format!("{} sessions", app.sessions.len()),
+        Tab::Views => format!("{} views", app.views.len()),
+    };
+    let filter_summary = if app.filter.is_empty() {
+        "none".to_string()
+    } else {
+        app.filter.summary()
+    };
+    let text = vec![
+        Line::from(vec![
+            Span::styled(
+                "db_tools",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" — query performance", Style::default().fg(MUTED)),
+            Span::raw("   "),
+            Span::styled(
+                format!(" {} ", app.engine.label()),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(engine_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  "),
+            Span::styled(app.connection.clone(), Style::default().fg(Color::Gray)),
+        ]),
+        Line::from(tabs),
+        Line::from(vec![
+            Span::styled("Filters: ", Style::default().fg(MUTED)),
+            Span::raw(truncate(
+                &filter_summary,
+                area.width.saturating_sub(50) as usize,
+            )),
+            Span::styled("   Sort: ", Style::default().fg(MUTED)),
+            Span::styled(
+                app.sort.summary(),
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("   "),
+            Span::styled(count, Style::default().fg(MUTED)),
+            Span::raw("   "),
+            Span::styled(
+                auto,
+                Style::default().fg(if app.auto_refresh { OK } else { MUTED }),
+            ),
+        ]),
+    ];
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(MUTED))
+        .title(Span::styled(
+            " performance explorer ",
+            Style::default().fg(ACCENT),
+        ));
+    f.render_widget(Paragraph::new(text).block(block), area);
+}
+
+/// Presentation for one Queries table column. The column identity stays
+/// `SortColumn`; widths and cell formatters live here because they are ratatui
+/// concerns. The order of `TABLE_COLUMNS` must match `model::COLUMN_ORDER`.
+struct ColumnSpec {
+    column: SortColumn,
+    /// Alignment shared by the header and the cell contents: numeric/time
+    /// values align right, text values align left.
+    alignment: Alignment,
+    /// Minimum width needed by the cell contents. The rendered width is
+    /// [`Self::width`], which also reserves room for the header and its sort
+    /// arrow.
+    content_width: u16,
+    cell: fn(&QueryRow) -> Cell<'static>,
+}
+
+impl ColumnSpec {
+    /// Content width, or the width needed by the selected label — whichever is
+    /// larger. The active sort column also reserves the two cells used by its
+    /// ` ▼`/` ▲` arrow; other columns must not, or their right-aligned values
+    /// drift away from the header.
+    fn width(&self, labels: ColumnLabels, sorted: bool) -> u16 {
+        let label = labels.label(self.column).chars().count() as u16;
+        let header = label + if sorted { 2 } else { 0 };
+        self.content_width.max(header)
+    }
+}
+
+const QUERY_COLUMN: ColumnSpec = ColumnSpec {
+    column: SortColumn::Query,
+    alignment: Alignment::Left,
+    content_width: 20,
+    cell: query_cell,
+};
+
+const TABLE_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec {
+        column: SortColumn::Calls,
+        alignment: Alignment::Right,
+        content_width: 7,
+        cell: calls_cell,
+    },
+    ColumnSpec {
+        column: SortColumn::TotalTime,
+        alignment: Alignment::Right,
+        content_width: 9,
+        cell: total_time_cell,
+    },
+    ColumnSpec {
+        column: SortColumn::MeanTime,
+        alignment: Alignment::Right,
+        content_width: 8,
+        cell: mean_time_cell,
+    },
+    ColumnSpec {
+        column: SortColumn::RowsExamined,
+        alignment: Alignment::Right,
+        content_width: 9,
+        cell: rows_examined_cell,
+    },
+    ColumnSpec {
+        column: SortColumn::Schema,
+        alignment: Alignment::Left,
+        content_width: 14,
+        cell: schema_cell,
+    },
+    ColumnSpec {
+        column: SortColumn::Tables,
+        alignment: Alignment::Left,
+        content_width: 16,
+        cell: tables_cell,
+    },
+    ColumnSpec {
+        column: SortColumn::RowsReturned,
+        alignment: Alignment::Right,
+        content_width: 8,
+        cell: rows_returned_cell,
+    },
+    ColumnSpec {
+        column: SortColumn::User,
+        alignment: Alignment::Left,
+        content_width: 12,
+        cell: user_cell,
+    },
+    ColumnSpec {
+        column: SortColumn::MaxTime,
+        alignment: Alignment::Right,
+        content_width: 9,
+        cell: max_time_cell,
+    },
+    ColumnSpec {
+        column: SortColumn::NoIndexUsed,
+        alignment: Alignment::Right,
+        content_width: 9,
+        cell: no_index_cell,
+    },
+    ColumnSpec {
+        column: SortColumn::BlocksTouched,
+        alignment: Alignment::Right,
+        content_width: 9,
+        cell: blocks_cell,
+    },
+    ColumnSpec {
+        column: SortColumn::CacheHit,
+        alignment: Alignment::Right,
+        content_width: 9,
+        cell: cache_hit_cell,
+    },
+    ColumnSpec {
+        column: SortColumn::LastSeen,
+        alignment: Alignment::Right,
+        content_width: 12,
+        cell: last_seen_cell,
+    },
+];
+
+fn spec_for(column: SortColumn) -> &'static ColumnSpec {
+    if column == SortColumn::Query {
+        return &QUERY_COLUMN;
+    }
+    TABLE_COLUMNS
+        .iter()
+        .find(|spec| spec.column == column)
+        .expect("every non-Query sort column has a column spec")
+}
+
+/// Rendered width of `column` under the selected label style. Only the active
+/// sort column reserves space for the sort arrow.
+fn column_width(column: SortColumn, labels: ColumnLabels, sort: SortColumn) -> u16 {
+    spec_for(column).width(labels, column == sort)
+}
+
+fn query_cell(r: &QueryRow) -> Cell<'static> {
+    Cell::from(single_line(&r.query))
+}
+
+fn calls_cell(r: &QueryRow) -> Cell<'static> {
+    Cell::from(right(fmt_compact(r.calls)))
+}
+
+fn total_time_cell(r: &QueryRow) -> Cell<'static> {
+    Cell::from(right(fmt_ms(r.total_time_ms)))
+}
+
+fn mean_time_cell(r: &QueryRow) -> Cell<'static> {
+    Cell::from(right(fmt_ms(r.mean_time_ms)))
+}
+
+fn rows_examined_cell(r: &QueryRow) -> Cell<'static> {
+    Cell::from(right(fmt_compact_opt(r.rows_examined))).style(na_style(r.rows_examined.is_none()))
+}
+
+fn schema_cell(r: &QueryRow) -> Cell<'static> {
+    Cell::from(r.display_schema())
+}
+
+fn tables_cell(r: &QueryRow) -> Cell<'static> {
+    Cell::from(r.table_summary())
+}
+
+fn rows_returned_cell(r: &QueryRow) -> Cell<'static> {
+    Cell::from(right(fmt_compact_opt(r.rows_sent))).style(na_style(r.rows_sent.is_none()))
+}
+
+fn user_cell(r: &QueryRow) -> Cell<'static> {
+    Cell::from(r.display_user())
+}
+
+fn max_time_cell(r: &QueryRow) -> Cell<'static> {
+    Cell::from(right(
+        r.max_time_ms.map(fmt_ms).unwrap_or_else(|| "—".to_string()),
+    ))
+    .style(na_style(r.max_time_ms.is_none()))
+}
+
+fn no_index_cell(r: &QueryRow) -> Cell<'static> {
+    Cell::from(right(fmt_compact_opt(r.no_index_used))).style(na_style(r.no_index_used.is_none()))
+}
+
+fn blocks_cell(r: &QueryRow) -> Cell<'static> {
+    Cell::from(right(fmt_compact_opt(r.blocks_touched))).style(na_style(r.blocks_touched.is_none()))
+}
+
+fn cache_hit_cell(r: &QueryRow) -> Cell<'static> {
+    let text = r
+        .cache_hit_pct
+        .map(|pct| format!("{pct:.1}%"))
+        .unwrap_or_else(|| "—".to_string());
+    Cell::from(right(text)).style(na_style(r.cache_hit_pct.is_none()))
+}
+
+fn last_seen_cell(r: &QueryRow) -> Cell<'static> {
+    Cell::from(right(fmt_last_seen(r.last_seen))).style(na_style(r.last_seen.is_none()))
+}
+
+fn fmt_last_seen(dt: Option<DateTime<Utc>>) -> String {
+    dt.map(|d| d.with_timezone(&Local).format("%m-%d %H:%M").to_string())
+        .unwrap_or_else(|| "—".to_string())
+}
+
+/// Borders (2 cells) plus the `▸ ` row-selection symbol.
+const TABLE_CHROME: u16 = 4;
+
+/// Width available to the sliding columns after Query and the sticky ones.
+fn scroll_budget(inner: u16, sticky: &[SortColumn], labels: ColumnLabels, sort: SortColumn) -> u16 {
+    let sticky_width: u16 = sticky.iter().map(|c| column_width(*c, labels, sort)).sum();
+    inner
+        .saturating_sub(column_width(SortColumn::Query, labels, sort))
+        .saturating_sub(sticky_width)
+        .saturating_sub(sticky.len() as u16 * COLUMN_SPACING)
+}
+
+/// Smallest window start whose suffix still fits, so `→` stops at the end.
+fn max_scroll_offset(
+    columns: &[SortColumn],
+    budget: u16,
+    labels: ColumnLabels,
+    sort: SortColumn,
+) -> usize {
+    let Some(last) = columns.len().checked_sub(1) else {
+        return 0;
+    };
+    let mut used = 0u16;
+    let mut start = last;
+    for i in (0..columns.len()).rev() {
+        let cost = column_width(columns[i], labels, sort) + COLUMN_SPACING;
+        if i == last || used + cost <= budget {
+            used += cost;
+            start = i;
+        } else {
+            break;
+        }
+    }
+    start
+}
+
+/// Clamp `offset` to the width budget and return `[start, end)`.
+fn visible_scroll_window(
+    columns: &[SortColumn],
+    offset: usize,
+    budget: u16,
+    labels: ColumnLabels,
+    sort: SortColumn,
+) -> (usize, usize) {
+    if columns.is_empty() {
+        return (0, 0);
+    }
+    let start = offset.min(max_scroll_offset(columns, budget, labels, sort));
+    let mut used = 0u16;
+    let mut end = start;
+    for (i, column) in columns.iter().enumerate().skip(start) {
+        let cost = column_width(*column, labels, sort) + COLUMN_SPACING;
+        if i == start || used + cost <= budget {
+            used += cost;
+            end = i + 1;
+        } else {
+            break;
+        }
+    }
+    (start, end)
+}
+
+/// Width consumed by a run of columns, including one inter-column gap each.
+fn columns_cost(columns: &[SortColumn], labels: ColumnLabels, sort: SortColumn) -> u16 {
+    columns
+        .iter()
+        .map(|c| column_width(*c, labels, sort) + COLUMN_SPACING)
+        .sum()
+}
+
+/// Width the Query column keeps while the window slides. Taking the widest
+/// window any offset can produce means Query absorbs the same leftover at every
+/// offset instead of resizing as columns scroll in and out.
+fn stable_query_width(
+    inner: u16,
+    sticky: &[SortColumn],
+    scroll: &[SortColumn],
+    labels: ColumnLabels,
+    sort: SortColumn,
+) -> u16 {
+    let budget = scroll_budget(inner, sticky, labels, sort);
+    let widest = (0..scroll.len())
+        .map(|offset| {
+            let (start, end) = visible_scroll_window(scroll, offset, budget, labels, sort);
+            columns_cost(&scroll[start..end], labels, sort)
+        })
+        .max()
+        .unwrap_or(0);
+    let sticky_width: u16 = sticky.iter().map(|c| column_width(*c, labels, sort)).sum();
+    inner
+        .saturating_sub(sticky_width)
+        .saturating_sub(sticky.len() as u16 * COLUMN_SPACING)
+        .saturating_sub(widest)
+        .max(column_width(SortColumn::Query, labels, sort))
+}
+
+fn draw_queries(f: &mut Frame, app: &mut App, area: Rect) {
+    let sort = app.sort;
+    let header = |label: &str, col: SortColumn, alignment: Alignment| -> Cell<'static> {
+        let sorted = sort.column == col;
+        let arrow = if sorted {
+            if sort.desc { " ▼" } else { " ▲" }
+        } else {
+            ""
+        };
+        let style = if sorted {
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        Cell::from(Line::from(format!("{label}{arrow}")).alignment(alignment)).style(style)
+    };
+
+    let hidden = app.hidden_columns.clone();
+    // `d` selects the column and its direction immediately, so the pinned area
+    // follows the active sort column.
+    let sticky = sticky_columns_for(
+        app.engine,
+        sort.column,
+        &app.sticky_columns,
+        &app.column_weights,
+    );
+    let scroll = scroll_columns_for(
+        app.engine,
+        sort.column,
+        &sticky,
+        &hidden,
+        &app.column_weights,
+    );
+    let labels = app.column_labels;
+    let inner = area.width.saturating_sub(TABLE_CHROME);
+    let query_width = stable_query_width(inner, &sticky, &scroll, labels, sort.column);
+    let (start, end) = visible_scroll_window(
+        &scroll,
+        app.q_col_offset,
+        scroll_budget(inner, &sticky, labels, sort.column),
+        labels,
+        sort.column,
+    );
+    // Store the width-clamped offset so repeated `→`/`←` start from what is
+    // actually on screen after a resize.
+    app.q_col_offset = start;
+
+    let mut rendered = Vec::with_capacity(1 + sticky.len() + (end - start));
+    rendered.push(SortColumn::Query);
+    rendered.extend(sticky.iter().copied());
+    rendered.extend(scroll[start..end].iter().copied());
+
+    let mut head_cells = Vec::with_capacity(rendered.len());
+    let mut col_widths = Vec::with_capacity(rendered.len());
+    for column in &rendered {
+        let spec = spec_for(*column);
+        head_cells.push(header(labels.label(spec.column), *column, spec.alignment));
+        col_widths.push(if *column == SortColumn::Query {
+            query_width
+        } else {
+            spec.width(labels, *column == sort.column)
+        });
+    }
+    let widths: Vec<Constraint> = col_widths
+        .iter()
+        .map(|width| Constraint::Length(*width))
+        .collect();
+    // The bottom margin gives the header a blank row where we draw the
+    // horizontal rule below the column names.
+    let head = TuiRow::new(head_cells)
+        .bottom_margin(1)
+        .style(Style::default().add_modifier(Modifier::BOLD));
+
+    let rows: Vec<TuiRow> = app
+        .rows
+        .iter()
+        .map(|r| {
+            TuiRow::new(
+                rendered
+                    .iter()
+                    .map(|column| (spec_for(*column).cell)(r))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+
+    let mut title = format!(
+        " Queries · {} match{} of {} · {}",
+        app.rows.len(),
+        if app.rows.len() == 1 { "" } else { "es" },
+        app.rows_all.len(),
+        sort.summary()
+    );
+    if start > 0 || end < scroll.len() {
+        title.push_str(&format!(" · cols {}-{}/{}", start + 1, end, scroll.len()));
+        if start > 0 {
+            title.push_str(" ◀");
+        }
+        if end < scroll.len() {
+            title.push_str(" ▶");
+        }
+    }
+    title.push(' ');
+    let mut title_spans = vec![Span::styled(title, Style::default().fg(ACCENT))];
+    if !hidden.is_empty() {
+        title_spans.push(Span::styled(
+            format!("· ⚠ {} hidden (s, h/H) ", hidden.len()),
+            Style::default().fg(ERROR).add_modifier(Modifier::BOLD),
+        ));
+    }
+    let border_style = if hidden.is_empty() {
+        Style::default().fg(MUTED)
+    } else {
+        // A hidden column is easy to forget about; keep the reminder visible.
+        Style::default().fg(ERROR)
+    };
+
+    let table = Table::new(rows, widths)
+        .header(head)
+        .column_spacing(COLUMN_SPACING)
+        .highlight_spacing(HighlightSpacing::Always)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(border_style)
+                .title(Line::from(title_spans)),
+        )
+        .row_highlight_style(
+            Style::default()
+                .bg(SELECTED_BG)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol(HIGHLIGHT_SYMBOL);
+
+    app.q_table.select(if app.rows.is_empty() {
+        None
+    } else {
+        Some(app.q_selected)
+    });
+    f.render_stateful_widget(table, area, &mut app.q_table);
+
+    // The table has no vertical borders of its own, so paint a divider into
+    // the middle of each inter-column gap. Doing it after the render keeps the
+    // dividers aligned with the current sliding window.
+    let table_inner = area.inner(Margin::new(1, 1));
+    // Header row plus the blank margin row that holds the horizontal rule.
+    let body_height = table_inner.height.saturating_sub(2);
+    let visible_rows = app
+        .rows
+        .len()
+        .saturating_sub(app.q_table.offset())
+        .min(body_height as usize) as u16;
+    draw_column_separators(f, area, &col_widths, visible_rows);
+
+    if app.rows.is_empty() {
+        let msg = if app.rows_all.is_empty() {
+            "No query statistics yet. Press r to refresh."
+        } else {
+            "No query matches the current filters. Press c to clear them or f to edit."
+        };
+        overlay_message(f, area, msg);
+    }
+}
+
+/// Paint the column grid: a muted vertical rule in the middle of each
+/// inter-column gap, plus a horizontal rule on the header's bottom-margin row.
+/// `widths` is in rendered order, with Query first. The spacing is
+/// `COLUMN_SPACING` cells, so each vertical rule keeps one blank cell on each
+/// side.
+fn draw_column_separators(f: &mut Frame, area: Rect, widths: &[u16], visible_rows: u16) {
+    if widths.len() < 2 {
+        return;
+    }
+    let inner = area.inner(Margin::new(1, 1));
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let mut x = inner.x + HIGHLIGHT_SYMBOL.chars().count() as u16;
+    let mut gaps = Vec::with_capacity(widths.len() - 1);
+    for (i, width) in widths.iter().enumerate() {
+        x += *width;
+        if i + 1 < widths.len() {
+            gaps.push(x + COLUMN_SPACING / 2);
+            x += COLUMN_SPACING;
+        }
+    }
+    let rule_y = inner.y + 1;
+    let bottom = (inner.y + 2 + visible_rows).min(inner.bottom());
+    let buf = f.buffer_mut();
+    for y in inner.y..bottom {
+        for &gap in &gaps {
+            if gap < inner.right() {
+                grid_cell(buf, gap, y, "│");
+            }
+        }
+    }
+    if rule_y < inner.bottom() {
+        for x in inner.x..inner.right() {
+            let symbol = if gaps.contains(&x) { "┼" } else { "─" };
+            grid_cell(buf, x, rule_y, symbol);
+        }
+    }
+}
+
+/// Style one grid-line cell without disturbing the row background.
+fn grid_cell(buf: &mut ratatui::buffer::Buffer, x: u16, y: u16, symbol: &str) {
+    let cell = &mut buf[(x, y)];
+    cell.set_symbol(symbol);
+    cell.set_style(Style::default().fg(MUTED).remove_modifier(Modifier::BOLD));
+}
+
+fn draw_sessions(f: &mut Frame, app: &mut App, area: Rect) {
+    let head = TuiRow::new(vec![
+        Cell::from("PID"),
+        Cell::from("User"),
+        Cell::from("Host"),
+        Cell::from("Database"),
+        Cell::from("State"),
+        Cell::from(right("Duration")),
+        Cell::from("Query"),
+    ])
+    .style(
+        Style::default()
+            .fg(Color::Gray)
+            .add_modifier(Modifier::BOLD),
+    );
+
+    let rows: Vec<TuiRow> = app
+        .sessions
+        .iter()
+        .map(|s| {
+            TuiRow::new(vec![
+                Cell::from(s.id.clone()),
+                Cell::from(s.user.clone().unwrap_or_else(|| "—".into())),
+                Cell::from(s.host.clone().unwrap_or_else(|| "—".into())),
+                Cell::from(s.database.clone().unwrap_or_else(|| "—".into())),
+                Cell::from(s.state.clone().unwrap_or_else(|| "—".into())),
+                Cell::from(right(
+                    s.duration_ms.map(fmt_ms).unwrap_or_else(|| "—".into()),
+                )),
+                Cell::from(
+                    s.query
+                        .as_deref()
+                        .map(single_line)
+                        .unwrap_or_else(|| "(idle)".into()),
+                ),
+            ])
+        })
+        .collect();
+
+    let widths = [
+        Constraint::Length(8),
+        Constraint::Length(12),
+        Constraint::Length(17),
+        Constraint::Length(12),
+        Constraint::Length(14),
+        Constraint::Length(10),
+        Constraint::Min(24),
+    ];
+    let table = Table::new(rows, widths)
+        .header(head)
+        .column_spacing(1)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(MUTED))
+                .title(Span::styled(
+                    " Sessions · live connections and current statements ",
+                    Style::default().fg(ACCENT),
+                )),
+        )
+        .row_highlight_style(
+            Style::default()
+                .bg(SELECTED_BG)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▸ ");
+
+    app.s_table.select(if app.sessions.is_empty() {
+        None
+    } else {
+        Some(app.s_selected)
+    });
+    f.render_stateful_widget(table, area, &mut app.s_table);
+
+    if app.sessions.is_empty() {
+        overlay_message(f, area, "No sessions returned. Press r to refresh.");
+    }
+}
+
+fn draw_views(f: &mut Frame, app: &mut App, area: Rect) {
+    let head = TuiRow::new(vec![
+        Cell::from("Name"),
+        Cell::from("Engine"),
+        Cell::from("Sort"),
+        Cell::from("Filters"),
+        Cell::from("Updated"),
+    ])
+    .style(
+        Style::default()
+            .fg(Color::Gray)
+            .add_modifier(Modifier::BOLD),
+    );
+
+    let rows: Vec<TuiRow> = app
+        .views
+        .iter()
+        .map(|v| {
+            TuiRow::new(vec![
+                Cell::from(v.name.clone()),
+                Cell::from(
+                    v.engine
+                        .map(|e| e.label().to_string())
+                        .unwrap_or_else(|| "any".into()),
+                ),
+                Cell::from(v.sort.summary()),
+                Cell::from(truncate(&v.filters.summary(), 90)),
+                Cell::from(short_time(&parse_time(&v.updated_at))),
+            ])
+        })
+        .collect();
+
+    let widths = [
+        Constraint::Length(24),
+        Constraint::Length(11),
+        Constraint::Length(18),
+        Constraint::Min(30),
+        Constraint::Length(18),
+    ];
+    let table = Table::new(rows, widths)
+        .header(head)
+        .column_spacing(1)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(MUTED))
+                .title(Span::styled(
+                    format!(
+                        " Saved views · {} · {} ",
+                        app.views.len(),
+                        app.store.path().display()
+                    ),
+                    Style::default().fg(ACCENT),
+                )),
+        )
+        .row_highlight_style(
+            Style::default()
+                .bg(SELECTED_BG)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▸ ");
+
+    app.v_table.select(if app.views.is_empty() {
+        None
+    } else {
+        Some(app.v_selected)
+    });
+    f.render_stateful_widget(table, area, &mut app.v_table);
+
+    if app.views.is_empty() {
+        overlay_message(
+            f,
+            area,
+            "No saved views yet. Set filters, then press Ctrl+S (or n here) to save one. Press i to import JSON.",
+        );
+    }
+}
+
+fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
+    let status_style = if app.status_is_error {
+        Style::default().fg(ERROR).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(OK)
+    };
+    let status = if app.status.is_empty() {
+        "Ready — press ? for help".to_string()
+    } else {
+        app.status.clone()
+    };
+    let refreshed = app
+        .last_refresh
+        .map(|t| {
+            format!(
+                "  ·  refreshed {}",
+                t.with_timezone(&Local).format("%H:%M:%S")
+            )
+        })
+        .unwrap_or_default();
+    let (keys, context) = footer_hints(app, column_window_overflows(app, area.width));
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(status, status_style),
+            Span::styled(refreshed, Style::default().fg(MUTED)),
+        ]),
+        Line::from(Span::styled(keys, Style::default().fg(MUTED))),
+        Line::from(Span::styled(context, Style::default().fg(MUTED))),
+    ];
+    f.render_widget(Paragraph::new(lines), area);
+}
+
+/// Whether any Queries columns are off-screen, so `←`/`→` would do something.
+/// On a wide terminal every column fits and the footer should not advertise the
+/// keys or the position indicator.
+fn column_window_overflows(app: &App, width: u16) -> bool {
+    if app.tab != Tab::Queries {
+        return false;
+    }
+    let sticky = sticky_columns_for(
+        app.engine,
+        app.sort.column,
+        &app.sticky_columns,
+        &app.column_weights,
+    );
+    let scroll = scroll_columns_for(
+        app.engine,
+        app.sort.column,
+        &sticky,
+        &app.hidden_columns,
+        &app.column_weights,
+    );
+    if scroll.is_empty() {
+        return false;
+    }
+    let labels = app.column_labels;
+    let inner = width.saturating_sub(TABLE_CHROME);
+    let budget = scroll_budget(inner, &sticky, labels, app.sort.column);
+    let (start, end) =
+        visible_scroll_window(&scroll, app.q_col_offset, budget, labels, app.sort.column);
+    start > 0 || end < scroll.len()
+}
+
+/// The first line is global and identical on every normal screen. The second
+/// line is context-specific, and follows the popup while one is open so the
+/// footer never advertises a shortcut that does nothing.
+fn footer_hints(app: &App, cols_overflow: bool) -> (&'static str, &'static str) {
+    const GLOBAL: &str =
+        "1-3/Tab · j/k · Enter · r refresh · A auto · I delay · W save · ? help · q quit";
+    match &app.popup {
+        None => {
+            let context = match app.tab {
+                Tab::Queries if cols_overflow => {
+                    "Queries: s sort · ←→ cols · f filter · c clear · Ctrl+S save view · y copy SQL"
+                }
+                Tab::Queries => {
+                    "Queries: s sort · f filter · c clear · Ctrl+S save view · y copy SQL"
+                }
+                Tab::Sessions => "Sessions: Enter full statement · y copy statement",
+                Tab::Views => "Views: Enter apply · n save · d delete · e/E export · i import",
+            };
+            (GLOBAL, context)
+        }
+        Some(Popup::Help { .. }) => (
+            "Help: ↑↓/PgUp/PgDn scroll · A auto · W save · Esc/Enter close",
+            "",
+        ),
+        Some(Popup::Sort { .. }) => (SORT_POPUP_HINTS, ""),
+        Some(Popup::Filter(_)) => (
+            "Filters: Tab/↑↓ field · ←→ move · Enter apply · Esc cancel",
+            "",
+        ),
+        Some(Popup::SaveView { .. }) => ("Type a view name · Enter save · Esc cancel", ""),
+        Some(Popup::ConfirmOverwrite { .. }) => ("y/Enter overwrite · n/Esc cancel", ""),
+        Some(Popup::ConfirmDelete { .. }) => ("y/Enter delete · n/Esc cancel", ""),
+        Some(Popup::ConfirmResetSettings { .. }) => ("y/Enter reset settings · n/Esc cancel", ""),
+        Some(Popup::RefreshInterval { .. }) => (
+            "Interval: type seconds · Enter apply · W apply & save · Esc cancel",
+            "",
+        ),
+        Some(Popup::Path { .. }) => ("Type a path · Enter confirm · Esc cancel", ""),
+        Some(Popup::Detail { plan_query, .. }) => {
+            if app.is_plan_popup() {
+                (
+                    "EXPLAIN: ↑↓/PgUp/PgDn scroll · A auto · W save · y copy · Esc back",
+                    "",
+                )
+            } else if plan_query.is_some() {
+                (
+                    "Detail: ↑↓/PgDn · x EXPLAIN · y SQL · Y panel · A auto · W save · Esc close",
+                    "",
+                )
+            } else {
+                (
+                    "Detail: ↑↓/PgDn scroll · A auto · W save · y copy · Esc close",
+                    "",
+                )
+            }
+        }
+        Some(Popup::Error { .. }) => ("Error: A auto · W save · y copy · Esc/Enter close", ""),
+    }
+}
+
+fn weight_text(column: SortColumn, weight: i32) -> String {
+    if column == SortColumn::Query {
+        "w=—".to_string()
+    } else if weight > 0 {
+        format!("w=+{weight}")
+    } else {
+        format!("w={weight}")
+    }
+}
+
+fn weight_style(column: SortColumn, weight: i32) -> Style {
+    if column == SortColumn::Query || weight == 0 {
+        Style::default().fg(MUTED)
+    } else if weight > 0 {
+        Style::default().fg(OK)
+    } else {
+        Style::default().fg(Color::Yellow)
+    }
+}
+
+fn draw_popup(f: &mut Frame, app: &App, popup: &mut Popup) {
+    match popup {
+        Popup::Help { scroll } => {
+            let area = centered(
+                f.area(),
+                (f.area().width * 75 / 100).max(50),
+                (f.area().height * 85 / 100).max(12),
+            );
+            let items: Vec<Line> = vec![
+                help_line("Global", ""),
+                help_line(
+                    "1 / 2 / 3, Tab",
+                    "switch between Queries, Sessions and Saved views",
+                ),
+                help_line("r / R", "refresh current tab / refresh everything"),
+                help_line("A", "toggle auto-refresh"),
+                help_line("I", "set the auto-refresh delay in seconds"),
+                help_line("Ctrl+S", "save the current filters and ordering as a view"),
+                help_line("W", "save current settings to the TOML file"),
+                help_line("Ctrl+W", "reset the TOML settings file to defaults"),
+                help_line("y", "copy SQL or the current plan/detail/error text"),
+                help_line(
+                    "Y",
+                    "copy the whole query-detail panel (metrics, diagnosis, schema and SQL)",
+                ),
+                help_line(
+                    "▌N (in EXPLAIN)",
+                    "plan step N; its color matches the query text and step tags",
+                ),
+                help_line("? / F1", "this help"),
+                help_line(
+                    "Mouse wheel",
+                    "scroll long popups or move the list selection",
+                ),
+                help_line("q / Ctrl+C", "quit"),
+                Line::from(""),
+                help_line("Queries", ""),
+                help_line("j / k, PgUp/PgDn", "move the selection"),
+                help_line(
+                    "← / →",
+                    "slide the Queries column window; Query and pinned columns stay visible",
+                ),
+                help_line(
+                    "Enter",
+                    "query details: full text, metrics, diagnosis, table columns/indexes",
+                ),
+                help_line("x (in a detail)", "EXPLAIN; cached until the detail closes"),
+                help_line(
+                    "Esc (in EXPLAIN)",
+                    "return to the query detail; the plan stays cached",
+                ),
+                help_line(
+                    "s",
+                    "choose the sort column (sort key first, then pinned, then the rest); Enter applies, Space pins, d flips direction",
+                ),
+                help_line(
+                    "+ / - (or = / _)",
+                    "raise/lower the highlighted column's display weight; 0 restores the default order; W saves",
+                ),
+                help_line(
+                    "0-9 (in the sort popup)",
+                    "set the highlighted column's display weight directly; 0 clears it; W saves",
+                ),
+                help_line(
+                    "h (in the sort popup)",
+                    "hide or show the highlighted column; pinned columns cannot be hidden",
+                ),
+                help_line(
+                    "H (in the sort popup)",
+                    "hide all hideable columns, or show them all when every one is hidden",
+                ),
+                help_line(
+                    "L",
+                    "toggle compact / full column names in the table and sort popup; W saves",
+                ),
+                help_line("f", "edit filters (Tab/↑↓ move, Enter apply, Esc cancel)"),
+                help_line("c", "clear all filters"),
+                Line::from(""),
+                help_line("Sessions", ""),
+                help_line("Enter", "show the full current statement"),
+                Line::from(""),
+                help_line("Saved views", ""),
+                help_line("Enter", "apply the selected view"),
+                help_line("n", "save current filters as a new view"),
+                help_line("d / e / E", "delete / export selected / export all views"),
+                help_line("i", "import views from a JSON file"),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "Filter and sort criteria use engine-neutral names; metrics an engine cannot provide are hidden from the table and sort list.",
+                    Style::default().fg(MUTED),
+                )),
+            ];
+            render_popup_paragraph(
+                f,
+                area,
+                " Help ",
+                Paragraph::new(items)
+                    .wrap(Wrap { trim: false })
+                    .scroll((*scroll, 0)),
+                "↑↓/PgUp/PgDn scroll · Esc / ? close",
+            );
+        }
+        Popup::Sort {
+            selected,
+            direction,
+            columns,
+            ..
+        } => {
+            let height = (columns.len() as u16 + 5).min(f.area().height);
+            let area = centered(f.area(), 76, height);
+            let items: Vec<ListItem> = columns
+                .iter()
+                .enumerate()
+                .map(|(index, col)| {
+                    let current = *col == app.sort.column;
+                    let shown_direction = if index == *selected {
+                        direction.or_else(|| current.then_some(app.sort.desc))
+                    } else if direction.is_none() && current {
+                        Some(app.sort.desc)
+                    } else {
+                        None
+                    };
+                    let arrow = match shown_direction {
+                        Some(true) => "▼",
+                        Some(false) => "▲",
+                        None => " ",
+                    };
+                    let label = format!("{arrow} {}", app.column_labels.label(*col));
+                    let hidden = app.hidden_columns.contains(col);
+                    let mark = if hidden {
+                        "✕"
+                    } else if app.sticky_columns.contains(col) {
+                        "*"
+                    } else {
+                        " "
+                    };
+                    let label_style = if current {
+                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                    };
+                    let mark_style = if hidden {
+                        Style::default().fg(ERROR).add_modifier(Modifier::BOLD)
+                    } else {
+                        label_style
+                    };
+                    let hint = if *col == SortColumn::Query {
+                        "always first · cannot be weighted"
+                    } else {
+                        col.hint().unwrap_or("")
+                    };
+                    let weight = app.column_weights.get(col).copied().unwrap_or(0);
+                    let weight_label = weight_text(*col, weight);
+                    ListItem::new(Line::from(vec![
+                        Span::styled(format!("{label:<22}"), label_style),
+                        Span::styled(mark.to_string(), mark_style),
+                        Span::raw(" "),
+                        Span::styled(format!("{weight_label:<6}"), weight_style(*col, weight)),
+                        Span::raw(" "),
+                        Span::styled(hint.to_string(), Style::default().fg(MUTED)),
+                    ]))
+                })
+                .collect();
+            let mut state = ListState::default();
+            state.select(Some(*selected));
+            let list = List::new(items)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(ACCENT))
+                        .title(SORT_POPUP_TITLE),
+                )
+                .highlight_style(
+                    Style::default()
+                        .bg(SELECTED_BG)
+                        .add_modifier(Modifier::BOLD),
+                )
+                .highlight_symbol("▸ ");
+            f.render_widget(Clear, area);
+            f.render_stateful_widget(list, area, &mut state);
+        }
+        Popup::Filter(form) => {
+            let height = (FILTER_FIELDS.len() as u16 + 7).min(f.area().height);
+            let area = centered(f.area(), 88, height);
+            f.render_widget(Clear, area);
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(ACCENT))
+                .title(" Filters — Tab/↑↓ move · Enter apply · Esc cancel ");
+            let inner = block.inner(area);
+            f.render_widget(block, area);
+            let mut lines = Vec::new();
+            for (i, field_label) in FILTER_FIELDS.iter().enumerate() {
+                let selected = i == form.selected;
+                let cursor = if selected { "▶ " } else { "  " };
+                let label = format!("{field_label:<30}");
+                let value = if FilterForm::is_toggle(i) {
+                    let on = form.value(i) == "yes";
+                    format!(
+                        "[{}] {}",
+                        if on { "x" } else { " " },
+                        if on { "on" } else { "off" }
+                    )
+                } else {
+                    let v = form.value(i);
+                    if selected { format!("{v}▏") } else { v }
+                };
+                let style = if selected {
+                    Style::default()
+                        .bg(SELECTED_BG)
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                let content = format!("{cursor}{label} {value}");
+                let padded = format!("{content:<width$}", width = inner.width as usize);
+                lines.push(Line::from(Span::styled(padded, style)));
+            }
+            lines.push(Line::from(""));
+            if let Some(err) = &form.error {
+                lines.push(Line::from(Span::styled(
+                    format!("⚠ {err}"),
+                    Style::default().fg(ERROR),
+                )));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "Space toggles on/off · empty fields ignored · criteria are ANDed.",
+                    Style::default().fg(MUTED),
+                )));
+            }
+            f.render_widget(Paragraph::new(lines), inner);
+        }
+        Popup::SaveView { name } => {
+            let area = centered(f.area(), 64, 7);
+            let text = vec![
+                Line::from("Save the current filters and ordering as a reusable view."),
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled("Name: ", Style::default().fg(MUTED)),
+                    Span::raw(name.clone()),
+                    Span::styled("▏", Style::default().fg(ACCENT)),
+                ]),
+            ];
+            render_popup_paragraph(
+                f,
+                area,
+                " Save view ",
+                Paragraph::new(text).wrap(Wrap { trim: false }),
+                "Enter save · Esc cancel",
+            );
+        }
+        Popup::ConfirmOverwrite { name } => {
+            let area = centered(f.area(), 64, 7);
+            let text = vec![
+                Line::from(format!("A view named \"{name}\" already exists.")),
+                Line::from("Overwrite it with the current filters and ordering?"),
+            ];
+            render_popup_paragraph(
+                f,
+                area,
+                " Overwrite view? ",
+                Paragraph::new(text).wrap(Wrap { trim: false }),
+                "y/Enter overwrite · n/Esc cancel",
+            );
+        }
+        Popup::ConfirmDelete { name, .. } => {
+            let area = centered(f.area(), 64, 7);
+            let text = vec![Line::from(format!("Delete the saved view \"{name}\"?"))];
+            render_popup_paragraph(
+                f,
+                area,
+                " Delete view? ",
+                Paragraph::new(text).wrap(Wrap { trim: false }),
+                "y/Enter delete · n/Esc cancel",
+            );
+        }
+        Popup::ConfirmResetSettings { path } => {
+            let area = centered(f.area(), 76, 8);
+            let text = vec![
+                Line::from("Overwrite the settings file with the built-in defaults?"),
+                Line::from(""),
+                Line::from(Span::styled(
+                    path.display().to_string(),
+                    Style::default().fg(MUTED),
+                )),
+                Line::from("Current session values stay active until restart."),
+            ];
+            render_popup_paragraph(
+                f,
+                area,
+                " Reset settings? ",
+                Paragraph::new(text).wrap(Wrap { trim: false }),
+                "y/Enter reset · n/Esc cancel",
+            );
+        }
+        Popup::RefreshInterval { value, error } => {
+            let area = centered(f.area(), 70, 10);
+            let state = if app.auto_refresh { "on" } else { "off" };
+            let mut text = vec![
+                Line::from("How often the Queries/Sessions views refresh automatically."),
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled("Seconds: ", Style::default().fg(MUTED)),
+                    Span::raw(value.clone()),
+                    Span::styled("▏", Style::default().fg(ACCENT)),
+                ]),
+                Line::from(Span::styled(
+                    format!("Auto-refresh is currently {state}."),
+                    Style::default().fg(MUTED),
+                )),
+                Line::from(Span::styled(
+                    "Backspace edits · Ctrl+U clears.",
+                    Style::default().fg(MUTED),
+                )),
+            ];
+            if let Some(err) = error {
+                text.push(Line::from(Span::styled(
+                    err.clone(),
+                    Style::default().fg(ERROR),
+                )));
+            }
+            render_popup_paragraph(
+                f,
+                area,
+                " Refresh interval ",
+                Paragraph::new(text).wrap(Wrap { trim: false }),
+                "Enter apply · W apply & save · Esc cancel",
+            );
+        }
+        Popup::Path { action, value } => {
+            let (title, hint, what) = match action {
+                PathAction::ExportSelected => (
+                    " Export view to JSON ",
+                    "Enter export · Esc cancel",
+                    "File path for the selected view:",
+                ),
+                PathAction::ExportAll => (
+                    " Export all views to JSON ",
+                    "Enter export · Esc cancel",
+                    "File path for all saved views:",
+                ),
+                PathAction::Import => (
+                    " Import views from JSON ",
+                    "Enter import · Esc cancel",
+                    "Path of the JSON file to import:",
+                ),
+            };
+            let area = centered(f.area(), 76, 7);
+            let text = vec![
+                Line::from(what),
+                Line::from(""),
+                Line::from(vec![
+                    Span::raw(value.clone()),
+                    Span::styled("▏", Style::default().fg(ACCENT)),
+                ]),
+                Line::from(Span::styled(
+                    "Existing names are kept; imported duplicates are renamed.",
+                    Style::default().fg(MUTED),
+                )),
+            ];
+            render_popup_paragraph(
+                f,
+                area,
+                title,
+                Paragraph::new(text).wrap(Wrap { trim: false }),
+                hint,
+            );
+        }
+        Popup::Detail {
+            title,
+            lines,
+            styled_lines,
+            scroll,
+            plan_query,
+        } => {
+            let area = centered(
+                f.area(),
+                (f.area().width * 85 / 100).max(40),
+                (f.area().height * 85 / 100).max(10),
+            );
+            let inner = Block::default().borders(Borders::ALL).inner(area);
+            let body = lines.join("\n");
+
+            // Decide whether a scrollbar is needed using the full content
+            // width; when it is, reserve the last column for the bar and
+            // recompute wrapping at the narrower width.
+            let probe = match styled_lines {
+                Some(styled) => Paragraph::new(styled.clone()).wrap(Wrap { trim: false }),
+                None => Paragraph::new(body.as_str()).wrap(Wrap { trim: false }),
+            };
+            let needs_scrollbar =
+                inner.width > 2 && probe.line_count(inner.width) > inner.height as usize;
+            let content_area = if needs_scrollbar {
+                Rect {
+                    width: inner.width - 1,
+                    ..inner
+                }
+            } else {
+                inner
+            };
+            let paragraph = match styled_lines {
+                Some(styled) => Paragraph::new(styled.clone()).wrap(Wrap { trim: false }),
+                None => Paragraph::new(body.as_str()).wrap(Wrap { trim: false }),
+            };
+            let total_lines = paragraph.line_count(content_area.width);
+            let max_scroll = total_lines.saturating_sub(inner.height as usize) as u16;
+            *scroll = (*scroll).min(max_scroll);
+
+            let percent = if max_scroll > 0 {
+                let pct = ((*scroll as f64 / max_scroll as f64) * 100.0).round() as u32;
+                format!("{pct}% · ")
+            } else {
+                String::new()
+            };
+            let hint = if app.is_plan_popup() {
+                format!(" Esc back · {percent}↑↓/PgDn scroll ")
+            } else if plan_query.is_some() {
+                format!(" x EXPLAIN · {percent}↑↓/PgDn scroll · Esc close ")
+            } else {
+                format!(" {percent}↑↓/PgDn scroll · Esc close ")
+            };
+
+            f.render_widget(Clear, area);
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(ACCENT))
+                .title(format!(" {title} "))
+                .title_bottom(Line::from(Span::styled(hint, Style::default().fg(MUTED))));
+            f.render_widget(block, area);
+            f.render_widget(paragraph.scroll((*scroll, 0)), content_area);
+
+            if needs_scrollbar && max_scroll > 0 {
+                let scrollbar_area = Rect {
+                    x: inner.x + inner.width - 1,
+                    y: inner.y,
+                    width: 1,
+                    height: inner.height,
+                };
+                // ratatui positions the thumb against content_length-1. Using
+                // total_lines here leaves the thumb short of the bottom by
+                // roughly viewport/content. Scrollbar content is really the
+                // number of possible top-line positions (max_scroll + 1), so
+                // position==max_scroll maps to the very end of the track.
+                let scrollbar_positions = (max_scroll as usize).saturating_add(1);
+                let mut state = ScrollbarState::new(scrollbar_positions)
+                    .position(*scroll as usize)
+                    .viewport_content_length(inner.height as usize);
+                let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                    .thumb_style(Style::default().fg(ACCENT))
+                    .track_style(Style::default().fg(MUTED))
+                    .begin_style(Style::default().fg(MUTED))
+                    .end_style(Style::default().fg(MUTED));
+                f.render_stateful_widget(scrollbar, scrollbar_area, &mut state);
+            }
+        }
+        Popup::Error { title, body } => {
+            let area = centered(
+                f.area(),
+                (f.area().width * 80 / 100).max(40),
+                (f.area().height * 60 / 100).max(8),
+            );
+            f.render_widget(Clear, area);
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(ERROR))
+                .title(Span::styled(
+                    format!(" {title} "),
+                    Style::default().fg(ERROR).add_modifier(Modifier::BOLD),
+                ));
+            let inner = block.inner(area);
+            f.render_widget(block, area);
+            f.render_widget(
+                Paragraph::new(format!("{body}\n\nPress Esc or Enter to close."))
+                    .wrap(Wrap { trim: false })
+                    .style(Style::default().fg(Color::White)),
+                inner,
+            );
+        }
+    }
+}
+
+fn render_popup_paragraph(
+    f: &mut Frame,
+    area: Rect,
+    title: &str,
+    paragraph: Paragraph,
+    hint: &str,
+) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT))
+        .title(format!(" {title} "));
+    let inner = block.inner(area);
+    f.render_widget(Clear, area);
+    f.render_widget(block, area);
+    let hint_line = Line::from(Span::styled(hint.to_string(), Style::default().fg(MUTED)));
+    let layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .split(inner);
+    f.render_widget(paragraph, layout[0]);
+    f.render_widget(Paragraph::new(hint_line), layout[1]);
+}
+
+fn overlay_message(f: &mut Frame, area: Rect, msg: &str) {
+    if area.height < 4 || area.width < 20 {
+        return;
+    }
+    let width = (msg.chars().count() as u16 + 4).min(area.width.saturating_sub(4));
+    let rect = Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + area.height / 2,
+        width,
+        height: 1,
+    };
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            msg.to_string(),
+            Style::default().fg(MUTED),
+        ))),
+        rect,
+    );
+}
+
+fn centered(area: Rect, width: u16, height: u16) -> Rect {
+    let w = width.min(area.width);
+    let h = height.min(area.height);
+    Rect {
+        x: area.x + (area.width.saturating_sub(w)) / 2,
+        y: area.y + (area.height.saturating_sub(h)) / 2,
+        width: w,
+        height: h,
+    }
+}
+
+fn right(s: impl Into<String>) -> Line<'static> {
+    Line::from(s.into()).alignment(Alignment::Right)
+}
+
+fn na_style(missing: bool) -> Style {
+    if missing {
+        Style::default().fg(MUTED)
+    } else {
+        Style::default()
+    }
+}
+
+fn single_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else if max <= 1 {
+        "…".to_string()
+    } else {
+        let mut out: String = s.chars().take(max - 1).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn short_time(dt: &Option<DateTime<Local>>) -> String {
+    match dt {
+        Some(dt) => dt.format("%Y-%m-%d %H:%M").to_string(),
+        None => "—".to_string(),
+    }
+}
+
+fn parse_time(s: &str) -> Option<DateTime<Local>> {
+    chrono::DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|d| d.with_timezone(&Local))
+}
+
+fn help_line(keys: &str, description: &str) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(
+            format!("{keys:<22}"),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(description.to_string(), Style::default()),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::StartupSettings;
+    use crate::config;
+    use crate::db::demo::DemoSource;
+    use crate::model::{
+        COLUMN_ORDER, ColumnLabels, ColumnWeights, Engine, SortColumn, SortSpec, hideable_columns,
+    };
+    use crate::store::Store;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use std::path::PathBuf;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    fn wheel(kind: MouseEventKind) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column: 10,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for c in text.chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+    }
+
+    /// Select a column in the open sort popup by identity. The popup is ordered
+    /// by weights, so counting `Down` presses would couple tests to the order.
+    fn highlight_sort_column(app: &mut App, column: SortColumn) {
+        let Some(Popup::Sort {
+            selected,
+            direction,
+            columns,
+            ..
+        }) = &mut app.popup
+        else {
+            panic!("sort popup is not open");
+        };
+        *selected = columns
+            .iter()
+            .position(|candidate| *candidate == column)
+            .unwrap_or_else(|| panic!("{} is not in the sort popup", column.label()));
+        *direction = None;
+    }
+
+    /// X position of a column header, used to detect width jumps.
+    fn header_x(screen: &str, label: &str) -> usize {
+        screen
+            .lines()
+            .find(|line| {
+                line.contains("Query") && line.contains(label) && !line.contains("Queries ·")
+            })
+            .unwrap_or_else(|| panic!("header line containing {label} not found"))
+            .find(label)
+            .expect("label position")
+    }
+
+    struct Fixture {
+        app: App,
+        store_path: PathBuf,
+        config_path: PathBuf,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", self.store_path.display()));
+            }
+            let _ = std::fs::remove_file(&self.config_path);
+        }
+    }
+
+    fn fixture() -> Fixture {
+        fixture_engine(Engine::Demo)
+    }
+
+    fn fixture_engine(engine: Engine) -> Fixture {
+        fixture_startup(
+            engine,
+            StartupSettings {
+                auto_refresh: false,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn fixture_startup(engine: Engine, startup: StartupSettings) -> Fixture {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let store_path = std::env::temp_dir().join(format!(
+            "db_tools_ui_test_{}_{}_{}.sqlite3",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            seq
+        ));
+        let config_path = store_path.with_extension("toml");
+        let store = Store::open(&store_path).unwrap();
+        let mut startup = startup;
+        startup.config_path = config_path.clone();
+        let app = App::new(
+            Box::new(DemoSource::new()),
+            store,
+            engine,
+            "synthetic demo dataset".into(),
+            startup,
+        );
+        Fixture {
+            app,
+            store_path,
+            config_path,
+        }
+    }
+
+    fn render(app: &mut App, width: u16, height: u16) -> String {
+        let buffer = render_buffer(app, width, height);
+        screen_of(&buffer, width)
+    }
+
+    fn render_buffer(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, app)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn screen_of(buffer: &ratatui::buffer::Buffer, width: u16) -> String {
+        buffer
+            .content()
+            .chunks(width as usize)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Whether a Queries table header row contains `label` (the status line may
+    /// also mention a column name, so search only the header row).
+    fn header_has(screen: &str, label: &str) -> bool {
+        screen.lines().any(|line| {
+            line.contains("Query") && line.contains(label) && !line.contains("Queries ·")
+        })
+    }
+
+    #[test]
+    fn renders_query_table_and_tabs() {
+        let mut fx = fixture();
+        let screen = render(&mut fx.app, 140, 40);
+        assert!(screen.contains("db_tools"));
+        assert!(screen.contains("Queries"));
+        assert!(screen.contains("Sessions"));
+        assert!(screen.contains("Saved views"));
+        assert!(screen.contains("Rows examined"));
+        assert!(screen.contains("Rows returned"));
+        // Table column shows the summary ("orders +1"), which stays inside the
+        // column width even though the Query cell is clipped by the sliding
+        // window.
+        assert!(screen.contains("orders"));
+        assert!(screen.contains("21 / 21 rows"));
+        let schema_header = screen.find("Schema").expect("schema column header");
+        let table_header = screen.find("Table").expect("table column header");
+        assert!(
+            schema_header < table_header,
+            "Schema must be displayed before Table"
+        );
+    }
+
+    #[test]
+    fn sort_popup_changes_ordering() {
+        let mut fx = fixture();
+        fx.app.handle_key(key(KeyCode::Char('s')));
+        let screen = render(&mut fx.app, 140, 40);
+        assert!(screen.contains("Sort by"));
+        assert!(screen.contains("Rows examined"));
+        fx.app.handle_key(key(KeyCode::Down)); // Total time -> Calls (sticky)
+        fx.app.handle_key(key(KeyCode::Down)); // Calls -> Mean time
+        fx.app.handle_key(key(KeyCode::Enter));
+        assert_eq!(fx.app.sort.column, SortColumn::MeanTime);
+        assert!(fx.app.sort.desc);
+        assert!(fx.app.popup.is_none());
+    }
+
+    #[test]
+    fn sort_popup_orders_sort_key_then_sticky_then_rest() {
+        fn popup_columns(app: &App) -> (Vec<SortColumn>, usize) {
+            match &app.popup {
+                Some(Popup::Sort {
+                    columns, selected, ..
+                }) => (columns.clone(), *selected),
+                _ => panic!("sort popup closed"),
+            }
+        }
+
+        let mut fx = fixture();
+        fx.app.handle_key(key(KeyCode::Char('s')));
+        let (columns, selected) = popup_columns(&fx.app);
+        // Default sort TotalTime leads; the other pinned column follows.
+        assert_eq!(selected, 0);
+        assert_eq!(
+            &columns[..3],
+            &[
+                SortColumn::TotalTime,
+                SortColumn::Calls,
+                SortColumn::MeanTime
+            ]
+        );
+        assert_eq!(columns.last(), Some(&SortColumn::Query));
+
+        // Pinning a column moves it into the sticky group immediately.
+        highlight_sort_column(&mut fx.app, SortColumn::Schema);
+        fx.app.handle_key(key(KeyCode::Char(' ')));
+        let (columns, selected) = popup_columns(&fx.app);
+        assert_eq!(
+            &columns[..3],
+            &[SortColumn::TotalTime, SortColumn::Calls, SortColumn::Schema]
+        );
+        assert_eq!(columns[selected], SortColumn::Schema);
+
+        // Changing the sort key moves it to the front; the old key returns to
+        // the sticky group in COLUMN_ORDER order.
+        highlight_sort_column(&mut fx.app, SortColumn::MeanTime);
+        fx.app.handle_key(key(KeyCode::Char('d')));
+        let (columns, selected) = popup_columns(&fx.app);
+        assert_eq!(columns[0], SortColumn::MeanTime);
+        assert_eq!(
+            &columns[1..4],
+            &[SortColumn::Calls, SortColumn::TotalTime, SortColumn::Schema]
+        );
+        assert_eq!(columns[selected], SortColumn::MeanTime);
+    }
+
+    #[test]
+    fn sort_popup_d_previews_and_enter_keeps_the_direction() {
+        let mut fx = fixture_startup(
+            Engine::Demo,
+            StartupSettings {
+                sort: SortSpec {
+                    column: SortColumn::MeanTime,
+                    desc: true,
+                },
+                ..Default::default()
+            },
+        );
+
+        fx.app.handle_key(key(KeyCode::Char('s')));
+        fx.app.handle_key(key(KeyCode::Char('d')));
+        assert!(
+            !fx.app.sort.desc,
+            "d must reorder the table immediately as a preview"
+        );
+        assert!(
+            fx.app
+                .rows
+                .windows(2)
+                .all(|pair| pair[0].mean_time_ms <= pair[1].mean_time_ms),
+            "the preview should sort the rows ascending"
+        );
+        assert!(matches!(
+            fx.app.popup,
+            Some(Popup::Sort {
+                direction: Some(false),
+                ..
+            })
+        ));
+
+        fx.app.handle_key(key(KeyCode::Enter));
+        assert_eq!(fx.app.sort.column, SortColumn::MeanTime);
+        assert!(
+            !fx.app.sort.desc,
+            "Enter must not toggle the direction again"
+        );
+        assert!(fx.app.popup.is_none());
+    }
+
+    #[test]
+    fn sort_popup_esc_reverts_the_live_preview() {
+        let mut fx = fixture_startup(
+            Engine::Demo,
+            StartupSettings {
+                sort: SortSpec {
+                    column: SortColumn::MeanTime,
+                    desc: true,
+                },
+                ..Default::default()
+            },
+        );
+
+        fx.app.handle_key(key(KeyCode::Char('s')));
+        fx.app.handle_key(key(KeyCode::Char('d')));
+        assert!(!fx.app.sort.desc);
+
+        fx.app.handle_key(key(KeyCode::Esc));
+        assert!(
+            fx.app.sort.desc,
+            "Esc should restore the original direction"
+        );
+        assert!(fx.app.popup.is_none());
+        assert!(
+            fx.app
+                .rows
+                .windows(2)
+                .all(|pair| pair[0].mean_time_ms >= pair[1].mean_time_ms),
+            "the original ordering should be restored"
+        );
+    }
+
+    #[test]
+    fn l_toggles_compact_and_full_column_labels_and_w_saves() {
+        let mut fx = fixture();
+
+        let full = render(&mut fx.app, 95, 30);
+        assert!(full.contains("Rows examined"));
+        assert!(full.contains("cols 1-2/11 ▶"));
+
+        fx.app.handle_key(key(KeyCode::Char('L')));
+        assert_eq!(fx.app.column_labels, ColumnLabels::Compact);
+        assert!(fx.app.status.contains("Column labels: compact"));
+
+        let compact = render(&mut fx.app, 95, 30);
+        assert!(compact.contains("Schema/DB"));
+        assert!(compact.contains("Rows exam"));
+        assert!(!compact.contains("Rows examined"));
+        // Compact names are narrower, so one more column fits.
+        assert!(compact.contains("cols 1-3/11 ▶"));
+
+        fx.app.handle_key(key(KeyCode::Char('W')));
+        let saved = config::load(Some(&fx.config_path))
+            .unwrap()
+            .resolve(&config::Overrides::default())
+            .unwrap();
+        assert_eq!(saved.column_labels, ColumnLabels::Compact);
+
+        // The toggle also works while the sort popup is open.
+        fx.app.handle_key(key(KeyCode::Char('s')));
+        fx.app.handle_key(key(KeyCode::Char('L')));
+        assert_eq!(fx.app.column_labels, ColumnLabels::Full);
+        assert!(fx.app.status.contains("Column labels: full"));
+    }
+
+    #[test]
+    fn sort_popup_w_saves_the_pending_direction_to_toml() {
+        let mut fx = fixture_startup(
+            Engine::Demo,
+            StartupSettings {
+                sort: SortSpec {
+                    column: SortColumn::MeanTime,
+                    desc: true,
+                },
+                ..Default::default()
+            },
+        );
+
+        fx.app.handle_key(key(KeyCode::Char('s')));
+        fx.app.handle_key(key(KeyCode::Char('d')));
+        fx.app.handle_key(key(KeyCode::Char('W')));
+
+        let saved = config::load(Some(&fx.config_path))
+            .unwrap()
+            .resolve(&config::Overrides::default())
+            .unwrap();
+        assert_eq!(saved.sort.column, SortColumn::MeanTime);
+        assert!(!saved.sort.desc, "pending direction must be saved to TOML");
+    }
+
+    #[test]
+    fn sort_popup_w_does_not_flip_the_current_direction_without_d() {
+        let mut fx = fixture_startup(
+            Engine::Demo,
+            StartupSettings {
+                sort: SortSpec {
+                    column: SortColumn::MeanTime,
+                    desc: true,
+                },
+                ..Default::default()
+            },
+        );
+
+        fx.app.handle_key(key(KeyCode::Char('s')));
+        fx.app.handle_key(key(KeyCode::Char('W')));
+
+        let saved = config::load(Some(&fx.config_path))
+            .unwrap()
+            .resolve(&config::Overrides::default())
+            .unwrap();
+        assert!(saved.sort.desc, "W must save the current direction");
+    }
+
+    #[test]
+    fn filter_save_apply_and_delete_view() {
+        let mut fx = fixture();
+        // Filter on query text.
+        fx.app.handle_key(key(KeyCode::Char('f')));
+        type_text(&mut fx.app, "orders");
+        let screen = render(&mut fx.app, 140, 40);
+        assert!(screen.contains("Filters"));
+        fx.app.handle_key(key(KeyCode::Enter));
+        assert_eq!(fx.app.filter.query_contains, "orders");
+        assert!(!fx.app.rows.is_empty());
+        assert!(fx.app.rows.iter().all(|r| r.query.contains("orders")));
+
+        // Save it under a name.
+        fx.app.handle_key(ctrl('s'));
+        type_text(&mut fx.app, "order drilldown");
+        fx.app.handle_key(key(KeyCode::Enter));
+        assert_eq!(fx.app.views.len(), 1);
+        assert_eq!(fx.app.views[0].name, "order drilldown");
+        assert!(fx.app.status.contains("Saved view"));
+
+        // The saved view is listed, then applied from the Saved views tab.
+        fx.app.handle_key(key(KeyCode::Char('3')));
+        let screen = render(&mut fx.app, 140, 40);
+        assert!(screen.contains("order drilldown"));
+        assert!(screen.contains("order drilldown") && screen.contains("query ~"));
+        fx.app.handle_key(key(KeyCode::Enter));
+        assert_eq!(fx.app.tab, Tab::Queries);
+        assert_eq!(fx.app.filter.query_contains, "orders");
+
+        // Delete it.
+        fx.app.handle_key(key(KeyCode::Char('3')));
+        fx.app.handle_key(key(KeyCode::Char('d')));
+        let screen = render(&mut fx.app, 140, 40);
+        assert!(screen.contains("Delete the saved view"));
+        fx.app.handle_key(key(KeyCode::Char('y')));
+        assert!(fx.app.views.is_empty());
+    }
+
+    #[test]
+    fn help_and_detail_popups_render() {
+        let mut fx = fixture();
+        fx.app.handle_key(key(KeyCode::Char('?')));
+        let screen = render(&mut fx.app, 140, 40);
+        assert!(screen.contains("Help"));
+        assert!(screen.contains("save the current filters"));
+        fx.app.handle_key(key(KeyCode::Esc));
+
+        fx.app.handle_key(key(KeyCode::Enter));
+        let screen = render(&mut fx.app, 140, 40);
+        assert!(screen.contains("Query detail"));
+        assert!(screen.contains("Digest:"));
+        assert!(screen.contains("Rows examined (MySQL):"));
+        match &fx.app.popup {
+            Some(Popup::Detail { lines, .. }) => {
+                assert!(lines.iter().any(|l| l.contains("Schema objects:")));
+                assert!(
+                    lines
+                        .iter()
+                        .any(|l| l.contains("Table schema and indexes:"))
+                );
+                assert!(lines.iter().any(|l| l.contains("customer_id")));
+                assert!(lines.iter().any(|l| l.contains("PRIMARY")));
+            }
+            _ => panic!("expected query detail popup"),
+        }
+        // Scroll to the end and make sure the metadata section is reachable.
+        fx.app.handle_key(key(KeyCode::End));
+        let screen = render(&mut fx.app, 140, 40);
+        assert!(screen.contains("uq_customers_email"));
+        fx.app.handle_key(key(KeyCode::Esc));
+    }
+
+    #[test]
+    fn explain_query_can_be_positioned_first() {
+        let mut fx = fixture_startup(
+            Engine::Demo,
+            StartupSettings {
+                auto_refresh: false,
+                explain_query_position: crate::config::ExplainQueryPosition::First,
+                ..Default::default()
+            },
+        );
+        fx.app.handle_key(key(KeyCode::Enter));
+        fx.app.handle_key(key(KeyCode::Char('x')));
+        match &fx.app.popup {
+            Some(Popup::Detail { lines, .. }) => {
+                let query_at = lines
+                    .iter()
+                    .position(|line| line.starts_with("Query text (normalized)"))
+                    .expect("query section");
+                let breakdown_at = lines
+                    .iter()
+                    .position(|line| line.starts_with("Estimated cost breakdown"))
+                    .expect("breakdown");
+                let plan_at = lines
+                    .iter()
+                    .position(|line| line == "Execution plan:")
+                    .expect("execution plan");
+                assert!(query_at < breakdown_at);
+                assert!(query_at < plan_at);
+            }
+            _ => panic!("expected EXPLAIN popup"),
+        }
+    }
+
+    #[test]
+    fn diagnosis_and_explain_popup_work() {
+        let mut fx = fixture();
+        fx.app.handle_key(key(KeyCode::Enter));
+        let screen = render(&mut fx.app, 140, 40);
+        assert!(screen.contains("Diagnosis"));
+        assert!(screen.contains("Press x to run EXPLAIN"));
+        match &fx.app.popup {
+            Some(Popup::Detail { lines, .. }) => {
+                assert!(lines.iter().any(|l| l.contains("Diagnosis")));
+                assert!(lines.iter().any(|l| l.contains("x to run EXPLAIN")));
+            }
+            _ => panic!("expected query detail"),
+        }
+
+        fx.app.handle_key(key(KeyCode::Char('x')));
+        let screen = render(&mut fx.app, 140, 40);
+        assert!(screen.contains("EXPLAIN"));
+        assert!(screen.contains("Execution plan"));
+        assert!(screen.contains("Estimated cost breakdown"));
+        assert!(screen.contains("NOT measured time"));
+        assert!(
+            screen.contains("Seq Scan") || screen.contains("Index Scan"),
+            "demo plan should contain a scan node"
+        );
+        assert!(screen.contains("not executed"));
+        assert!(
+            screen.contains("% est. cost"),
+            "plan lines should carry estimated-cost annotations"
+        );
+        match &fx.app.popup {
+            Some(Popup::Detail {
+                lines,
+                styled_lines,
+                ..
+            }) => {
+                assert!(
+                    lines
+                        .iter()
+                        .any(|line| line.contains("Estimated cost breakdown"))
+                );
+                assert!(lines.iter().any(|line| line.contains("Top contributors")));
+                assert!(lines.iter().any(|line| line.contains("Execution plan:")),);
+                let plan_at = lines
+                    .iter()
+                    .position(|line| line == "Execution plan:")
+                    .unwrap();
+                let query_at = lines
+                    .iter()
+                    .position(|line| line.starts_with("Query text (normalized)"))
+                    .expect("query attribution section");
+                assert!(
+                    plan_at < query_at,
+                    "default query position is below the plan"
+                );
+                assert!(lines.iter().any(|line| line.contains("Step colors")));
+                assert!(lines.iter().any(|line| line.contains("shop.orders")));
+                let styled = styled_lines.as_ref().expect("styled plan body");
+                assert_eq!(styled.len(), lines.len());
+                let styled_text = styled
+                    .iter()
+                    .map(|line| {
+                        line.spans
+                            .iter()
+                            .map(|span| span.content.as_ref())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert_eq!(styled_text, lines.join("\n"));
+                assert!(
+                    styled
+                        .iter()
+                        .any(|line| line.spans.iter().any(|span| span.style.bg.is_some())),
+                    "query table/clause spans should have a step color"
+                );
+                let legend_at = styled
+                    .iter()
+                    .position(|line| {
+                        line.spans
+                            .iter()
+                            .any(|span| span.content.contains("Step colors"))
+                    })
+                    .expect("step legend line");
+                assert!(
+                    styled[legend_at + 1]
+                        .spans
+                        .iter()
+                        .any(|span| span.content.contains('▌') && span.style.bg.is_some()),
+                    "legend step swatches must be colored"
+                );
+                assert!(
+                    styled.iter().any(|line| {
+                        line.spans
+                            .iter()
+                            .any(|span| span.content.contains("▌") && span.style.bg.is_some())
+                            && line
+                                .spans
+                                .iter()
+                                .any(|span| span.content.contains("est. cost"))
+                    }),
+                    "plan lines should carry colored step markers"
+                );
+                let query_at = styled
+                    .iter()
+                    .position(|line| {
+                        line.spans
+                            .iter()
+                            .any(|span| span.content.contains("Query text (normalized)"))
+                    })
+                    .expect("query attribution header");
+                let entry = styled[query_at..]
+                    .iter()
+                    .find(|line| {
+                        line.spans
+                            .iter()
+                            .any(|span| span.content.trim_start().starts_with('~'))
+                    })
+                    .expect("attribution entry line");
+                let percent = entry
+                    .spans
+                    .iter()
+                    .find(|span| span.content.trim_start().starts_with('~'))
+                    .expect("entry percent");
+                assert!(
+                    percent.style.bg.is_none(),
+                    "entry percentages must not use cost-band colors"
+                );
+                assert!(
+                    entry
+                        .spans
+                        .iter()
+                        .any(|span| span.content.starts_with('[') && span.style.bg.is_some()),
+                    "entry step tags must carry their step color"
+                );
+            }
+            _ => panic!("expected EXPLAIN popup"),
+        }
+
+        // Esc from the plan goes back to the query detail.
+        fx.app.handle_key(key(KeyCode::Esc));
+        assert!(!fx.app.is_plan_popup());
+        match &fx.app.popup {
+            Some(Popup::Detail {
+                plan_query: Some(_),
+                ..
+            }) => {}
+            _ => panic!("Esc from EXPLAIN should return to the query detail"),
+        }
+
+        // Esc from the detail closes it.
+        fx.app.handle_key(key(KeyCode::Esc));
+        assert!(fx.app.popup.is_none());
+
+        // EXPLAIN is deliberately scoped to an open query detail: x must do
+        // nothing on the query list.
+        fx.app.handle_key(key(KeyCode::Char('x')));
+        assert!(
+            fx.app.popup.is_none(),
+            "x on the query list must not open an EXPLAIN popup"
+        );
+    }
+
+    #[test]
+    fn mouse_wheel_scrolls_detail_and_help() {
+        let mut fx = fixture();
+        fx.app.handle_key(key(KeyCode::Enter));
+        let scroll_before = match &fx.app.popup {
+            Some(Popup::Detail { scroll, .. }) => *scroll,
+            _ => panic!("expected query detail"),
+        };
+        assert!(fx.app.handle_mouse(wheel(MouseEventKind::ScrollDown)));
+        let screen = render(&mut fx.app, 140, 40);
+        let scroll_after = match &fx.app.popup {
+            Some(Popup::Detail { scroll, .. }) => *scroll,
+            _ => panic!("expected query detail"),
+        };
+        assert!(
+            scroll_after > scroll_before,
+            "wheel down should advance the detail ({scroll_before} -> {scroll_after})"
+        );
+        assert!(!screen.is_empty());
+
+        // Motion events must not force a redraw (crossterm is configured for
+        // button/wheel tracking only, but keep the handler defensive).
+        assert!(!fx.app.handle_mouse(wheel(MouseEventKind::Moved)));
+
+        assert!(fx.app.handle_mouse(wheel(MouseEventKind::ScrollUp)));
+        render(&mut fx.app, 140, 40);
+        match &fx.app.popup {
+            Some(Popup::Detail { scroll, .. }) => assert_eq!(*scroll, 0),
+            _ => panic!("expected query detail"),
+        }
+
+        fx.app.handle_key(key(KeyCode::Esc));
+        fx.app.handle_key(key(KeyCode::Char('?')));
+        assert!(fx.app.handle_mouse(wheel(MouseEventKind::ScrollDown)));
+        render(&mut fx.app, 140, 40);
+        match &fx.app.popup {
+            Some(Popup::Help { scroll }) => assert!(*scroll > 0),
+            _ => panic!("expected help popup"),
+        }
+        assert!(!fx.app.handle_mouse(wheel(MouseEventKind::Moved)));
+    }
+
+    #[test]
+    fn copy_payload_tracks_the_active_context() {
+        let mut fx = fixture();
+
+        let (text, label) = fx.app.copy_payload_for_test().unwrap();
+        assert_eq!(label, "query");
+        assert!(text.contains("SELECT"));
+
+        fx.app.handle_key(key(KeyCode::Char('2')));
+        let (text, label) = fx.app.copy_payload_for_test().unwrap();
+        assert_eq!(label, "session statement");
+        assert!(!text.trim().is_empty());
+
+        fx.app.handle_key(key(KeyCode::Char('3')));
+        assert!(fx.app.copy_payload_for_test().is_none());
+        fx.app.handle_key(key(KeyCode::Char('y')));
+        assert!(fx.app.status.contains("No query text to copy"));
+
+        fx.app.handle_key(key(KeyCode::Char('1')));
+        fx.app.handle_key(key(KeyCode::Enter));
+        let (text, label) = fx.app.copy_payload_for_test().unwrap();
+        assert_eq!(label, "query");
+        assert!(text.contains("SELECT"));
+
+        let (full, full_label) = fx.app.copy_full_payload_for_test().unwrap();
+        assert_eq!(full_label, "detail text");
+        assert!(full.contains("Digest:"));
+        assert!(full.contains("Query:"));
+        assert!(full.len() > text.len());
+
+        fx.app.handle_key(key(KeyCode::Char('x')));
+        let (text, label) = fx.app.copy_payload_for_test().unwrap();
+        assert_eq!(label, "plan text");
+        assert!(text.contains("Execution plan:"));
+
+        fx.app.handle_key(key(KeyCode::Esc));
+        fx.app.handle_key(key(KeyCode::Esc));
+        fx.app.handle_key(key(KeyCode::Char('2')));
+        fx.app.handle_key(key(KeyCode::Enter));
+        let (text, label) = fx.app.copy_payload_for_test().unwrap();
+        assert_eq!(label, "detail text");
+        assert!(!text.trim().is_empty());
+    }
+
+    #[test]
+    fn mouse_wheel_moves_the_list_selection() {
+        let mut fx = fixture();
+        assert_eq!(fx.app.q_selected, 0);
+        assert!(fx.app.handle_mouse(wheel(MouseEventKind::ScrollDown)));
+        assert_eq!(fx.app.q_selected, 3);
+        assert!(fx.app.handle_mouse(wheel(MouseEventKind::ScrollUp)));
+        assert_eq!(fx.app.q_selected, 0);
+        // At the top, scrolling up changes nothing and should not redraw.
+        assert!(!fx.app.handle_mouse(wheel(MouseEventKind::ScrollUp)));
+
+        fx.app.handle_key(key(KeyCode::Char('2')));
+        assert!(fx.app.sessions_loaded);
+        assert!(fx.app.handle_mouse(wheel(MouseEventKind::ScrollDown)));
+        assert_eq!(fx.app.s_selected, 3);
+        assert!(fx.app.handle_mouse(wheel(MouseEventKind::ScrollUp)));
+        assert_eq!(fx.app.s_selected, 0);
+
+        // Empty saved-views list: nothing to select.
+        fx.app.handle_key(key(KeyCode::Char('3')));
+        assert!(fx.app.views.is_empty());
+        assert!(!fx.app.handle_mouse(wheel(MouseEventKind::ScrollDown)));
+    }
+
+    #[test]
+    fn explain_back_and_cache_preserve_the_plan() {
+        let mut fx = fixture();
+        // The long query has a long plan, so plan scroll is testable.
+        fx.app.handle_key(key(KeyCode::Down));
+        fx.app.handle_key(key(KeyCode::Enter));
+        fx.app.handle_key(key(KeyCode::Char('x')));
+        assert!(fx.app.is_plan_popup());
+        assert!(fx.app.has_cached_explain());
+        let screen = render(&mut fx.app, 140, 40);
+        assert!(screen.contains("Esc back"));
+        let first_lines = match &fx.app.popup {
+            Some(Popup::Detail { lines, .. }) => lines.clone(),
+            _ => panic!("expected EXPLAIN popup"),
+        };
+        let first_styled = match &fx.app.popup {
+            Some(Popup::Detail { styled_lines, .. }) => styled_lines.clone(),
+            _ => panic!("expected EXPLAIN popup"),
+        };
+        assert!(first_styled.is_some());
+
+        // Move inside the plan, leave it, and reopen it.
+        fx.app.handle_key(key(KeyCode::Down));
+        fx.app.handle_key(key(KeyCode::Down));
+        render(&mut fx.app, 140, 40);
+        let plan_scroll = match &fx.app.popup {
+            Some(Popup::Detail { scroll, .. }) => *scroll,
+            _ => panic!("expected EXPLAIN popup"),
+        };
+        assert!(plan_scroll > 0);
+
+        fx.app.handle_key(key(KeyCode::Esc));
+        assert!(!fx.app.is_plan_popup());
+        assert!(fx.app.has_cached_explain());
+        match &fx.app.popup {
+            Some(Popup::Detail {
+                title,
+                plan_query: Some(_),
+                ..
+            }) => assert!(title.starts_with("Query detail")),
+            _ => panic!("expected the query detail to be restored"),
+        }
+
+        fx.app.handle_key(key(KeyCode::Char('x')));
+        assert!(fx.app.is_plan_popup());
+        assert!(
+            fx.app.status.contains("restored from cache"),
+            "the second x should reuse the cached plan, status was {:?}",
+            fx.app.status
+        );
+        match &fx.app.popup {
+            Some(Popup::Detail {
+                lines,
+                styled_lines,
+                scroll,
+                ..
+            }) => {
+                assert_eq!(lines, &first_lines, "the plan content must be unchanged");
+                assert_eq!(
+                    styled_lines, &first_styled,
+                    "styled plan content must be cached too"
+                );
+                assert_eq!(*scroll, plan_scroll, "plan scroll must be preserved");
+            }
+            _ => panic!("expected cached EXPLAIN popup"),
+        }
+
+        // Closing the detail discards the cache.
+        fx.app.handle_key(key(KeyCode::Esc)); // plan -> detail
+        fx.app.handle_key(key(KeyCode::Esc)); // detail -> list
+        assert!(fx.app.popup.is_none());
+        assert!(!fx.app.has_cached_explain());
+    }
+
+    #[test]
+    fn startup_settings_apply_tab_sort_and_refresh() {
+        let fx = fixture_startup(
+            Engine::Demo,
+            StartupSettings {
+                tab: Tab::Sessions,
+                sort: SortSpec {
+                    column: SortColumn::MeanTime,
+                    desc: false,
+                },
+                auto_refresh: true,
+                refresh_secs: 7,
+                ..Default::default()
+            },
+        );
+        assert_eq!(fx.app.tab, Tab::Sessions);
+        assert!(fx.app.sessions_loaded);
+        assert_eq!(fx.app.sort.column, SortColumn::MeanTime);
+        assert!(!fx.app.sort.desc);
+        assert!(fx.app.auto_refresh);
+        assert_eq!(fx.app.refresh_secs, 7);
+    }
+
+    #[test]
+    fn tui_can_save_and_reset_settings() {
+        let mut fx = fixture_startup(
+            Engine::Demo,
+            StartupSettings {
+                tab: Tab::Sessions,
+                sort: SortSpec {
+                    column: SortColumn::MeanTime,
+                    desc: false,
+                },
+                auto_refresh: false,
+                refresh_secs: 5,
+                max_rows: 123,
+                explain_query_position: crate::config::ExplainQueryPosition::First,
+                ..Default::default()
+            },
+        );
+
+        fx.app.handle_key(key(KeyCode::Char('W')));
+        assert!(fx.app.status.contains("Settings saved"));
+        let saved = config::load(Some(&fx.config_path))
+            .unwrap()
+            .resolve(&config::Overrides::default())
+            .unwrap();
+        assert!(!saved.refresh_enabled);
+        assert_eq!(saved.refresh_secs, 5);
+        assert_eq!(saved.sort.column, SortColumn::MeanTime);
+        assert!(!saved.sort.desc);
+        assert_eq!(saved.max_rows, 123);
+        assert_eq!(saved.store_path, fx.store_path);
+        assert_eq!(saved.startup_tab, Tab::Sessions);
+        assert_eq!(
+            saved.explain_query_position,
+            crate::config::ExplainQueryPosition::First
+        );
+
+        fx.app.handle_key(ctrl('w'));
+        match &fx.app.popup {
+            Some(Popup::ConfirmResetSettings { .. }) => {}
+            _ => panic!("expected reset-settings confirmation"),
+        }
+        let screen = render(&mut fx.app, 140, 40);
+        assert!(screen.contains("Reset settings?"));
+        fx.app.handle_key(key(KeyCode::Char('y')));
+        assert!(fx.app.status.contains("reset to defaults"));
+        assert!(fx.app.popup.is_none());
+
+        let defaults = config::load(Some(&fx.config_path))
+            .unwrap()
+            .resolve(&config::Overrides::default())
+            .unwrap();
+        assert!(defaults.refresh_enabled);
+        assert_eq!(defaults.refresh_secs, 10);
+        assert_eq!(defaults.max_rows, 5000);
+        assert_eq!(defaults.sort.column, SortColumn::TotalTime);
+        assert_eq!(defaults.startup_tab, Tab::Queries);
+        assert_eq!(
+            defaults.explain_query_position,
+            crate::config::ExplainQueryPosition::After
+        );
+        assert_eq!(
+            defaults.store_path,
+            fx.store_path.with_file_name("db_tools_views.sqlite3")
+        );
+    }
+
+    #[test]
+    fn saving_after_several_changes_keeps_all_of_them() {
+        let mut fx = fixture_startup(
+            Engine::Demo,
+            StartupSettings {
+                auto_refresh: false,
+                refresh_secs: 5,
+                ..Default::default()
+            },
+        );
+
+        // Change two settings in the running TUI: auto-refresh and sort.
+        fx.app.handle_key(key(KeyCode::Char('A')));
+        assert!(fx.app.auto_refresh);
+        fx.app.handle_key(key(KeyCode::Char('s')));
+        highlight_sort_column(&mut fx.app, SortColumn::MeanTime);
+        fx.app.handle_key(key(KeyCode::Enter));
+        assert_eq!(fx.app.sort.column, SortColumn::MeanTime);
+
+        fx.app.handle_key(key(KeyCode::Char('W')));
+        assert!(fx.app.status.contains("Settings saved"));
+
+        let saved = config::load(Some(&fx.config_path))
+            .unwrap()
+            .resolve(&config::Overrides::default())
+            .unwrap();
+        assert!(saved.refresh_enabled, "auto-refresh change was not saved");
+        assert_eq!(saved.refresh_secs, 5);
+        assert_eq!(
+            saved.sort.column,
+            SortColumn::MeanTime,
+            "sort change was not saved"
+        );
+    }
+
+    #[test]
+    fn sort_popup_keeps_global_settings_shortcuts() {
+        let mut fx = fixture_startup(
+            Engine::Demo,
+            StartupSettings {
+                auto_refresh: false,
+                refresh_secs: 5,
+                ..Default::default()
+            },
+        );
+
+        fx.app.handle_key(key(KeyCode::Char('s')));
+        highlight_sort_column(&mut fx.app, SortColumn::MeanTime);
+
+        // A used to be swallowed by the sort popup, which made a later W save
+        // only the sort change.
+        fx.app.handle_key(key(KeyCode::Char('A')));
+        assert!(fx.app.auto_refresh);
+        assert!(matches!(fx.app.popup, Some(Popup::Sort { .. })));
+
+        // W applies the highlighted column and saves both settings at once.
+        fx.app.handle_key(key(KeyCode::Char('W')));
+        assert!(fx.app.popup.is_none());
+
+        let saved = config::load(Some(&fx.config_path))
+            .unwrap()
+            .resolve(&config::Overrides::default())
+            .unwrap();
+        assert!(saved.refresh_enabled);
+        assert_eq!(saved.sort.column, SortColumn::MeanTime);
+    }
+
+    #[test]
+    fn settings_shortcuts_work_in_read_only_popups() {
+        let mut fx = fixture_startup(
+            Engine::Demo,
+            StartupSettings {
+                auto_refresh: false,
+                refresh_secs: 5,
+                ..Default::default()
+            },
+        );
+
+        fx.app.handle_key(key(KeyCode::Enter)); // query detail
+        fx.app.handle_key(key(KeyCode::Char('A')));
+        assert!(fx.app.auto_refresh);
+        assert!(matches!(fx.app.popup, Some(Popup::Detail { .. })));
+
+        fx.app.handle_key(key(KeyCode::Char('W')));
+        assert!(matches!(fx.app.popup, Some(Popup::Detail { .. })));
+        let saved = config::load(Some(&fx.config_path))
+            .unwrap()
+            .resolve(&config::Overrides::default())
+            .unwrap();
+        assert!(saved.refresh_enabled);
+        assert_eq!(saved.refresh_secs, 5);
+    }
+
+    #[test]
+    fn refresh_interval_can_be_changed_and_saved() {
+        let mut fx = fixture_startup(
+            Engine::Demo,
+            StartupSettings {
+                auto_refresh: true,
+                refresh_secs: 10,
+                ..Default::default()
+            },
+        );
+
+        fx.app.handle_key(key(KeyCode::Char('I')));
+        match &fx.app.popup {
+            Some(Popup::RefreshInterval { value, error }) => {
+                assert_eq!(value, "10");
+                assert!(error.is_none());
+            }
+            _ => panic!("expected refresh interval popup"),
+        }
+        let screen = render(&mut fx.app, 140, 40);
+        assert!(screen.contains("Refresh interval"));
+        assert!(screen.contains("currently on"));
+
+        fx.app.handle_key(ctrl('u'));
+        type_text(&mut fx.app, "4");
+        fx.app.handle_key(key(KeyCode::Enter));
+        assert!(fx.app.popup.is_none());
+        assert_eq!(fx.app.refresh_secs, 4);
+        assert!(fx.app.status.contains("every 4s"));
+
+        fx.app.handle_key(key(KeyCode::Char('W')));
+        let saved = config::load(Some(&fx.config_path))
+            .unwrap()
+            .resolve(&config::Overrides::default())
+            .unwrap();
+        assert_eq!(saved.refresh_secs, 4);
+        assert!(saved.refresh_enabled);
+    }
+
+    #[test]
+    fn refresh_interval_rejects_zero_and_empty_values() {
+        let mut fx = fixture_startup(
+            Engine::Demo,
+            StartupSettings {
+                auto_refresh: false,
+                refresh_secs: 9,
+                ..Default::default()
+            },
+        );
+
+        fx.app.handle_key(key(KeyCode::Char('I')));
+        fx.app.handle_key(ctrl('u'));
+        type_text(&mut fx.app, "0");
+        fx.app.handle_key(key(KeyCode::Enter));
+
+        assert_eq!(fx.app.refresh_secs, 9);
+        match &fx.app.popup {
+            Some(Popup::RefreshInterval {
+                error: Some(error), ..
+            }) => assert!(error.contains("at least 1")),
+            _ => panic!("zero should keep the popup open with an error"),
+        }
+        let screen = render(&mut fx.app, 140, 40);
+        assert!(screen.contains("at least 1 second"));
+
+        fx.app.handle_key(key(KeyCode::Backspace));
+        fx.app.handle_key(key(KeyCode::Enter));
+        assert_eq!(fx.app.refresh_secs, 9);
+        match &fx.app.popup {
+            Some(Popup::RefreshInterval {
+                error: Some(error), ..
+            }) => assert!(error.contains("whole number")),
+            _ => panic!("empty input should keep the popup open with an error"),
+        }
+
+        fx.app.handle_key(key(KeyCode::Esc));
+        assert!(fx.app.popup.is_none());
+        assert_eq!(fx.app.refresh_secs, 9);
+    }
+
+    #[test]
+    fn refresh_interval_w_applies_and_saves() {
+        let mut fx = fixture_startup(
+            Engine::Demo,
+            StartupSettings {
+                auto_refresh: true,
+                refresh_secs: 10,
+                ..Default::default()
+            },
+        );
+
+        fx.app.handle_key(key(KeyCode::Char('I')));
+        fx.app.handle_key(ctrl('u'));
+        type_text(&mut fx.app, "7");
+        fx.app.handle_key(key(KeyCode::Char('W')));
+
+        assert!(fx.app.popup.is_none());
+        assert_eq!(fx.app.refresh_secs, 7);
+        let saved = config::load(Some(&fx.config_path))
+            .unwrap()
+            .resolve(&config::Overrides::default())
+            .unwrap();
+        assert_eq!(saved.refresh_secs, 7);
+    }
+
+    #[test]
+    fn refresh_interval_does_not_enable_auto_refresh() {
+        let mut fx = fixture_startup(
+            Engine::Demo,
+            StartupSettings {
+                auto_refresh: false,
+                refresh_secs: 5,
+                ..Default::default()
+            },
+        );
+
+        fx.app.handle_key(key(KeyCode::Char('I')));
+        fx.app.handle_key(ctrl('u'));
+        type_text(&mut fx.app, "3");
+        fx.app.handle_key(key(KeyCode::Enter));
+
+        assert!(!fx.app.auto_refresh);
+        assert_eq!(fx.app.refresh_secs, 3);
+        assert!(fx.app.status.contains("press A"));
+    }
+
+    #[test]
+    fn footer_global_shortcuts_are_the_same_on_every_tab() {
+        let mut fx = fixture();
+        let global =
+            "1-3/Tab · j/k · Enter · r refresh · A auto · I delay · W save · ? help · q quit";
+
+        fx.app.handle_key(key(KeyCode::Char('1')));
+        let queries = render(&mut fx.app, 140, 40);
+        assert!(queries.contains(global));
+        assert!(queries.contains("Queries: s sort"));
+
+        // The global line still fits an 80-column terminal (79 chars).
+        let narrow = render(&mut fx.app, 80, 40);
+        assert!(
+            narrow.contains("q quit"),
+            "global hints must fit 80 columns"
+        );
+
+        fx.app.handle_key(key(KeyCode::Char('2')));
+        let sessions = render(&mut fx.app, 140, 40);
+        assert!(sessions.contains(global));
+        assert!(sessions.contains("Sessions: Enter full statement"));
+
+        fx.app.handle_key(key(KeyCode::Char('3')));
+        let views = render(&mut fx.app, 140, 40);
+        assert!(views.contains(global));
+        assert!(views.contains("Views: Enter apply"));
+
+        // The footer describes whatever a popup actually accepts.
+        fx.app.handle_key(key(KeyCode::Char('1')));
+        fx.app.handle_key(key(KeyCode::Char('s')));
+        let sort = render(&mut fx.app, 140, 40);
+        assert!(sort.contains("Sort:"));
+        assert!(sort.contains("W save"));
+    }
+
+    #[test]
+    fn zero_interval_cannot_cause_a_busy_refresh_loop() {
+        let mut fx = fixture_startup(
+            Engine::Demo,
+            StartupSettings {
+                auto_refresh: true,
+                refresh_secs: 0,
+                ..Default::default()
+            },
+        );
+        assert!(!fx.app.auto_refresh);
+        assert_eq!(fx.app.refresh_secs, 1);
+        assert!(!fx.app.tick());
+
+        fx.app.refresh_secs = 0;
+        fx.app.auto_refresh = false;
+        fx.app.handle_key(key(KeyCode::Char('A')));
+        assert!(!fx.app.auto_refresh);
+        assert!(fx.app.status.contains("unavailable"));
+    }
+
+    #[test]
+    fn detail_hides_foreign_engine_metrics() {
+        let mut mysql = fixture_engine(Engine::MySql);
+        mysql.app.handle_key(key(KeyCode::Enter));
+        let screen = render(&mut mysql.app, 140, 40);
+        assert!(screen.contains("Rows examined (MySQL):"));
+        assert!(screen.contains("No index used (MySQL):"));
+        assert!(!screen.contains("Cache hit (PG):"));
+        assert!(!screen.contains("Max time (PG):"));
+        assert!(!screen.contains("User:"));
+
+        let mut pg = fixture_engine(Engine::Postgres);
+        pg.app.handle_key(key(KeyCode::Enter));
+        let screen = render(&mut pg.app, 140, 40);
+        assert!(screen.contains("Database:"));
+        assert!(screen.contains("User:"));
+        assert!(screen.contains("Cache hit (PG):"));
+        assert!(screen.contains("Max time (PG):"));
+        assert!(!screen.contains("Rows examined (MySQL):"));
+        assert!(!screen.contains("No index used (MySQL):"));
+        assert!(!screen.contains("Disk temp (MySQL):"));
+    }
+
+    #[test]
+    fn long_demo_modal_scrolls_to_the_end() {
+        let mut fx = fixture();
+        // The intentionally long query is second when sorted by total time.
+        fx.app.handle_key(key(KeyCode::Down));
+        fx.app.handle_key(key(KeyCode::Enter));
+        let detail_len = match &fx.app.popup {
+            Some(Popup::Detail { lines, .. }) => lines.len(),
+            _ => panic!("expected long query detail"),
+        };
+        assert!(
+            detail_len > 200,
+            "expected a long detail popup, got {detail_len} lines"
+        );
+        let screen = render(&mut fx.app, 140, 40);
+        assert!(screen.contains("fact_sales"));
+        assert!(
+            screen.contains("0% ·"),
+            "detail should show its scroll position"
+        );
+        assert!(
+            screen.contains('║') || screen.contains('█'),
+            "detail should render a vertical scrollbar"
+        );
+        // Popup at 140x40 is 119x34 centered at (10,3); inner is 117x32 at
+        // (11,4), so the scrollbar column is x=127 and the last track cell is
+        // y=34 (the bottom row is the "▼" arrow).
+        let cell = |screen: &str, row: usize, col: usize| {
+            screen
+                .lines()
+                .nth(row)
+                .and_then(|line| line.chars().nth(col))
+        };
+        assert_eq!(
+            cell(&screen, 34, 127),
+            Some('║'),
+            "at the top, the last track cell should not be the thumb"
+        );
+
+        fx.app.handle_key(key(KeyCode::End));
+        let screen = render(&mut fx.app, 140, 40);
+        assert!(screen.contains("Indexes ("));
+        assert!(
+            screen.contains("100% ·"),
+            "End should bring the scroll indicator to 100%"
+        );
+        assert_eq!(
+            cell(&screen, 34, 127),
+            Some('█'),
+            "at the bottom, the thumb must reach the last track cell"
+        );
+
+        fx.app.handle_key(key(KeyCode::Char('x')));
+        let plan_len = match &fx.app.popup {
+            Some(Popup::Detail { lines, .. }) => lines.len(),
+            _ => panic!("expected long EXPLAIN popup"),
+        };
+        assert!(
+            plan_len > 80,
+            "expected a long synthetic plan, got {plan_len} lines"
+        );
+        let screen = render(&mut fx.app, 140, 40);
+        assert!(screen.contains("Execution plan"));
+
+        fx.app.handle_key(key(KeyCode::End));
+        let screen = render(&mut fx.app, 140, 40);
+        assert!(
+            screen.contains("Approximate attribution"),
+            "the colored query section should be reachable at the bottom"
+        );
+    }
+
+    #[test]
+    fn narrow_view_keeps_schema_and_table() {
+        let mut fx = fixture();
+        let screen = render(&mut fx.app, 120, 30);
+        assert!(screen.contains("Schema / database"));
+        assert!(screen.contains("Table"));
+        assert!(screen.contains("shop"));
+    }
+
+    #[test]
+    fn sessions_tab_renders_live_rows() {
+        let mut fx = fixture();
+        fx.app.handle_key(key(KeyCode::Char('2')));
+        assert!(fx.app.sessions_loaded);
+        let screen = render(&mut fx.app, 140, 40);
+        assert!(screen.contains("Sessions ·"));
+        assert!(screen.contains("queue_worker"));
+        assert!(screen.contains("48211"));
+    }
+
+    #[test]
+    fn column_specs_match_model_order() {
+        assert_eq!(
+            TABLE_COLUMNS
+                .iter()
+                .map(|spec| spec.column)
+                .collect::<Vec<_>>(),
+            COLUMN_ORDER.to_vec()
+        );
+        assert_eq!(QUERY_COLUMN.column, SortColumn::Query);
+        for column in COLUMN_ORDER {
+            assert_eq!(spec_for(*column).column, *column);
+        }
+    }
+
+    #[test]
+    fn window_contents_and_title_follow_the_terminal_width() {
+        let mut fx = fixture();
+
+        let narrow = render(&mut fx.app, 95, 30);
+        for header in ["Mean time", "Rows examined"] {
+            assert!(narrow.contains(header), "95 cols must show {header}");
+        }
+        for hidden in [
+            "Schema / database",
+            "Table",
+            "Rows returned",
+            "User",
+            "Max time",
+            "No index used",
+            "Blocks touched",
+            "Cache hit %",
+            "Last seen",
+        ] {
+            assert!(!narrow.contains(hidden), "95 cols must not show {hidden}");
+        }
+        assert!(narrow.contains("cols 1-2/11 ▶"));
+
+        let wide = render(&mut fx.app, 115, 30);
+        for header in ["Schema / database", "Rows examined"] {
+            assert!(wide.contains(header), "115 cols must show {header}");
+        }
+        assert!(wide.contains("cols 1-3/11 ▶"));
+        assert!(!wide.contains("Table"), "Table is still off-screen at 115");
+        assert!(
+            !wide.contains("Rows returned"),
+            "Rows returned is still off-screen at 115"
+        );
+
+        let wider = render(&mut fx.app, 160, 30);
+        for header in ["Rows returned", "User", "Max time"] {
+            assert!(wider.contains(header), "160 cols must show {header}");
+        }
+        for hidden in [
+            "No index used",
+            "Blocks touched",
+            "Cache hit %",
+            "Last seen",
+        ] {
+            assert!(!wider.contains(hidden), "160 cols must not show {hidden}");
+        }
+        assert!(wider.contains("cols 1-7/11 ▶"));
+    }
+
+    #[test]
+    fn left_right_slide_and_clamp_the_column_window() {
+        let mut fx = fixture();
+        let _ = render(&mut fx.app, 95, 30);
+
+        for _ in 0..10 {
+            fx.app.handle_key(key(KeyCode::Right));
+        }
+        let end = render(&mut fx.app, 95, 30);
+        assert_eq!(fx.app.q_col_offset, 8, "offset clamps to the last window");
+        assert!(end.contains("cols 9-11/11 ◀"));
+        assert!(end.contains("←→ cols"));
+        for shown in ["Blocks touched", "Cache hit %", "Last seen"] {
+            assert!(end.contains(shown), "the right edge must show {shown}");
+        }
+        // Pinned and sticky columns never move.
+        assert!(end.contains("Calls"));
+        assert!(end.contains("Total time"));
+        assert!(end.contains("Calls"));
+
+        for _ in 0..10 {
+            fx.app.handle_key(key(KeyCode::Left));
+        }
+        let start = render(&mut fx.app, 95, 30);
+        assert_eq!(fx.app.q_col_offset, 0);
+        assert!(start.contains("cols 1-2/11 ▶"));
+
+        // Widening the terminal makes everything fit, so the offset snaps back.
+        for _ in 0..10 {
+            fx.app.handle_key(key(KeyCode::Right));
+        }
+        let _ = render(&mut fx.app, 95, 30);
+        let resized = render(&mut fx.app, 230, 30);
+        assert_eq!(fx.app.q_col_offset, 0);
+        assert!(!resized.contains('◀'));
+        assert!(!resized.contains('▶'));
+        // With everything visible, neither the title nor the footer advertises
+        // column navigation.
+        assert!(!resized.contains("cols "));
+        assert!(!resized.contains("←→ cols"));
+
+        // Pure geometry checks.
+        let sticky = fx.app.sticky_columns.clone();
+        let scroll = scroll_columns_for(
+            Engine::Demo,
+            fx.app.sort.column,
+            &sticky,
+            &[],
+            &fx.app.column_weights,
+        );
+        assert_eq!(scroll.len(), 11);
+        let labels = fx.app.column_labels;
+        let sort = fx.app.sort.column;
+        let offset_at = |width: u16| {
+            let inner = width.saturating_sub(TABLE_CHROME);
+            max_scroll_offset(
+                &scroll,
+                scroll_budget(inner, &sticky, labels, sort),
+                labels,
+                sort,
+            )
+        };
+        assert_eq!(offset_at(95), 8);
+        assert_eq!(offset_at(140), 5);
+        assert_eq!(offset_at(160), 4);
+        assert_eq!(offset_at(200), 2);
+        assert_eq!(offset_at(230), 0);
+    }
+
+    #[test]
+    fn query_column_width_is_stable_while_sliding() {
+        let mut fx = fixture();
+        let start = render(&mut fx.app, 95, 30);
+        let calls_at_start = header_x(&start, "Calls");
+        let total_at_start = header_x(&start, "Total");
+        assert!(calls_at_start > 0);
+
+        for _ in 0..10 {
+            fx.app.handle_key(key(KeyCode::Right));
+        }
+        let end = render(&mut fx.app, 95, 30);
+        assert_eq!(header_x(&end, "Calls"), calls_at_start);
+        assert_eq!(header_x(&end, "Total"), total_at_start);
+    }
+
+    #[test]
+    fn column_separators_are_padded_and_track_the_visible_columns() {
+        let mut fx = fixture();
+        let screen = render(&mut fx.app, 160, 30);
+        let header = screen
+            .lines()
+            .find(|line| {
+                line.contains("Query") && line.contains("Total time") && !line.contains("Queries ·")
+            })
+            .expect("header row");
+        let row = screen
+            .lines()
+            .find(|line| line.contains("SELECT o.id"))
+            .expect("first data row");
+
+        // The block draws the two outer │ characters; count only the inner
+        // ones. At 160 columns the window shows 10 columns, hence 9 dividers.
+        assert_eq!(header.trim_matches('│').matches('│').count(), 9);
+        assert_eq!(row.trim_matches('│').matches('│').count(), 9);
+        assert!(header.contains(" │ "), "dividers keep a space on each side");
+        assert!(row.contains(" │ "));
+
+        // The header's bottom-margin row carries a horizontal rule with a
+        // junction at each vertical divider.
+        let lines: Vec<&str> = screen.lines().collect();
+        let header_index = lines
+            .iter()
+            .position(|line| {
+                line.contains("Query") && line.contains("Total time") && !line.contains("Queries ·")
+            })
+            .expect("header position");
+        let rule = lines[header_index + 1];
+        assert!(rule.starts_with('│') && rule.ends_with('│'));
+        assert!(rule.contains('─'), "the header rule must span the table");
+        assert_eq!(rule.matches('┼').count(), 9);
+        assert_eq!(lines[header_index + 2], row);
+    }
+
+    #[test]
+    fn header_alignment_matches_column_values() {
+        let mut fx = fixture();
+        let screen = render(&mut fx.app, 160, 30);
+        let header = screen
+            .lines()
+            .find(|line| {
+                line.contains("Query") && line.contains("Total time") && !line.contains("Queries ·")
+            })
+            .expect("header row");
+        let row = screen
+            .lines()
+            .find(|line| line.contains("SELECT o.id"))
+            .expect("first data row");
+
+        // Numeric columns right-align the header with the value underneath.
+        let header_end = header.find("Calls").unwrap() + "Calls".len();
+        let value_end = row.find("18.4K").unwrap() + "18.4K".len();
+        assert_eq!(header_end, value_end, "Calls header must hug its value");
+
+        // Text columns left-align the header with the value underneath.
+        assert_eq!(
+            header.find("User").unwrap(),
+            row.find("app_rw").unwrap(),
+            "User header must start where its value starts"
+        );
+    }
+
+    #[test]
+    fn hidden_columns_render_their_real_values() {
+        let mut fx = fixture();
+        let fixed = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+        let row = &mut fx.app.rows[0];
+        row.max_time_ms = Some(2_312.7);
+        row.no_index_used = Some(12_004);
+        row.blocks_touched = Some(5_154_249);
+        row.cache_hit_pct = Some(88.0);
+        row.last_seen = Some(fixed);
+        let expected_last_seen = fixed
+            .with_timezone(&Local)
+            .format("%m-%d %H:%M")
+            .to_string();
+
+        for _ in 0..10 {
+            fx.app.handle_key(key(KeyCode::Right));
+        }
+        let screen = render(&mut fx.app, 160, 30);
+        for (header, value) in [
+            ("Max time", "2.31 s"),
+            ("No index used", "12.0K"),
+            ("Blocks touched", "5.15M"),
+            ("Cache hit %", "88.0%"),
+            ("Last seen", expected_last_seen.as_str()),
+        ] {
+            assert!(screen.contains(header), "missing header {header}");
+            assert!(screen.contains(value), "missing value {value} for {header}");
+        }
+    }
+
+    #[test]
+    fn sort_popup_space_pins_without_applying_the_sort() {
+        let mut fx = fixture();
+        fx.app.handle_key(key(KeyCode::Char('s')));
+        highlight_sort_column(&mut fx.app, SortColumn::MeanTime);
+        fx.app.handle_key(key(KeyCode::Char(' ')));
+
+        assert_eq!(fx.app.sort.column, SortColumn::TotalTime);
+        assert!(fx.app.sticky_columns.contains(&SortColumn::MeanTime));
+        assert!(matches!(fx.app.popup, Some(Popup::Sort { .. })));
+        assert!(fx.app.status.contains("Pinned Mean time"));
+
+        fx.app.handle_key(key(KeyCode::Char(' ')));
+        assert!(!fx.app.sticky_columns.contains(&SortColumn::MeanTime));
+        assert!(fx.app.status.contains("Unpinned Mean time"));
+
+        // Query cannot be pinned: it is always visible.
+        highlight_sort_column(&mut fx.app, SortColumn::Query);
+        let before = fx.app.sticky_columns.clone();
+        fx.app.handle_key(key(KeyCode::Char(' ')));
+        assert_eq!(fx.app.sticky_columns, before);
+        assert!(fx.app.status.contains("always pinned"));
+    }
+
+    #[test]
+    fn sort_popup_w_saves_sticky_columns() {
+        let mut fx = fixture();
+        fx.app.handle_key(key(KeyCode::Char('s')));
+        highlight_sort_column(&mut fx.app, SortColumn::MeanTime);
+        fx.app.handle_key(key(KeyCode::Char(' ')));
+        fx.app.handle_key(key(KeyCode::Char('W')));
+
+        let saved = config::load(Some(&fx.config_path))
+            .unwrap()
+            .resolve(&config::Overrides::default())
+            .unwrap();
+        assert_eq!(
+            saved.sticky_columns,
+            vec![
+                SortColumn::Calls,
+                SortColumn::TotalTime,
+                SortColumn::MeanTime
+            ]
+        );
+    }
+
+    #[test]
+    fn engine_specific_columns_are_hidden() {
+        let mut mysql = fixture_engine(Engine::MySql);
+        let table = render(&mut mysql.app, 200, 30);
+        for header in ["Rows examined", "No index used", "Last seen"] {
+            assert!(table.contains(header), "MySQL table must show {header}");
+        }
+        for header in ["Blocks touched", "Cache hit %"] {
+            assert!(!table.contains(header), "MySQL table must hide {header}");
+        }
+        mysql.app.handle_key(key(KeyCode::Char('s')));
+        let popup = render(&mut mysql.app, 200, 30);
+        assert!(popup.contains("Rows examined"));
+        assert!(popup.contains("No index used"));
+        assert!(popup.contains("Last seen"));
+        assert!(!popup.contains("Blocks touched"));
+        assert!(!popup.contains("Cache hit %"));
+
+        let mut postgres = fixture_engine(Engine::Postgres);
+        let table = render(&mut postgres.app, 200, 30);
+        for header in ["Blocks touched", "Cache hit %"] {
+            assert!(
+                table.contains(header),
+                "PostgreSQL table must show {header}"
+            );
+        }
+        for header in ["Rows examined", "No index used", "Last seen"] {
+            assert!(
+                !table.contains(header),
+                "PostgreSQL table must hide {header}"
+            );
+        }
+        postgres.app.handle_key(key(KeyCode::Char('s')));
+        let popup = render(&mut postgres.app, 200, 30);
+        assert!(popup.contains("Blocks touched"));
+        assert!(popup.contains("Cache hit %"));
+        assert!(!popup.contains("Rows examined"));
+        assert!(!popup.contains("No index used"));
+        assert!(!popup.contains("Last seen"));
+    }
+
+    #[test]
+    fn unavailable_configured_sort_falls_back() {
+        let fx = fixture_startup(
+            Engine::MySql,
+            StartupSettings {
+                sort: SortSpec {
+                    column: SortColumn::BlocksTouched,
+                    desc: true,
+                },
+                ..Default::default()
+            },
+        );
+        assert_eq!(fx.app.sort.column, SortColumn::TotalTime);
+        assert!(fx.app.sort.desc);
+        assert!(
+            fx.app.status.contains("not available"),
+            "status should explain the fallback: {}",
+            fx.app.status
+        );
+    }
+
+    #[test]
+    fn sort_column_is_the_first_sticky_column() {
+        let mut fx = fixture();
+        // Default sort is Total time, so it precedes Calls in the pinned area.
+        let screen = render(&mut fx.app, 140, 30);
+        let total = header_x(&screen, "Total");
+        let calls = header_x(&screen, "Calls");
+        assert!(
+            total < calls,
+            "the sort column must be the first sticky column"
+        );
+
+        // Sorting by an unpinned column pins it first and removes it from the
+        // sliding window (so it appears exactly once).
+        fx.app.handle_key(key(KeyCode::Char('s')));
+        highlight_sort_column(&mut fx.app, SortColumn::MeanTime);
+        fx.app.handle_key(key(KeyCode::Enter));
+        assert_eq!(fx.app.sort.column, SortColumn::MeanTime);
+
+        let screen = render(&mut fx.app, 95, 30);
+        let mean = header_x(&screen, "Mean");
+        let calls = header_x(&screen, "Calls");
+        let total = header_x(&screen, "Total");
+        assert!(
+            mean < calls && calls < total,
+            "Mean must lead the sticky columns"
+        );
+        let header = screen
+            .lines()
+            .find(|line| {
+                line.contains("Query") && line.contains("Mean") && !line.contains("Queries ·")
+            })
+            .expect("header row");
+        assert_eq!(
+            header.matches("Mean").count(),
+            1,
+            "the sort column must not also appear in the sliding window"
+        );
+    }
+
+    #[test]
+    fn sort_column_cannot_be_hidden() {
+        let mut fx = fixture();
+        // The popup starts on the active sort column (Total time).
+        fx.app.handle_key(key(KeyCode::Char('s')));
+        fx.app.handle_key(key(KeyCode::Char('h')));
+        assert!(fx.app.hidden_columns.is_empty());
+        assert!(fx.app.status.contains("sort column"));
+
+        // Mass hide also leaves the sort column visible.
+        fx.app.handle_key(key(KeyCode::Char('H')));
+        assert!(!fx.app.hidden_columns.contains(&SortColumn::TotalTime));
+        assert_eq!(fx.app.hidden_columns.len(), 11);
+        fx.app.handle_key(key(KeyCode::Esc));
+
+        let screen = render(&mut fx.app, 140, 30);
+        assert!(header_has(&screen, "Total"));
+        assert!(screen.contains("⚠ 11 hidden"));
+    }
+
+    #[test]
+    fn d_selects_the_column_and_navigation_does_not() {
+        let mut fx = fixture();
+
+        fx.app.handle_key(key(KeyCode::Char('s')));
+        highlight_sort_column(&mut fx.app, SortColumn::MeanTime);
+        fx.app.handle_key(key(KeyCode::Char('d')));
+        assert_eq!(
+            fx.app.sort.column,
+            SortColumn::MeanTime,
+            "d selects the highlighted column"
+        );
+        assert!(!fx.app.sort.desc, "d flips its direction");
+
+        // Tall enough that the popup does not cover the table header row.
+        let selected = render(&mut fx.app, 95, 60);
+        assert!(
+            header_x(&selected, "Mean") < header_x(&selected, "Total"),
+            "the d-selected column becomes the first sticky column"
+        );
+
+        // Moving to another row to pin or hide it must not change the sort.
+        highlight_sort_column(&mut fx.app, SortColumn::MaxTime);
+        assert_eq!(
+            fx.app.sort.column,
+            SortColumn::MeanTime,
+            "navigation must not select a new sort column"
+        );
+        let navigated = render(&mut fx.app, 95, 60);
+        assert!(
+            header_x(&navigated, "Mean") < header_x(&navigated, "Total"),
+            "the sort column stays pinned after navigating"
+        );
+        // Max is far down the sliding window, so it is not rendered at all; if
+        // navigation had promoted it, it would be pinned and visible.
+        assert!(
+            !header_has(&navigated, "Max"),
+            "the highlighted row must not move into the sticky area"
+        );
+
+        // Pinning or hiding the highlighted row must not change the sort.
+        fx.app.handle_key(key(KeyCode::Char(' ')));
+        assert!(fx.app.sticky_columns.contains(&SortColumn::MaxTime));
+        assert_eq!(fx.app.sort.column, SortColumn::MeanTime);
+
+        fx.app.handle_key(key(KeyCode::Char(' '))); // unpin it again
+        fx.app.handle_key(key(KeyCode::Char('h')));
+        assert_eq!(fx.app.sort.column, SortColumn::MeanTime);
+        assert!(fx.app.hidden_columns.contains(&SortColumn::MaxTime));
+
+        // Esc still reverts the sort made with d.
+        fx.app.handle_key(key(KeyCode::Esc));
+        assert_eq!(fx.app.sort.column, SortColumn::TotalTime);
+    }
+
+    #[test]
+    fn sorting_by_a_hidden_column_shows_it_again() {
+        let mut fx = fixture();
+        fx.app.handle_key(key(KeyCode::Char('s')));
+        highlight_sort_column(&mut fx.app, SortColumn::MaxTime);
+        fx.app.handle_key(key(KeyCode::Char('h')));
+        assert_eq!(fx.app.hidden_columns, vec![SortColumn::MaxTime]);
+
+        // `d` selects the column immediately, so it is shown again.
+        fx.app.handle_key(key(KeyCode::Char('d')));
+        assert_eq!(fx.app.sort.column, SortColumn::MaxTime);
+        assert!(
+            fx.app.hidden_columns.is_empty(),
+            "selecting a hidden column with d shows it"
+        );
+
+        fx.app.handle_key(key(KeyCode::Enter));
+        assert_eq!(fx.app.sort.column, SortColumn::MaxTime);
+        assert!(
+            fx.app.hidden_columns.is_empty(),
+            "the sort column cannot stay hidden"
+        );
+
+        let screen = render(&mut fx.app, 95, 30);
+        let max = header_x(&screen, "Max");
+        let calls = header_x(&screen, "Calls");
+        assert!(max < calls, "the new sort column becomes the first sticky");
+        assert!(!screen.contains('⚠'));
+    }
+
+    #[test]
+    fn no_hidden_columns_means_no_warning() {
+        let mut fx = fixture();
+        let screen = render(&mut fx.app, 140, 30);
+        assert!(!screen.contains('⚠'));
+        assert!(!screen.contains("hidden (s, h/H)"));
+    }
+
+    #[test]
+    fn hidden_columns_warn_in_red_and_disappear_from_the_table() {
+        let mut fx = fixture();
+        fx.app.handle_key(key(KeyCode::Char('s')));
+        highlight_sort_column(&mut fx.app, SortColumn::MeanTime);
+        fx.app.handle_key(key(KeyCode::Char('h')));
+        assert_eq!(fx.app.hidden_columns, vec![SortColumn::MeanTime]);
+        assert!(fx.app.status.contains("Hid Mean time"));
+        fx.app.handle_key(key(KeyCode::Esc));
+
+        let buffer = render_buffer(&mut fx.app, 140, 30);
+        let screen = screen_of(&buffer, 140);
+        assert!(
+            !header_has(&screen, "Mean"),
+            "the hidden column must disappear"
+        );
+        assert!(screen.contains("⚠ 1 hidden"));
+        let warning = buffer
+            .content()
+            .iter()
+            .find(|cell| cell.symbol() == "⚠")
+            .expect("hidden warning");
+        assert_eq!(
+            warning.style().fg,
+            Some(ERROR),
+            "the hidden-column warning must be red"
+        );
+
+        // Showing it again clears the warning.
+        fx.app.handle_key(key(KeyCode::Char('s')));
+        highlight_sort_column(&mut fx.app, SortColumn::MeanTime);
+        fx.app.handle_key(key(KeyCode::Char('h')));
+        fx.app.handle_key(key(KeyCode::Esc));
+        let screen = render(&mut fx.app, 140, 30);
+        assert!(header_has(&screen, "Mean"));
+        assert!(!screen.contains('⚠'));
+        assert!(!screen.contains("hidden (s, h/H)"));
+    }
+
+    #[test]
+    fn hidden_columns_load_from_startup_settings() {
+        let mut fx = fixture_startup(
+            Engine::Demo,
+            StartupSettings {
+                hidden_columns: vec![SortColumn::MaxTime, SortColumn::LastSeen],
+                ..Default::default()
+            },
+        );
+        let screen = render(&mut fx.app, 200, 30);
+        assert!(!header_has(&screen, "Max"));
+        assert!(!header_has(&screen, "Last seen"));
+        assert!(screen.contains("⚠ 2 hidden"));
+    }
+
+    #[test]
+    fn query_cannot_be_hidden() {
+        let mut fx = fixture();
+        fx.app.handle_key(key(KeyCode::Char('s')));
+        highlight_sort_column(&mut fx.app, SortColumn::Query);
+        fx.app.handle_key(key(KeyCode::Char('h')));
+        assert!(fx.app.hidden_columns.is_empty());
+        assert!(fx.app.status.contains("cannot be hidden"));
+    }
+
+    #[test]
+    fn pinned_columns_cannot_be_hidden() {
+        let mut fx = fixture();
+        // Calls is pinned by default.
+        fx.app.handle_key(key(KeyCode::Char('s')));
+        highlight_sort_column(&mut fx.app, SortColumn::Calls);
+        fx.app.handle_key(key(KeyCode::Char('h')));
+        assert!(fx.app.hidden_columns.is_empty());
+        assert!(fx.app.status.contains("pinned"));
+        fx.app.handle_key(key(KeyCode::Esc));
+
+        let screen = render(&mut fx.app, 140, 30);
+        assert!(header_has(&screen, "Calls"));
+        assert!(!screen.contains('⚠'));
+    }
+
+    #[test]
+    fn pinned_columns_ignore_hidden_entries_from_settings() {
+        let mut fx = fixture_startup(
+            Engine::Demo,
+            StartupSettings {
+                hidden_columns: vec![SortColumn::Calls, SortColumn::MaxTime],
+                ..Default::default()
+            },
+        );
+        assert_eq!(fx.app.hidden_columns, vec![SortColumn::MaxTime]);
+        let screen = render(&mut fx.app, 200, 30);
+        assert!(header_has(&screen, "Calls"), "pinned wins over hidden");
+        assert!(!header_has(&screen, "Max"));
+        assert!(screen.contains("⚠ 1 hidden"));
+    }
+
+    #[test]
+    fn hidden_columns_are_saved_to_toml() {
+        let mut fx = fixture();
+        fx.app.handle_key(key(KeyCode::Char('s')));
+        highlight_sort_column(&mut fx.app, SortColumn::MeanTime);
+        fx.app.handle_key(key(KeyCode::Char('h')));
+        // Close the popup before saving so `W` does not apply (and un-hide) the
+        // highlighted column; Esc keeps the hidden set.
+        fx.app.handle_key(key(KeyCode::Esc));
+        fx.app.handle_key(key(KeyCode::Char('W')));
+
+        let saved = config::load(Some(&fx.config_path))
+            .unwrap()
+            .resolve(&config::Overrides::default())
+            .unwrap();
+        assert_eq!(saved.hidden_columns, vec![SortColumn::MeanTime]);
+    }
+
+    #[test]
+    fn capital_h_hides_all_and_shows_all() {
+        let mut fx = fixture();
+        let hideable = hideable_columns(
+            Engine::Demo,
+            fx.app.sort.column,
+            &fx.app.sticky_columns,
+            &fx.app.column_weights,
+        );
+        assert_eq!(hideable.len(), 11);
+        assert!(!hideable.contains(&SortColumn::Calls));
+        assert!(!hideable.contains(&SortColumn::TotalTime));
+
+        fx.app.handle_key(key(KeyCode::Char('s')));
+
+        // Nothing hidden: H hides every hideable column.
+        fx.app.handle_key(key(KeyCode::Char('H')));
+        assert_eq!(fx.app.hidden_columns, hideable);
+        assert!(fx.app.status.contains("Hid all 11"));
+
+        // Everything hideable is hidden: H shows them all again.
+        fx.app.handle_key(key(KeyCode::Char('H')));
+        assert!(fx.app.hidden_columns.is_empty());
+        assert!(fx.app.status.contains("Unhid all"));
+
+        // A single hidden column is enough for H to hide all the rest.
+        highlight_sort_column(&mut fx.app, SortColumn::MeanTime);
+        fx.app.handle_key(key(KeyCode::Char('h')));
+        assert_eq!(fx.app.hidden_columns.len(), 1);
+        fx.app.handle_key(key(KeyCode::Char('H')));
+        assert_eq!(fx.app.hidden_columns, hideable);
+
+        fx.app.handle_key(key(KeyCode::Char('H')));
+        assert!(fx.app.hidden_columns.is_empty());
+
+        fx.app.handle_key(key(KeyCode::Esc));
+        let screen = render(&mut fx.app, 140, 30);
+        assert!(header_has(&screen, "Mean"));
+        assert!(!screen.contains('⚠'));
+    }
+
+    #[test]
+    fn sort_popup_plus_minus_adjust_weight_and_reorder() {
+        let mut fx = fixture();
+        fx.app.handle_key(key(KeyCode::Char('s')));
+        highlight_sort_column(&mut fx.app, SortColumn::Schema);
+
+        // Tall enough that the popup does not cover the table header row.
+        let before = render(&mut fx.app, 160, 60);
+        assert!(header_x(&before, "Mean") < header_x(&before, "Schema"));
+
+        fx.app.handle_key(key(KeyCode::Char('+')));
+        assert_eq!(fx.app.column_weights.get(&SortColumn::Schema), Some(&1));
+        assert!(fx.app.status.contains("weight +1"));
+        let after = render(&mut fx.app, 160, 60);
+        assert!(
+            header_x(&after, "Schema") < header_x(&after, "Mean"),
+            "a positive weight must move the column left"
+        );
+
+        fx.app.handle_key(key(KeyCode::Char('=')));
+        assert_eq!(fx.app.column_weights.get(&SortColumn::Schema), Some(&2));
+
+        fx.app.handle_key(key(KeyCode::Char('-')));
+        fx.app.handle_key(key(KeyCode::Char('_')));
+        assert!(!fx.app.column_weights.contains_key(&SortColumn::Schema));
+        assert!(fx.app.status.contains("reset to 0"));
+    }
+
+    #[test]
+    fn digits_set_column_weight_directly() {
+        let mut fx = fixture();
+        fx.app.handle_key(key(KeyCode::Char('s')));
+        highlight_sort_column(&mut fx.app, SortColumn::Schema);
+
+        let before = render(&mut fx.app, 160, 60);
+        assert!(header_x(&before, "Mean") < header_x(&before, "Schema"));
+
+        fx.app.handle_key(key(KeyCode::Char('5')));
+        assert_eq!(fx.app.column_weights.get(&SortColumn::Schema), Some(&5));
+        assert!(
+            fx.app.status.contains("Schema / database weight set to 5"),
+            "status: {}",
+            fx.app.status
+        );
+        let Some(Popup::Sort {
+            selected, columns, ..
+        }) = &fx.app.popup
+        else {
+            panic!("sort popup closed");
+        };
+        assert_eq!(columns[*selected], SortColumn::Schema);
+        let after = render(&mut fx.app, 160, 60);
+        assert!(
+            header_x(&after, "Schema") < header_x(&after, "Mean"),
+            "a direct weight must move the column left"
+        );
+
+        // 0 clears the weight and restores the default position.
+        fx.app.handle_key(key(KeyCode::Char('0')));
+        assert!(!fx.app.column_weights.contains_key(&SortColumn::Schema));
+        assert!(
+            fx.app
+                .status
+                .contains("Schema / database weight reset to 0")
+        );
+
+        // Query stays unweighted.
+        highlight_sort_column(&mut fx.app, SortColumn::Query);
+        fx.app.handle_key(key(KeyCode::Char('9')));
+        assert!(!fx.app.column_weights.contains_key(&SortColumn::Query));
+        assert!(fx.app.status.contains("Query is always first"));
+        assert!(matches!(fx.app.popup, Some(Popup::Sort { .. })));
+    }
+
+    #[test]
+    fn weight_edit_keeps_highlight_on_the_edited_column() {
+        let mut fx = fixture();
+        fx.app.handle_key(key(KeyCode::Char('s')));
+        highlight_sort_column(&mut fx.app, SortColumn::Schema);
+
+        for key_code in [KeyCode::Char('+'), KeyCode::Char('-')] {
+            fx.app.handle_key(key(key_code));
+            let Some(Popup::Sort {
+                selected, columns, ..
+            }) = &fx.app.popup
+            else {
+                panic!("sort popup closed");
+            };
+            assert_eq!(columns[*selected], SortColumn::Schema);
+        }
+    }
+
+    #[test]
+    fn query_cannot_be_weighted_and_is_listed_last() {
+        let mut fx = fixture();
+        fx.app.handle_key(key(KeyCode::Char('s')));
+
+        let last = match &fx.app.popup {
+            Some(Popup::Sort { columns, .. }) => columns.last().copied(),
+            _ => panic!("sort popup is not open"),
+        };
+        assert_eq!(last, Some(SortColumn::Query));
+
+        highlight_sort_column(&mut fx.app, SortColumn::Query);
+        fx.app.handle_key(key(KeyCode::Char('+')));
+        assert!(!fx.app.column_weights.contains_key(&SortColumn::Query));
+        assert!(fx.app.status.contains("always first"));
+
+        let screen = render(&mut fx.app, 160, 60);
+        assert!(screen.contains("w=—"));
+    }
+
+    #[test]
+    fn startup_weights_order_the_table_and_sort_key_wins() {
+        let mut fx = fixture_startup(
+            Engine::Demo,
+            StartupSettings {
+                sort: SortSpec {
+                    column: SortColumn::TotalTime,
+                    desc: true,
+                },
+                column_weights: ColumnWeights::from([
+                    (SortColumn::Calls, 10),
+                    (SortColumn::Schema, 20),
+                ]),
+                ..Default::default()
+            },
+        );
+        let screen = render(&mut fx.app, 160, 30);
+        // The sort key leads; a pinned column still precedes the sliding window,
+        // and the window itself follows the weights.
+        assert!(header_x(&screen, "Total") < header_x(&screen, "Calls"));
+        assert!(header_x(&screen, "Calls") < header_x(&screen, "Schema"));
+        assert!(header_x(&screen, "Schema") < header_x(&screen, "Mean"));
+    }
+
+    #[test]
+    fn pinned_columns_follow_weights() {
+        let mut fx = fixture_startup(
+            Engine::Demo,
+            StartupSettings {
+                sort: SortSpec {
+                    column: SortColumn::Query,
+                    desc: false,
+                },
+                sticky_columns: vec![SortColumn::Calls, SortColumn::TotalTime],
+                column_weights: ColumnWeights::from([
+                    (SortColumn::Calls, 5),
+                    (SortColumn::TotalTime, 10),
+                ]),
+                ..Default::default()
+            },
+        );
+        let screen = render(&mut fx.app, 140, 30);
+        assert!(header_x(&screen, "Total") < header_x(&screen, "Calls"));
+    }
+
+    #[test]
+    fn weights_are_saved_by_w_even_when_unavailable() {
+        let mut fx = fixture_engine(Engine::MySql);
+        // Blocks touched is not available on MySQL, but its weight must survive.
+        fx.app.column_weights.insert(SortColumn::BlocksTouched, 7);
+        fx.app.handle_key(key(KeyCode::Char('s')));
+        highlight_sort_column(&mut fx.app, SortColumn::Schema);
+        fx.app.handle_key(key(KeyCode::Char('+')));
+        fx.app.handle_key(key(KeyCode::Char('W')));
+
+        let saved = config::load(Some(&fx.config_path))
+            .unwrap()
+            .resolve(&config::Overrides::default())
+            .unwrap();
+        assert_eq!(saved.column_weights.get(&SortColumn::Schema), Some(&1));
+        assert_eq!(
+            saved.column_weights.get(&SortColumn::BlocksTouched),
+            Some(&7)
+        );
+    }
+
+    #[test]
+    fn sort_popup_title_and_footer_fit_80_columns() {
+        assert!(SORT_POPUP_TITLE.chars().count() <= 80);
+        assert!(SORT_POPUP_HINTS.chars().count() <= 80);
+
+        let mut fx = fixture();
+        fx.app.handle_key(key(KeyCode::Char('s')));
+        let screen = render(&mut fx.app, 80, 40);
+        assert!(screen.contains("weight"));
+        assert!(screen.contains("Esc"));
+    }
+}

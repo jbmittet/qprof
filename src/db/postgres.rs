@@ -1,0 +1,659 @@
+use crate::db::QuerySource;
+use crate::diagnose::{
+    normalize_for_explain, postgres_json_plan_report, postgres_plan_report, replace_pg_placeholders,
+};
+use crate::model::{
+    ColumnSchema, Engine, IndexSchema, PlanReport, QueryRow, SessionRow, TableSchema,
+    extract_tables,
+};
+use anyhow::{Context, Result, bail};
+use postgres::{Client, Row};
+use postgres_native_tls::MakeTlsConnector;
+
+pub struct PostgresSource {
+    url: String,
+    client: Client,
+    max_rows: usize,
+    /// PostgreSQL 13 renamed `total_time`/`max_time` to
+    /// `total_exec_time`/`max_exec_time`.
+    modern_timing: bool,
+    current_db: Option<String>,
+}
+
+impl PostgresSource {
+    pub fn connect(url: &str, max_rows: usize) -> Result<Self> {
+        let mut client = connect_client(url)?;
+        let modern_timing = detect_modern_timing(&mut client);
+        let current_db = current_database(&mut client);
+        Ok(Self {
+            url: url.to_string(),
+            client,
+            max_rows,
+            modern_timing,
+            current_db,
+        })
+    }
+
+    fn reconnect(&mut self) -> Result<()> {
+        self.client = connect_client(&self.url).context("reconnecting to PostgreSQL")?;
+        self.modern_timing = detect_modern_timing(&mut self.client);
+        self.current_db = current_database(&mut self.client);
+        Ok(())
+    }
+
+    fn fetch_queries_inner(&mut self) -> Result<Vec<QueryRow>> {
+        let (total, max) = if self.modern_timing {
+            ("total_exec_time", "max_exec_time")
+        } else {
+            ("total_time", "max_time")
+        };
+        let sql = format!(
+            "SELECT COALESCE(s.queryid::text, ''), s.query,
+                    COALESCE(r.rolname, s.userid::text),
+                    d.datname,
+                    s.calls::bigint,
+                    s.{total}::float8,
+                    s.{max}::float8,
+                    s.rows::bigint,
+                    s.shared_blks_hit::bigint,
+                    s.shared_blks_read::bigint,
+                    s.temp_blks_written::bigint
+             FROM pg_stat_statements s
+             LEFT JOIN pg_roles r ON r.oid = s.userid
+             LEFT JOIN pg_database d ON d.oid = s.dbid
+             ORDER BY s.{total} DESC
+             LIMIT $1"
+        );
+        let rows = self
+            .client
+            .query(&sql, &[&(self.max_rows as i64)])
+            .context(
+                "reading pg_stat_statements (install it with CREATE EXTENSION pg_stat_statements, \
+             and make sure it is in shared_preload_libraries)",
+            )?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let query = opt_string(&row, 1).unwrap_or_default();
+            if query.trim().is_empty() {
+                continue;
+            }
+            let calls = opt_i64(&row, 4).unwrap_or(0).max(0) as u64;
+            let total_ms = opt_f64(&row, 5).unwrap_or(0.0);
+            let hit = opt_i64(&row, 8).unwrap_or(0).max(0);
+            let read = opt_i64(&row, 9).unwrap_or(0).max(0);
+            let cache_hit_pct = if hit + read > 0 {
+                Some(hit as f64 * 100.0 / (hit + read) as f64)
+            } else {
+                None
+            };
+            out.push(QueryRow {
+                digest: opt_string(&row, 0).unwrap_or_default(),
+                tables: extract_tables(&query),
+                query,
+                schema: None,
+                database: opt_string(&row, 3),
+                user: opt_string(&row, 2),
+                calls,
+                total_time_ms: total_ms,
+                mean_time_ms: if calls == 0 {
+                    0.0
+                } else {
+                    total_ms / calls as f64
+                },
+                max_time_ms: opt_f64(&row, 6),
+                rows_examined: None,
+                rows_sent: opt_i64(&row, 7).map(|v| v.max(0) as u64),
+                no_index_used: None,
+                tmp_disk_tables: None,
+                blocks_touched: Some((hit + read) as u64),
+                cache_hit_pct,
+                first_seen: None,
+                last_seen: None,
+            });
+        }
+        Ok(out)
+    }
+
+    fn fetch_sessions_inner(&mut self) -> Result<Vec<SessionRow>> {
+        let rows = self
+            .client
+            .query(
+                "SELECT s.pid::text,
+                        s.usename,
+                        COALESCE(s.client_addr::text, ''),
+                        s.datname,
+                        trim(COALESCE(s.state, '') ||
+                             COALESCE(' / ' || s.wait_event_type, '')),
+                        (EXTRACT(EPOCH FROM (now() - COALESCE(s.query_start, s.backend_start))) * 1000.0)::float8,
+                        s.query
+                 FROM pg_stat_activity s
+                 WHERE s.pid <> pg_backend_pid()
+                 ORDER BY COALESCE(s.query_start, s.backend_start) ASC
+                 LIMIT 500",
+                &[],
+            )
+            .context("reading pg_stat_activity")?;
+        Ok(rows
+            .iter()
+            .map(|row| SessionRow {
+                id: opt_string(row, 0).unwrap_or_default(),
+                user: opt_string(row, 1),
+                host: opt_string(row, 2).filter(|s| !s.is_empty()),
+                database: opt_string(row, 3),
+                state: opt_string(row, 4).filter(|s| !s.is_empty()),
+                duration_ms: opt_f64(row, 5),
+                query: opt_string(row, 6).filter(|s| !s.trim().is_empty()),
+            })
+            .collect())
+    }
+
+    fn fetch_table_schemas_inner(
+        &mut self,
+        tables: &[String],
+        _default_schema: Option<&str>,
+    ) -> Result<Vec<TableSchema>> {
+        let mut out = Vec::with_capacity(tables.len());
+        for requested in tables {
+            let (schema_opt, name) = split_pg_name(requested);
+            let info = self
+                .client
+                .query(
+                    "SELECT n.nspname, c.relname, c.relkind::text,
+                            c.reltuples::bigint,
+                            (CASE WHEN c.relkind IN ('r', 'p', 'm', 'f')
+                                  THEN pg_total_relation_size(c.oid)
+                                  ELSE 0 END)::bigint
+                     FROM pg_class c
+                     JOIN pg_namespace n ON n.oid = c.relnamespace
+                     WHERE c.relname = $1
+                       AND ($2::text IS NULL OR n.nspname = $2)
+                       AND c.relkind IN ('r', 'p', 'm', 'v', 'f')
+                     ORDER BY pg_table_is_visible(c.oid) DESC,
+                              (n.nspname = 'public') DESC
+                     LIMIT 1",
+                    &[&name, &schema_opt],
+                )
+                .with_context(|| format!("reading pg_class for {requested}"))?;
+            let Some(row) = info.first() else {
+                out.push(TableSchema {
+                    schema: schema_opt.unwrap_or_default(),
+                    name,
+                    kind: None,
+                    row_estimate: None,
+                    size_bytes: None,
+                    columns: Vec::new(),
+                    indexes: Vec::new(),
+                    note: Some(format!(
+                        "no visible relation named {requested:?}; pg_class was searched using search_path"
+                    )),
+                });
+                continue;
+            };
+            let schema = opt_string(row, 0).unwrap_or_default();
+            let actual_name = opt_string(row, 1).unwrap_or(name);
+            let relkind = opt_string(row, 2).unwrap_or_default();
+            let row_estimate = opt_i64(row, 3).filter(|v| *v >= 0).map(|v| v as u64);
+            let size_bytes = opt_i64(row, 4).filter(|v| *v >= 0).map(|v| v as u64);
+            let kind = Some(
+                match relkind.as_str() {
+                    "r" => "table",
+                    "p" => "partitioned table",
+                    "m" => "materialized view",
+                    "v" => "view",
+                    "f" => "foreign table",
+                    _ => "relation",
+                }
+                .to_string(),
+            );
+
+            let column_rows = self
+                .client
+                .query(
+                    "SELECT a.attname,
+                            format_type(a.atttypid, a.atttypmod),
+                            NOT a.attnotnull,
+                            COALESCE(pg_get_expr(d.adbin, d.adrelid), '')
+                     FROM pg_attribute a
+                     JOIN pg_class c ON c.oid = a.attrelid
+                     JOIN pg_namespace n ON n.oid = c.relnamespace
+                     LEFT JOIN pg_attrdef d
+                            ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+                     WHERE n.nspname = $1 AND c.relname = $2
+                       AND a.attnum > 0 AND NOT a.attisdropped
+                     ORDER BY a.attnum",
+                    &[&schema, &actual_name],
+                )
+                .with_context(|| format!("reading pg_attribute for {requested}"))?;
+            let columns = column_rows
+                .iter()
+                .map(|row| ColumnSchema {
+                    name: opt_string(row, 0).unwrap_or_default(),
+                    data_type: opt_string(row, 1).unwrap_or_default(),
+                    nullable: opt_bool(row, 2).unwrap_or(true),
+                    key: None,
+                    default: opt_string(row, 3).filter(|s| !s.is_empty()),
+                    extra: None,
+                })
+                .collect();
+
+            let index_rows = self
+                .client
+                .query(
+                    "SELECT i.relname,
+                            pg_get_indexdef(i.oid),
+                            ix.indisunique,
+                            (CASE WHEN has_table_privilege(t.oid, 'SELECT')
+                                  THEN pg_relation_size(i.oid)
+                                  ELSE NULL END)::bigint
+                     FROM pg_index ix
+                     JOIN pg_class i ON i.oid = ix.indexrelid
+                     JOIN pg_class t ON t.oid = ix.indrelid
+                     JOIN pg_namespace n ON n.oid = t.relnamespace
+                     WHERE n.nspname = $1 AND t.relname = $2
+                     ORDER BY i.relname",
+                    &[&schema, &actual_name],
+                )
+                .with_context(|| format!("reading pg_index/pg_class for {requested}"))?;
+            let indexes = index_rows
+                .iter()
+                .map(|row| {
+                    pg_index_schema(
+                        opt_string(row, 0),
+                        opt_string(row, 1),
+                        opt_bool(row, 2),
+                        opt_i64(row, 3),
+                    )
+                })
+                .collect();
+
+            out.push(TableSchema {
+                schema,
+                name: actual_name,
+                kind,
+                row_estimate,
+                size_bytes,
+                columns,
+                indexes,
+                note: None,
+            });
+        }
+        Ok(out)
+    }
+
+    fn explain_query_inner(&mut self, row: &QueryRow) -> Result<PlanReport> {
+        if let (Some(digest_db), Some(current)) =
+            (row.database.as_deref(), self.current_db.as_deref())
+            && !digest_db.eq_ignore_ascii_case(current)
+        {
+            bail!(
+                "this query ran in database {digest_db:?}; connect to that database to EXPLAIN \
+                 it (current database: {current:?})"
+            );
+        }
+
+        // The driver's Parse step rejects multi-statement text, so replacing
+        // placeholders and sending a single EXPLAIN is safe.
+        let (rewritten, params) = replace_pg_placeholders(&row.query);
+        let sql = normalize_for_explain(&rewritten, Engine::Postgres)?;
+
+        if let Ok(rows) = self
+            .client
+            .query(&format!("EXPLAIN (FORMAT JSON) {sql}"), &[])
+            && let Some(row) = rows.first()
+            && let Ok(value) = row.try_get::<usize, serde_json::Value>(0)
+            && let Ok(mut report) = postgres_json_plan_report(&value, params > 0)
+        {
+            report.note = Some(postgres_note(params, true, report.cost_basis.is_some()));
+            return Ok(report);
+        }
+
+        let rows = self
+            .client
+            .query(&format!("EXPLAIN (FORMAT TEXT) {sql}"), &[])
+            .context("running EXPLAIN (the statement was not executed)")?;
+        let lines = plan_text_rows(&rows);
+        let mut report = postgres_plan_report(&lines, params > 0);
+        report.note = Some(postgres_note(params, false, false));
+        Ok(report)
+    }
+}
+
+fn postgres_note(params: usize, json: bool, has_costs: bool) -> String {
+    let mut note = String::from("EXPLAIN only; the statement was not executed.");
+    if params > 0 {
+        note.push_str(&format!(
+            " {params} parameter(s) were replaced with NULL, so the plan is approximate;"
+        ));
+    } else {
+        note.push_str(" Plan rows are estimates (no ANALYZE);");
+    }
+    note.push_str(" unqualified names use this connection's search_path.");
+    if json {
+        if has_costs {
+            note.push_str(
+                " Cost shares are planner estimates from EXPLAIN (FORMAT JSON), not measured \
+                 time.",
+            );
+        } else {
+            note.push_str(" The JSON plan contained no usable cost estimates.");
+        }
+    } else {
+        note.push_str(" The JSON plan was unavailable, so no cost breakdown is shown.");
+    }
+    note
+}
+
+fn split_pg_name(requested: &str) -> (Option<String>, String) {
+    match requested.rsplit_once('.') {
+        Some((schema, table)) if !schema.is_empty() && !table.is_empty() => {
+            (Some(schema.to_string()), table.to_string())
+        }
+        _ => (None, requested.to_string()),
+    }
+}
+
+impl QuerySource for PostgresSource {
+    fn fetch_queries(&mut self) -> Result<Vec<QueryRow>> {
+        match self.fetch_queries_inner() {
+            Ok(v) => Ok(v),
+            Err(first) => {
+                self.reconnect().with_context(|| {
+                    format!("initial query failed ({first:#}) and reconnect failed")
+                })?;
+                self.fetch_queries_inner().with_context(|| {
+                    format!("refresh failed after reconnect (first error: {first:#})")
+                })
+            }
+        }
+    }
+
+    fn fetch_sessions(&mut self) -> Result<Vec<SessionRow>> {
+        match self.fetch_sessions_inner() {
+            Ok(v) => Ok(v),
+            Err(first) => {
+                self.reconnect().with_context(|| {
+                    format!("initial query failed ({first:#}) and reconnect failed")
+                })?;
+                self.fetch_sessions_inner()
+            }
+        }
+    }
+
+    fn fetch_table_schemas(
+        &mut self,
+        tables: &[String],
+        default_schema: Option<&str>,
+    ) -> Result<Vec<TableSchema>> {
+        match self.fetch_table_schemas_inner(tables, default_schema) {
+            Ok(v) => Ok(v),
+            Err(first) => {
+                self.reconnect().with_context(|| {
+                    format!("catalog query failed ({first:#}) and reconnect failed")
+                })?;
+                self.fetch_table_schemas_inner(tables, default_schema)
+            }
+        }
+    }
+
+    fn explain_query(&mut self, row: &QueryRow) -> Result<PlanReport> {
+        match self.explain_query_inner(row) {
+            Ok(v) => Ok(v),
+            Err(first) => {
+                if self.client.is_closed() {
+                    self.reconnect()?;
+                    self.explain_query_inner(row).with_context(|| {
+                        format!("EXPLAIN failed after reconnect (first error: {first:#})")
+                    })
+                } else {
+                    Err(first)
+                }
+            }
+        }
+    }
+}
+
+fn pg_index_schema(
+    name: Option<String>,
+    definition: Option<String>,
+    unique: Option<bool>,
+    size: Option<i64>,
+) -> IndexSchema {
+    IndexSchema {
+        name: name.unwrap_or_default(),
+        columns: Vec::new(),
+        unique: unique.unwrap_or(false),
+        kind: None,
+        definition,
+        // Partitioned indexes report 0 for pg_relation_size on the parent;
+        // omit the size instead of rendering "0 B".
+        size_bytes: size.filter(|bytes| *bytes > 0).map(|bytes| bytes as u64),
+    }
+}
+
+fn current_database(client: &mut Client) -> Option<String> {
+    client
+        .query_one("SELECT current_database()", &[])
+        .ok()
+        .and_then(|row| row.try_get::<usize, String>(0).ok())
+}
+
+fn plan_text_rows(rows: &[Row]) -> Vec<String> {
+    let mut out = Vec::new();
+    for row in rows {
+        if let Ok(text) = row.try_get::<usize, String>(0) {
+            out.extend(text.split('\n').map(str::to_string));
+        }
+    }
+    out
+}
+
+/// tokio-postgres only understands `sslmode=disable|prefer|require` and errors
+/// on libpq-only parameters such as `sslrootcert`. We therefore translate the
+/// URL ourselves, keep the CA path for the native-tls connector, and hand the
+/// driver a sanitized connection string. native-tls always validates the
+/// certificate chain and hostname, so `verify-ca`/`verify-full` map to
+/// `require` (at least as strict as libpq).
+fn connect_client(url: &str) -> Result<Client> {
+    let (sanitized, root_cert) = sanitize_url(url)?;
+    let config: postgres::Config = sanitized
+        .parse()
+        .context("invalid PostgreSQL connection string")?;
+    config
+        .connect(tls_connector(root_cert.as_deref())?)
+        .context("connecting to PostgreSQL (check host, credentials and sslmode)")
+}
+
+fn tls_connector(root_cert: Option<&str>) -> Result<MakeTlsConnector> {
+    let mut builder = native_tls::TlsConnector::builder();
+    if let Some(path) = root_cert {
+        let pem = std::fs::read(path).with_context(|| format!("reading sslrootcert {path:?}"))?;
+        let cert = native_tls::Certificate::from_pem(&pem)
+            .with_context(|| format!("parsing sslrootcert {path:?} as PEM"))?;
+        builder.add_root_certificate(cert);
+    }
+    let connector = builder
+        .build()
+        .context("initializing the platform TLS stack")?;
+    Ok(MakeTlsConnector::new(connector))
+}
+
+fn sanitize_url(url: &str) -> Result<(String, Option<String>)> {
+    let Some((base, query)) = url.split_once('?') else {
+        return Ok((url.to_string(), None));
+    };
+    if !(base.starts_with("postgres://") || base.starts_with("postgresql://")) {
+        // Keyword/value DSN: leave it to the driver.
+        return Ok((url.to_string(), None));
+    }
+    let mut kept = Vec::new();
+    let mut root_cert = None;
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        match key.to_ascii_lowercase().as_str() {
+            "sslrootcert" => {
+                let path = percent_decode(value);
+                if !path.is_empty() && !path.eq_ignore_ascii_case("system") {
+                    root_cert = Some(path);
+                }
+            }
+            "sslmode" => {
+                let mode = percent_decode(value).to_ascii_lowercase();
+                let mapped = match mode.as_str() {
+                    "disable" => "disable",
+                    "allow" | "prefer" => "prefer",
+                    "require" | "verify-ca" | "verify-full" => "require",
+                    other => bail!(
+                        "unsupported sslmode {other:?}; use disable, prefer, require, \
+                         verify-ca or verify-full"
+                    ),
+                };
+                kept.push(format!("sslmode={mapped}"));
+            }
+            // PEM client certificates are not supported by native-tls.
+            "sslcert" | "sslkey" => bail!(
+                "sslcert/sslkey are not supported; install the client certificate in the \
+                 platform keychain instead"
+            ),
+            "sslcrl" | "sslcrldir" => {}
+            _ => kept.push(pair.to_string()),
+        }
+    }
+    let sanitized = if kept.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}?{}", kept.join("&"))
+    };
+    Ok((sanitized, root_cert))
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn detect_modern_timing(client: &mut Client) -> bool {
+    client
+        .query_one("SELECT current_setting('server_version_num')::int", &[])
+        .ok()
+        .and_then(|row| row.try_get::<usize, i32>(0).ok())
+        .map(|v| v >= 130_000)
+        .unwrap_or(true)
+}
+
+fn opt_string(row: &Row, idx: usize) -> Option<String> {
+    row.try_get::<usize, Option<String>>(idx).ok().flatten()
+}
+
+fn opt_i64(row: &Row, idx: usize) -> Option<i64> {
+    row.try_get::<usize, Option<i64>>(idx).ok().flatten()
+}
+
+fn opt_f64(row: &Row, idx: usize) -> Option<f64> {
+    row.try_get::<usize, Option<f64>>(idx).ok().flatten()
+}
+
+fn opt_bool(row: &Row, idx: usize) -> Option<bool> {
+    row.try_get::<usize, Option<bool>>(idx).ok().flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_documented_connection_forms() {
+        let (url, root) =
+            sanitize_url("postgres:///app?host=%2Fvar%2Frun%2Fpostgresql&user=me").unwrap();
+        assert_eq!(root, None);
+        let config: postgres::Config = url.parse().expect("Unix-socket URL");
+        let debug = format!("{config:?}");
+        assert!(debug.contains("app") && debug.contains("me"));
+
+        let (url, root) = sanitize_url("host=/var/run/postgresql user=me dbname=app").unwrap();
+        assert_eq!(root, None);
+        assert_eq!(url, "host=/var/run/postgresql user=me dbname=app");
+        let _config: postgres::Config = url.parse().expect("keyword/value DSN");
+    }
+
+    #[test]
+    fn sanitizes_tls_url_parameters() {
+        let (url, root) = sanitize_url(
+            "postgres://u:p@h:5432/db?sslmode=verify-ca&sslrootcert=%2Ftmp%2Fca.pem&application_name=x",
+        )
+        .unwrap();
+        assert_eq!(root.as_deref(), Some("/tmp/ca.pem"));
+        assert_eq!(
+            url,
+            "postgres://u:p@h:5432/db?sslmode=require&application_name=x"
+        );
+
+        let (url, root) = sanitize_url("postgres://h/db?SSLROOTCERT=/etc/ca.pem").unwrap();
+        assert_eq!(root.as_deref(), Some("/etc/ca.pem"));
+        assert_eq!(url, "postgres://h/db");
+
+        let (url, root) = sanitize_url("postgres://h/db?sslmode=require").unwrap();
+        assert_eq!(root, None);
+        assert_eq!(url, "postgres://h/db?sslmode=require");
+
+        assert!(sanitize_url("postgres://h/db?sslcert=a.pem").is_err());
+        assert_eq!(percent_decode("a%20b%2Fc"), "a b/c");
+    }
+
+    #[test]
+    fn pg_index_metadata_maps_uniqueness_and_size() {
+        let index = pg_index_schema(
+            Some("orders_pkey".into()),
+            Some("CREATE UNIQUE INDEX orders_pkey ON public.orders USING btree (id)".into()),
+            Some(true),
+            Some(123_456_789),
+        );
+        assert_eq!(index.name, "orders_pkey");
+        assert!(index.unique);
+        assert_eq!(index.size_bytes, Some(123_456_789));
+        assert!(index.definition.is_some());
+
+        let partitioned = pg_index_schema(Some("idx".into()), None, Some(false), Some(0));
+        assert_eq!(partitioned.size_bytes, None);
+        assert!(!partitioned.unique);
+    }
+
+    #[test]
+    fn cache_hit_formula_is_sane() {
+        let hit = 900i64;
+        let read = 100i64;
+        let pct = hit as f64 * 100.0 / (hit + read) as f64;
+        assert!((pct - 90.0).abs() < f64::EPSILON);
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+
+    #[test]
+    fn splits_pg_relation_names() {
+        assert_eq!(
+            split_pg_name("public.orders"),
+            (Some("public".to_string()), "orders".to_string())
+        );
+        assert_eq!(split_pg_name("orders"), (None, "orders".to_string()));
+    }
+}

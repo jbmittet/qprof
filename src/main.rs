@@ -1,0 +1,450 @@
+mod app;
+mod attribution;
+mod clipboard;
+mod config;
+mod db;
+mod diagnose;
+mod model;
+mod store;
+mod ui;
+
+use anyhow::{Context, Result, bail};
+use app::App;
+use clap::{Parser, Subcommand};
+use crossterm::event::{self, Event};
+use model::Engine;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use store::Store;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "db_tools",
+    version,
+    about = "TUI query-performance explorer for MySQL (performance_schema) and PostgreSQL (pg_stat_statements)",
+    after_help = "Connection examples (quote URLs: they often contain ? and &):\n  db_tools --url 'mysql://user:pass@127.0.0.1:3306/app'\n  db_tools --url 'postgres://user:pass@127.0.0.1:5432/app'\n  DATABASE_URL='postgres://user:pass@db.internal:5432/app' db_tools\n  db_tools --url 'postgres://db/app?sslmode=verify-full&sslrootcert=%2Fetc%2Fca.pem'\n  db_tools --url 'mysql://db/app?root_cert_path=%2Fetc%2Fca.pem'\n  db_tools --demo\n\nSettings:\n  cp db_tools.toml.sample db_tools.toml   # if you have no local config yet\n  or use --config PATH (env DB_TOOLS_CONFIG)\n  db_tools settings save     # write the effective settings to the file\n  db_tools settings flush    # restore the commented default template\n  (--config, --store, --refresh-secs and --max-rows work after subcommands too)\n\nSaved views:\n  db_tools views export --out team-views.json\n  db_tools views import team-views.json\n\nServer-side grants and settings are listed in README.md."
+)]
+struct Cli {
+    /// Connection URL. Also read from DATABASE_URL.
+    #[arg(long, short = 'u', env = "DATABASE_URL", value_name = "URL")]
+    url: Option<String>,
+
+    /// Force the engine instead of detecting it from the URL scheme.
+    #[arg(long, value_name = "mysql|postgres|demo")]
+    engine: Option<String>,
+
+    /// TOML settings file (default: ./db_tools.toml when present).
+    #[arg(long, env = "DB_TOOLS_CONFIG", value_name = "PATH", global = true)]
+    config: Option<PathBuf>,
+
+    /// SQLite file holding saved views (default: config or db_tools_views.sqlite3).
+    #[arg(long, value_name = "PATH", global = true)]
+    store: Option<PathBuf>,
+
+    /// Run against a synthetic dataset (no database required).
+    #[arg(long)]
+    demo: bool,
+
+    /// Auto-refresh interval in seconds; 0 disables (default: config or 10).
+    #[arg(long, value_name = "SECS", global = true)]
+    refresh_secs: Option<u64>,
+
+    /// Maximum number of aggregates fetched per refresh (default: config or 5000).
+    #[arg(long, value_name = "N", global = true)]
+    max_rows: Option<usize>,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Manage saved views without starting the TUI.
+    Views {
+        #[command(subcommand)]
+        cmd: ViewsCmd,
+    },
+    /// Save or reset the TOML settings file without starting the TUI.
+    Settings {
+        #[command(subcommand)]
+        cmd: SettingsCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum SettingsCmd {
+    /// Write the effective settings to the active/default TOML file.
+    Save,
+    /// Overwrite the active/default TOML file with the built-in defaults.
+    Flush,
+}
+
+#[derive(Subcommand, Debug)]
+enum ViewsCmd {
+    /// List saved views.
+    List {
+        /// Emit the shareable JSON envelope instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export one view (--name) or all views to JSON.
+    Export {
+        #[arg(long, short = 'o', value_name = "FILE")]
+        out: PathBuf,
+        #[arg(long, short = 'n', value_name = "NAME")]
+        name: Option<String>,
+    },
+    /// Import views from JSON. Name clashes are renamed unless --overwrite.
+    Import {
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+        #[arg(long)]
+        overwrite: bool,
+    },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    // Settings commands do not need a connection or to open the views store.
+    // Flush deliberately skips config loading so it can rescue an invalid file.
+    if let Some(Command::Settings { cmd }) = &cli.command {
+        return run_settings(&cli, cmd);
+    }
+
+    let command = cli.command;
+    let loaded = config::load(cli.config.as_deref()).context("loading settings")?;
+    let settings = loaded.resolve(&config::Overrides {
+        store: cli.store.clone(),
+        refresh_secs: cli.refresh_secs,
+        max_rows: cli.max_rows,
+    })?;
+    let config_path = loaded
+        .path()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(config::DEFAULT_CONFIG_FILE));
+    let store = Store::open(&settings.store_path)?;
+
+    if let Some(Command::Views { cmd }) = command {
+        return run_views(&store, cmd);
+    }
+
+    let engine_hint = match cli.engine.as_deref() {
+        Some(s) => Some(
+            Engine::from_id(s)
+                .with_context(|| format!("unknown engine {s:?}; use mysql, postgres or demo"))?,
+        ),
+        None => None,
+    };
+
+    let demo_mode = cli.demo || engine_hint == Some(Engine::Demo);
+    let (url, engine, connection_label) = if demo_mode {
+        (
+            "demo".to_string(),
+            Engine::Demo,
+            "synthetic demo dataset".to_string(),
+        )
+    } else {
+        let url = cli.url.clone().context(
+            "a connection URL is required (or pass --demo)\n\
+                      Example: db_tools --url postgres://user:pass@host:5432/db",
+        )?;
+        let engine = match engine_hint {
+            Some(e) => e,
+            None => db::detect_engine(&url)?,
+        };
+        let label = if engine == Engine::Demo {
+            "synthetic demo dataset".to_string()
+        } else {
+            db::redact_url(&url)
+        };
+        (url, engine, label)
+    };
+
+    let source = db::connect(&url, Some(engine), settings.max_rows)?;
+    let startup = app::StartupSettings {
+        tab: settings.startup_tab,
+        sort: settings.sort,
+        column_labels: settings.column_labels,
+        sticky_columns: settings.sticky_columns,
+        hidden_columns: settings.hidden_columns,
+        column_weights: settings.column_weights,
+        auto_refresh: settings.refresh_enabled,
+        refresh_secs: settings.refresh_secs,
+        max_rows: settings.max_rows,
+        explain_query_position: settings.explain_query_position,
+        config_path,
+    };
+    let mut app = App::new(source, store, engine, connection_label, startup);
+
+    let mut terminal = ratatui::init();
+    // Enable wheel events. The ratatui panic hook restores the screen; wrap it
+    // so a panic also turns mouse reporting off before exiting.
+    let _ = enable_mouse_wheel();
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = disable_mouse_wheel();
+        previous_hook(info);
+    }));
+
+    let result = run_loop(&mut terminal, &mut app);
+    let _ = disable_mouse_wheel();
+    ratatui::restore();
+    result
+}
+
+/// Only wheel/button events are needed. crossterm's `EnableMouseCapture` also
+/// enables `?1002h`/`?1003h` (drag and all motion), which floods the event
+/// loop on trackpads and made scrolling burn CPU. On Unix we request normal
+/// button tracking + SGR coordinates explicitly.
+#[cfg(not(windows))]
+fn enable_mouse_wheel() -> std::io::Result<()> {
+    crossterm::execute!(
+        std::io::stdout(),
+        crossterm::style::Print("\x1b[?1000h\x1b[?1006h")
+    )
+}
+
+#[cfg(not(windows))]
+fn disable_mouse_wheel() -> std::io::Result<()> {
+    crossterm::execute!(
+        std::io::stdout(),
+        crossterm::style::Print("\x1b[?1006l\x1b[?1000l")
+    )
+}
+
+#[cfg(windows)]
+fn enable_mouse_wheel() -> std::io::Result<()> {
+    crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture)
+}
+
+#[cfg(windows)]
+fn disable_mouse_wheel() -> std::io::Result<()> {
+    crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture)
+}
+
+fn run_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
+    const FRAME: Duration = Duration::from_millis(16);
+    let mut needs_draw = true;
+    let mut last_draw = Instant::now() - FRAME;
+    loop {
+        if needs_draw && last_draw.elapsed() >= FRAME {
+            terminal.draw(|frame| ui::draw(frame, app))?;
+            needs_draw = false;
+            last_draw = Instant::now();
+        }
+
+        // If a redraw is pending but throttled, wake in time to draw it.
+        let timeout = if needs_draw {
+            FRAME
+                .saturating_sub(last_draw.elapsed())
+                .max(Duration::from_millis(1))
+        } else {
+            Duration::from_millis(250)
+        };
+        if event::poll(timeout)? {
+            // Drain a burst of input (a trackpad can emit many wheel events per
+            // frame) and redraw once at the end. The cap prevents starvation if
+            // the terminal never stops producing events.
+            let mut processed = 0usize;
+            loop {
+                match event::read()? {
+                    Event::Key(key) => {
+                        app.handle_key(key);
+                        needs_draw = true;
+                    }
+                    Event::Mouse(mouse) => {
+                        needs_draw |= app.handle_mouse(mouse);
+                    }
+                    Event::Resize(_, _) => needs_draw = true,
+                    _ => {}
+                }
+                processed += 1;
+                if processed >= 128 || !event::poll(Duration::ZERO)? {
+                    break;
+                }
+            }
+        }
+
+        if app.tick() {
+            needs_draw = true;
+        }
+        if app.quit {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn run_settings(cli: &Cli, cmd: &SettingsCmd) -> Result<()> {
+    let explicit = cli
+        .config
+        .as_deref()
+        .filter(|path| !path.as_os_str().is_empty());
+    match cmd {
+        SettingsCmd::Flush => {
+            let target = explicit
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from(config::DEFAULT_CONFIG_FILE));
+            let path = config::write_default_settings(&target)?;
+            println!("Reset settings to defaults at {}", path.display());
+        }
+        SettingsCmd::Save => {
+            let loaded = config::load_for_write(explicit)?;
+            let settings = loaded.resolve(&config::Overrides {
+                store: cli.store.clone(),
+                refresh_secs: cli.refresh_secs,
+                max_rows: cli.max_rows,
+            })?;
+            let target = loaded
+                .path()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from(config::DEFAULT_CONFIG_FILE));
+            let path = config::write_settings(
+                &target,
+                &config::PersistedSettings {
+                    refresh_enabled: settings.refresh_enabled,
+                    refresh_secs: settings.refresh_secs,
+                    sort: settings.sort,
+                    column_labels: settings.column_labels,
+                    sticky_columns: settings.sticky_columns,
+                    hidden_columns: settings.hidden_columns,
+                    column_weights: settings.column_weights,
+                    max_rows: settings.max_rows,
+                    store_path: settings.store_path,
+                    startup_tab: settings.startup_tab,
+                    explain_query_position: settings.explain_query_position,
+                },
+            )?;
+            println!("Saved settings to {}", path.display());
+        }
+    }
+    Ok(())
+}
+
+fn run_views(store: &Store, cmd: ViewsCmd) -> Result<()> {
+    match cmd {
+        ViewsCmd::List { json } => {
+            let views = store.list_views()?;
+            if json {
+                println!("{}", store::export_to_string(&views)?);
+            } else if views.is_empty() {
+                println!("No saved views in {}.", store.path().display());
+            } else {
+                println!(
+                    "{:<28} {:<11} {:<20} {:<50} UPDATED",
+                    "NAME", "ENGINE", "SORT", "FILTERS"
+                );
+                for v in views {
+                    println!(
+                        "{:<28} {:<11} {:<20} {:<50} {}",
+                        v.name,
+                        v.engine.map(|e| e.label()).unwrap_or("any"),
+                        v.sort.summary(),
+                        v.filters.summary(),
+                        v.updated_at
+                    );
+                }
+            }
+        }
+        ViewsCmd::Export { out, name } => {
+            let views = match name {
+                Some(name) => {
+                    let view = store
+                        .find_by_name(&name)?
+                        .with_context(|| format!("no saved view named {name:?}"))?;
+                    vec![view]
+                }
+                None => store.list_views()?,
+            };
+            if views.is_empty() {
+                bail!("no saved views to export");
+            }
+            let path = store::export_to_file(&out, &views)?;
+            println!("Exported {} view(s) to {}", views.len(), path.display());
+        }
+        ViewsCmd::Import { file, overwrite } => {
+            let views = store::import_from_file(&file)?;
+            let count = views.len();
+            let imported = store::import_views(store, views, overwrite)?;
+            println!("Imported {count} view(s):");
+            for v in imported {
+                println!("  - {}", v.name);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn optional_cli_values_default_to_none() {
+        let cli = Cli::try_parse_from(["db_tools", "--demo"]).unwrap();
+        assert!(cli.store.is_none());
+        assert!(cli.refresh_secs.is_none());
+        assert!(cli.max_rows.is_none());
+    }
+
+    #[test]
+    fn cli_accepts_settings_overrides() {
+        let cli = Cli::try_parse_from([
+            "db_tools",
+            "--demo",
+            "--config",
+            "custom.toml",
+            "--store",
+            "custom.sqlite3",
+            "--refresh-secs",
+            "0",
+            "--max-rows",
+            "10",
+        ])
+        .unwrap();
+        assert_eq!(cli.config, Some(PathBuf::from("custom.toml")));
+        assert_eq!(cli.store, Some(PathBuf::from("custom.sqlite3")));
+        assert_eq!(cli.refresh_secs, Some(0));
+        assert_eq!(cli.max_rows, Some(10));
+    }
+}
+
+#[cfg(test)]
+mod settings_cli_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn parses_settings_subcommands() {
+        let cli = Cli::try_parse_from(["db_tools", "settings", "save"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Settings {
+                cmd: SettingsCmd::Save
+            })
+        ));
+
+        let cli =
+            Cli::try_parse_from(["db_tools", "--config", "x.toml", "settings", "flush"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Settings {
+                cmd: SettingsCmd::Flush
+            })
+        ));
+        assert_eq!(cli.config, Some(PathBuf::from("x.toml")));
+
+        // Global settings flags are accepted after the subcommand as well.
+        let cli =
+            Cli::try_parse_from(["db_tools", "settings", "save", "--config", "y.toml"]).unwrap();
+        assert_eq!(cli.config, Some(PathBuf::from("y.toml")));
+        assert!(matches!(
+            cli.command,
+            Some(Command::Settings {
+                cmd: SettingsCmd::Save
+            })
+        ));
+    }
+}

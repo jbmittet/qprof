@@ -1,0 +1,8 @@
+.idea
+/target
+# local saved-views databases and exports
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.json
+db_tools.toml

@@ -1,0 +1,56 @@
+# db_tools settings.
+#
+# Precedence: command-line flags > this file > built-in defaults.
+# The file is project-local and contains no connection credentials.
+# Connection URLs stay in --url / DATABASE_URL.
+
+[refresh]
+# Whether auto-refresh starts enabled.
+enabled = true
+# Seconds between refreshes. Must be at least 1; --refresh-secs 0 disables
+# auto-refresh for one run while keeping this interval for the A toggle.
+seconds = 10
+
+[queries]
+# Initial sort for the Queries view.
+# One of: total_time, mean_time, max_time, calls, rows_examined, rows_returned,
+#         no_index_used, blocks_touched, cache_hit, user, schema, tables,
+#         query, last_seen
+sort_by = "total_time"
+descending = true
+# Column names in the table header and sort popup:
+# "full" = readable names, "compact" = abbreviated names that fit more columns.
+column_labels = "full"
+# Columns pinned left of the sliding column window. Query is always pinned.
+# One of: total_time, mean_time, max_time, calls, rows_examined, rows_returned,
+#         no_index_used, blocks_touched, cache_hit, user, schema, tables,
+#         query, last_seen. Pins an engine cannot populate are ignored.
+sticky_columns = ["calls", "total_time"]
+# Columns omitted from the table entirely. Same names as sort_by. Pinned
+# columns and the active sort column cannot be hidden. While any column is
+# hidden the table shows a red warning.
+hidden_columns = []
+# Display-order weights. Higher moves a column further left; 0/missing keeps
+# its default position; negative moves it right. The sort column always stays
+# first, and Query cannot be weighted.
+# [queries.column_weights]
+# total_time = 10
+# calls = 1
+# schema = -5
+
+[fetch]
+# Maximum number of aggregates fetched per refresh.
+max_rows = 5000
+
+[store]
+# SQLite file holding saved views. Relative paths are relative to this file.
+path = "db_tools_views.sqlite3"
+
+[explain]
+# Where the colored query appears in the EXPLAIN popup:
+# "after" = below the execution plan (default), "first" = above the breakdown.
+query_position = "after"
+
+[startup]
+# Tab opened at startup: queries, sessions or views.
+tab = "queries"
