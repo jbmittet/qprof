@@ -160,7 +160,10 @@ fn main() -> Result<()> {
         (url, engine, label)
     };
 
+    // Connect up front so connection errors abort before the TUI starts; all
+    // later database work runs on the worker thread.
     let source = db::connect(&url, Some(engine), settings.max_rows)?;
+    let db = db::worker::DbHandle::spawn(source)?;
     let startup = app::StartupSettings {
         tab: settings.startup_tab,
         sort: settings.sort,
@@ -174,7 +177,7 @@ fn main() -> Result<()> {
         explain_query_position: settings.explain_query_position,
         config_path,
     };
-    let mut app = App::new(source, store, engine, connection_label, startup);
+    let mut app = App::new(db, store, engine, connection_label, startup);
 
     let mut terminal = ratatui::init();
     // Enable wheel events. The ratatui panic hook restores the screen; wrap it
@@ -224,6 +227,7 @@ fn disable_mouse_wheel() -> std::io::Result<()> {
 
 fn run_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
     const FRAME: Duration = Duration::from_millis(16);
+    const DB_POLL: Duration = Duration::from_millis(30);
     let mut needs_draw = true;
     let mut last_draw = Instant::now() - FRAME;
     loop {
@@ -233,11 +237,14 @@ fn run_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()
             last_draw = Instant::now();
         }
 
-        // If a redraw is pending but throttled, wake in time to draw it.
+        // If a redraw is pending but throttled, wake in time to draw it. While
+        // database work is in flight, wake often enough to show results promptly.
         let timeout = if needs_draw {
             FRAME
                 .saturating_sub(last_draw.elapsed())
                 .max(Duration::from_millis(1))
+        } else if app.has_pending() {
+            DB_POLL
         } else {
             Duration::from_millis(250)
         };
@@ -265,6 +272,7 @@ fn run_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()
             }
         }
 
+        needs_draw |= app.poll_db();
         if app.tick() {
             needs_draw = true;
         }

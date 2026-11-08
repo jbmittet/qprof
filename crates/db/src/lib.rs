@@ -5,6 +5,7 @@ pub mod demo;
 pub mod mysql;
 pub(crate) mod plan_common;
 pub mod postgres;
+pub mod worker;
 
 use anyhow::{Result, bail};
 use db_tools_core::model::{Engine, PlanReport, QueryRow, SessionRow, TableSchema};
@@ -14,8 +15,9 @@ use db_tools_core::model::{Engine, PlanReport, QueryRow, SessionRow, TableSchema
 pub const DEFAULT_MAX_ROWS: usize = 5_000;
 
 /// A connected database that can expose query-performance aggregates and live
-/// sessions.
-pub trait QuerySource {
+/// sessions. `Send` so it can be moved to the background worker
+/// (see [`worker::DbHandle`]).
+pub trait QuerySource: Send {
     /// Aggregated statement statistics. MySQL:
     /// `performance_schema.events_statements_summary_by_digest`;
     /// PostgreSQL: `pg_stat_statements`.

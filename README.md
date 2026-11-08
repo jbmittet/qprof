@@ -26,10 +26,11 @@ and reusable filter views that can be shared as JSON.
 1. **Startup.** The CLI parses the connection URL, opens the SQLite store for
    saved views, and connects to the server. The engine is detected from the URL
    scheme (`mysql://`, `mariadb://`, `postgres://`, `postgresql://`) or forced
-   with `--engine`. TLS is configured from URL parameters. The first batch of
-   query aggregates is fetched before the full-screen TUI starts: connection
-   errors abort immediately, while query/permission errors appear in the TUI
-   status line.
+   with `--engine`. TLS is configured from URL parameters. The connection is
+   opened before the full-screen TUI starts, so connection errors abort
+   immediately. The first batch of query aggregates then loads in the
+   background (the status line shows “Loading…”); query/permission errors
+   appear in the TUI status line.
 2. **Fetch.** The tool issues one aggregate `SELECT` per refresh:
    - MySQL: `performance_schema.events_statements_summary_by_digest`, ordered by
      `SUM_TIMER_WAIT`, limited to `--max-rows` (default 5000).
@@ -44,8 +45,11 @@ and reusable filter views that can be shared as JSON.
    ordering is exact across everything fetched. Query filters and sorting are
    never pushed to the server.
 4. **Render.** The TUI (ratatui + crossterm) draws the query table, a live
-   sessions table and the saved-views table. The event loop is single-threaded:
-   a refresh blocks drawing briefly, then the screen is redrawn. Auto-refresh
+   sessions table and the saved-views table. All database work (refreshes,
+   sessions, table metadata, EXPLAIN) runs on a background worker thread that
+   owns the connection, so the screen stays responsive while the server is
+   slow; requests run one at a time, in order, and results are drawn as they
+   arrive. A refresh requested while one is still running is skipped. Auto-refresh
    re-runs step 2 every `--refresh-secs` seconds (or the delay set with `I` in
    the TUI) on the Queries or Sessions tab (paused while a popup is open).
 5. **Details and diagnosis.** `Enter` opens the full statement, the metrics
@@ -57,8 +61,10 @@ and reusable filter views that can be shared as JSON.
    `EXPLAIN` and open a separate scrollable plan popup with plan warnings, an
    estimated-cost breakdown of the plan nodes, and a best-effort step-colored
    query attribution (below the plan by default; see
-   `[explain] query_position`). The plan is cached for that detail: `Esc`
-   returns to the detail and `x` reopens the plan without recalculating it.
+   `[explain] query_position`). The detail stays usable while EXPLAIN runs;
+   closing it discards the plan when it arrives. The plan is cached for that
+   detail: `Esc` returns to the detail and `x` reopens the plan without
+   recalculating it.
    EXPLAIN only plans; it never executes the statement.
 6. **Sessions.** The Sessions tab is loaded lazily the first time you open it,
    then refreshed on demand or by auto-refresh. MySQL uses
@@ -718,7 +724,9 @@ are never a substitute for EXPLAIN.
 ### Running EXPLAIN
 
 Press `x` inside an open query detail (the query-list view has no EXPLAIN key).
-A separate popup opens with plan warnings, a fidelity note, an estimated-cost
+A separate popup opens once the server answers (the detail stays open and
+responsive meanwhile; closing it discards the pending plan) with plan warnings,
+a fidelity note, an estimated-cost
 breakdown when the server provides planner costs, and the plan itself. `Esc`
 (or `q`/`Enter`) in that popup returns to the query detail; press `x` from the
 detail again to reopen the **cached** plan without another database round-trip.
@@ -941,22 +949,33 @@ notes it in the status line. Views never contain credentials.
 
 ## Project layout
 
+Cargo workspace; the crate boundaries keep the layering one-way
+(`db_tools_core` ← `db_tools_db` ← `db_tools`).
+
 ```
-src/
-  main.rs        CLI, settings/config resolution, connection setup, event loop
-  app.rs         application state, filters, saved-view actions, key handling
-  ui.rs          ratatui rendering (tables, popups, details)
-  clipboard.rs   OSC 52 / native clipboard copy
-  config.rs      TOML schema, loading, validation, save/reset, CLI precedence
-  diagnose.rs    pure counter/SQL heuristics, EXPLAIN validation and plan parsing
-  attribution.rs SQL span scanning, plan-step colors and table/clause attribution
-  model.rs       engine-neutral rows, filters, sorting, table extraction, PlanReport
-  store.rs       SQLite saved views + JSON import/export
-  db/
-    mod.rs       QuerySource trait and URL detection
-    mysql.rs     performance_schema + information_schema provider
-    postgres.rs  pg_stat_statements + pg_catalog provider
-    demo.rs      synthetic dataset for --demo and tests
+crates/core/      db_tools_core: no terminal or database-driver dependencies
+  model.rs        engine-neutral rows, filters, sorting, columns, PlanReport
+  fmt.rs          number/duration/byte/cost formatting
+  sql/            SQL lexing helpers, EXPLAIN validation, placeholders,
+                  heuristic table extraction (sql/tables.rs)
+  diagnose.rs     counter and SQL-pattern heuristics
+  attribution.rs  SQL span scanning and table/clause attribution of plan steps
+crates/db/        db_tools_db: query-performance sources
+  lib.rs          QuerySource trait, URL detection/redaction
+  worker.rs       background DB thread (DbHandle) used by the TUI
+  plan_common.rs  shared EXPLAIN cost roll-up / JSON helpers
+  mysql/          performance_schema + information_schema provider, plan parsing
+  postgres/       pg_stat_statements + pg_catalog provider, plan parsing
+  demo.rs         synthetic dataset for --demo and tests
+src/              db_tools binary (TUI)
+  main.rs         CLI, settings/config resolution, connection setup, event loop
+  app.rs          application state, filters, saved-view actions, key handling
+  ui.rs           ratatui rendering (tables, popups, details)
+  palette.rs      terminal colors for plan-step attribution
+  tab.rs          top-level tabs
+  clipboard.rs    OSC 52 / native clipboard copy
+  config.rs       TOML schema, loading, validation, save/reset, CLI precedence
+  store.rs        SQLite saved views + JSON import/export
 db_tools.toml.sample  committed settings template (all defaults)
 db_tools.toml         local active settings file (git-ignored)
 ```

@@ -13,7 +13,7 @@ use db_tools_core::model::{
     SortColumn, SortSpec, TableSchema, hideable_columns, normalize_hidden, normalize_sticky,
     sanitize_weights, scroll_columns_for, sort_columns_for, sort_rows,
 };
-use db_tools_db::QuerySource;
+use db_tools_db::worker::{DbHandle, DbPayload, DbRequest, DbResponse, RequestId};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::TableState;
 use std::collections::HashMap;
@@ -291,8 +291,39 @@ pub enum Popup {
     },
 }
 
+/// Tables whose catalog metadata is shown in a query detail.
+const MAX_DETAIL_TABLES: usize = 8;
+
+/// Requests in flight on the database worker. A response is applied only if
+/// its id still occupies the matching slot; anything else is stale.
+#[derive(Default)]
+struct Pending {
+    queries: Option<RequestId>,
+    sessions: Option<RequestId>,
+    /// EXPLAIN for the query detail opened as `detail_seq`.
+    explain: Option<(RequestId, u64)>,
+    schemas: Option<SchemaRequest>,
+}
+
+/// Catalog lookup for the tables of the query detail opened as `seq`.
+struct SchemaRequest {
+    id: RequestId,
+    seq: u64,
+    row: QueryRow,
+    default_schema: Option<String>,
+    tables: Vec<String>,
+    /// Shown in the detail once loading finishes (e.g. the table limit).
+    note: Option<String>,
+}
+
 pub struct App {
-    pub source: Box<dyn QuerySource>,
+    db: DbHandle,
+    pending: Pending,
+    /// Startup notice shown instead of the first "loaded" status.
+    deferred_status: Option<String>,
+    /// Incremented whenever a detail popup opens, so late responses can tell
+    /// whether the detail that asked for them is still the one on screen.
+    detail_seq: u64,
     pub store: Store,
     pub engine: Engine,
     pub connection: String,
@@ -353,7 +384,7 @@ fn default_sort_desc(column: SortColumn) -> bool {
 
 impl App {
     pub fn new(
-        source: Box<dyn QuerySource>,
+        db: DbHandle,
         store: Store,
         engine: Engine,
         connection: String,
@@ -376,8 +407,19 @@ impl App {
             .into_iter()
             .filter(|column| !sticky_columns.contains(column) && *column != sort.column)
             .collect();
+        let deferred_status = unavailable_sort.map(|column| {
+            format!(
+                "{} is not available for {}; using {}",
+                column.label(),
+                engine.label(),
+                sort.summary()
+            )
+        });
         let mut app = Self {
-            source,
+            db,
+            pending: Pending::default(),
+            deferred_status,
+            detail_seq: 0,
             store,
             engine,
             connection,
@@ -420,16 +462,6 @@ impl App {
         app.refresh_queries();
         if app.tab == Tab::Sessions {
             app.refresh_sessions();
-        }
-        if let Some(column) = unavailable_sort
-            && !app.status_is_error
-        {
-            app.set_status(format!(
-                "{} is not available for {}; using {}",
-                column.label(),
-                engine.label(),
-                app.sort.summary()
-            ));
         }
         app
     }
@@ -474,41 +506,101 @@ impl App {
         }
     }
 
+    /// Ask the worker for fresh query aggregates (no-op while one is pending).
     pub fn refresh_queries(&mut self) {
-        let started = Instant::now();
-        match self.source.fetch_queries() {
-            Ok(rows) => {
-                let n = rows.len();
-                self.rows_all = rows;
-                self.recompute();
-                self.last_refresh = Some(Local::now());
-                self.last_refresh_ms = started.elapsed().as_millis();
-                self.set_status(format!(
-                    "{n} query digests loaded in {} ms",
-                    self.last_refresh_ms
-                ));
-            }
-            Err(e) => self.set_error(format!("{e:#}")),
+        if self.pending.queries.is_some() {
+            return;
         }
+        self.pending.queries = Some(self.db.send(DbRequest::Queries));
+        self.set_status("Loading query digests…");
+        self.poll_db();
     }
 
+    /// Ask the worker for live sessions (no-op while a request is pending).
     pub fn refresh_sessions(&mut self) {
-        let started = Instant::now();
-        match self.source.fetch_sessions() {
-            Ok(rows) => {
-                let n = rows.len();
-                self.sessions = rows;
-                self.sessions_loaded = true;
-                self.last_refresh = Some(Local::now());
-                self.last_refresh_ms = started.elapsed().as_millis();
-                self.clamp_selection();
-                self.set_status(format!(
-                    "{n} sessions loaded in {} ms",
-                    self.last_refresh_ms
-                ));
-            }
-            Err(e) => self.set_error(format!("{e:#}")),
+        if self.pending.sessions.is_some() {
+            return;
         }
+        self.pending.sessions = Some(self.db.send(DbRequest::Sessions));
+        self.set_status("Loading sessions…");
+        self.poll_db();
+    }
+
+    /// Apply every finished database response. Returns true if anything
+    /// arrived (the screen should be redrawn).
+    pub fn poll_db(&mut self) -> bool {
+        let mut changed = false;
+        while let Some(response) = self.db.try_recv() {
+            self.apply_response(response);
+            changed = true;
+        }
+        changed
+    }
+
+    /// True while any database request is in flight.
+    pub fn has_pending(&self) -> bool {
+        let p = &self.pending;
+        p.queries.is_some() || p.sessions.is_some() || p.explain.is_some() || p.schemas.is_some()
+    }
+
+    fn apply_response(&mut self, response: DbResponse) {
+        let DbResponse {
+            id,
+            elapsed,
+            result,
+        } = response;
+        if self.pending.queries == Some(id) {
+            self.pending.queries = None;
+            match result {
+                Ok(DbPayload::Queries(rows)) => {
+                    let n = rows.len();
+                    self.rows_all = rows;
+                    self.recompute();
+                    self.mark_refreshed(elapsed);
+                    match self.deferred_status.take() {
+                        Some(notice) => self.set_status(notice),
+                        None => self.set_status(format!(
+                            "{n} query digests loaded in {} ms",
+                            self.last_refresh_ms
+                        )),
+                    }
+                }
+                Ok(_) => unreachable!("queries request answered with another payload"),
+                Err(e) => {
+                    self.deferred_status = None;
+                    self.set_error(format!("{e:#}"));
+                }
+            }
+        } else if self.pending.sessions == Some(id) {
+            self.pending.sessions = None;
+            match result {
+                Ok(DbPayload::Sessions(rows)) => {
+                    let n = rows.len();
+                    self.sessions = rows;
+                    self.sessions_loaded = true;
+                    self.mark_refreshed(elapsed);
+                    self.clamp_selection();
+                    self.set_status(format!(
+                        "{n} sessions loaded in {} ms",
+                        self.last_refresh_ms
+                    ));
+                }
+                Ok(_) => unreachable!("sessions request answered with another payload"),
+                Err(e) => self.set_error(format!("{e:#}")),
+            }
+        } else if self.pending.explain.is_some_and(|(pid, _)| pid == id) {
+            let (_, seq) = self.pending.explain.take().expect("checked above");
+            self.finish_explain(seq, result);
+        } else if let Some(request) = self.pending.schemas.take_if(|r| r.id == id) {
+            self.finish_schemas(request, result);
+        }
+        // Anything else is a response to a request that was superseded or
+        // abandoned (e.g. EXPLAIN cancelled with Esc): drop it.
+    }
+
+    fn mark_refreshed(&mut self, elapsed: Duration) {
+        self.last_refresh = Some(Local::now());
+        self.last_refresh_ms = elapsed.as_millis();
     }
 
     pub fn recompute(&mut self) {
@@ -978,6 +1070,8 @@ impl App {
         // A new detail starts a fresh EXPLAIN cache.
         self.explain_cache = None;
         self.detail_back = None;
+        self.pending.explain = None;
+        self.detail_seq += 1;
         let detail: Option<(String, Vec<String>, Option<Box<QueryRow>>)> = match self.tab {
             Tab::Queries => self.rows.get(self.q_selected).cloned().map(|row| {
                 let (schemas, note) = self.table_schemas_for(&row);
@@ -1002,56 +1096,91 @@ impl App {
                 scroll: 0,
                 plan_query,
             });
+            // Table metadata may already be waiting (always, for inline sources).
+            self.poll_db();
         }
     }
 
     /// Open the plan for a query detail, reusing the cached plan when present.
     /// `original` is the detail popup we must return to on Esc.
     fn open_plan_from_detail(&mut self, original: Popup, row: QueryRow) {
-        let (plan_title, plan_lines, plan_styled, plan_scroll, from_cache) =
-            if let Some(cache) = &self.explain_cache {
-                (
-                    cache.plan_title.clone(),
-                    cache.plan_lines.clone(),
-                    cache.plan_styled.clone(),
-                    cache.plan_scroll,
-                    true,
-                )
-            } else {
-                match self.source.explain_query(&row) {
-                    Ok(report) => {
-                        let view = plan_detail_view(&row, &report, self.explain_query_position);
-                        self.explain_cache = Some(ExplainCache {
-                            plan_title: view.title.clone(),
-                            plan_lines: view.plain.clone(),
-                            plan_styled: Some(view.styled.clone()),
-                            plan_scroll: 0,
-                        });
-                        (view.title, view.plain, Some(view.styled), 0, false)
-                    }
-                    Err(e) => {
-                        // Stay on the detail (with its scroll position) and
-                        // report the failure in the status line.
-                        self.popup = Some(original);
-                        self.set_error(format!("EXPLAIN failed: {e:#}"));
-                        return;
-                    }
-                }
+        if let Some(cache) = &self.explain_cache {
+            let plan = Popup::Detail {
+                title: cache.plan_title.clone(),
+                lines: cache.plan_lines.clone(),
+                styled_lines: cache.plan_styled.clone(),
+                scroll: cache.plan_scroll,
+                plan_query: None,
             };
+            self.detail_back = Some(Box::new(original));
+            self.popup = Some(plan);
+            self.set_status("EXPLAIN plan restored from cache (Esc goes back)");
+            return;
+        }
+        // Stay on the detail while the plan is computed.
+        self.popup = Some(original);
+        if self.pending.explain.is_some() {
+            self.set_status("EXPLAIN is already running (Esc closes the detail)");
+            return;
+        }
+        let id = self.db.send(DbRequest::Explain(Box::new(row)));
+        self.pending.explain = Some((id, self.detail_seq));
+        self.set_status("Running EXPLAIN… (Esc closes the detail and discards it)");
+        self.poll_db();
+    }
 
-        self.detail_back = Some(Box::new(original));
-        self.popup = Some(Popup::Detail {
-            title: plan_title,
-            lines: plan_lines,
-            styled_lines: plan_styled,
-            scroll: plan_scroll,
-            plan_query: None,
-        });
-        self.set_status(if from_cache {
-            "EXPLAIN plan restored from cache (Esc goes back)"
-        } else {
-            "EXPLAIN plan loaded (the statement was not executed; Esc goes back)"
-        });
+    /// Show a finished EXPLAIN if the query detail that asked for it is still
+    /// open and not already showing a plan.
+    fn finish_explain(&mut self, seq: u64, result: anyhow::Result<DbPayload>) {
+        let still_open = seq == self.detail_seq
+            && self.detail_back.is_none()
+            && matches!(
+                &self.popup,
+                Some(Popup::Detail {
+                    plan_query: Some(_),
+                    ..
+                })
+            );
+        if !still_open {
+            return;
+        }
+        let original = self.popup.take().expect("checked above");
+        let Popup::Detail {
+            plan_query: Some(row),
+            ..
+        } = &original
+        else {
+            unreachable!("checked above")
+        };
+        match result {
+            Ok(DbPayload::Plan(report)) => {
+                let view = plan_detail_view(row, &report, self.explain_query_position);
+                self.explain_cache = Some(ExplainCache {
+                    plan_title: view.title.clone(),
+                    plan_lines: view.plain.clone(),
+                    plan_styled: Some(view.styled.clone()),
+                    plan_scroll: 0,
+                });
+                self.detail_back = Some(Box::new(original));
+                self.popup = Some(Popup::Detail {
+                    title: view.title,
+                    lines: view.plain,
+                    styled_lines: Some(view.styled),
+                    scroll: 0,
+                    plan_query: None,
+                });
+                self.set_status(
+                    "EXPLAIN plan loaded (the statement was not executed; Esc goes back)",
+                );
+            }
+            Ok(_) => unreachable!("explain request answered with another payload"),
+            Err(e) => {
+                // Stay on the detail (with its scroll position) and report the
+                // failure in the status line.
+                self.popup = Some(original);
+                self.set_error(format!("EXPLAIN failed: {e:#}"));
+            }
+        }
     }
 
     fn toggle_auto_refresh(&mut self) {
@@ -1275,16 +1404,17 @@ impl App {
         self.explain_cache.is_some()
     }
 
-    /// Load (or reuse cached) columns and indexes for the tables referenced by
-    /// a query. Only the first few tables are inspected to bound latency.
+    /// Cached columns and indexes for the tables referenced by a query, plus a
+    /// note for the detail. Tables missing from the cache are requested from
+    /// the worker; `finish_schemas` refreshes the open detail when they
+    /// arrive. Only the first few tables are inspected to bound latency.
     fn table_schemas_for(&mut self, row: &QueryRow) -> (Vec<TableSchema>, Option<String>) {
-        const MAX_TABLES: usize = 8;
         let default_schema = match self.engine {
             // PostgreSQL resolves unqualified names through search_path.
             Engine::Postgres => None,
             _ => row.schema.clone().or_else(|| row.database.clone()),
         };
-        let limited: Vec<String> = row.tables.iter().take(MAX_TABLES).cloned().collect();
+        let limited: Vec<String> = row.tables.iter().take(MAX_DETAIL_TABLES).cloned().collect();
         let missing: Vec<String> = limited
             .iter()
             .filter(|t| {
@@ -1295,36 +1425,85 @@ impl App {
             .cloned()
             .collect();
 
-        let mut note = (row.tables.len() > MAX_TABLES).then(|| {
+        let note = (row.tables.len() > MAX_DETAIL_TABLES).then(|| {
             format!(
-                "Only the first {MAX_TABLES} of {} referenced tables are inspected.",
+                "Only the first {MAX_DETAIL_TABLES} of {} referenced tables are inspected.",
                 row.tables.len()
             )
         });
-        if !missing.is_empty() {
-            match self
-                .source
-                .fetch_table_schemas(&missing, default_schema.as_deref())
-            {
-                Ok(schemas) => {
-                    for (requested, schema) in missing.iter().zip(schemas) {
-                        self.schema_cache
-                            .insert((default_schema.clone(), requested.clone()), schema);
-                    }
-                }
-                Err(e) => note = Some(format!("Table metadata unavailable: {e:#}")),
-            }
+        let schemas = self.cached_schemas(&limited, &default_schema);
+        if missing.is_empty() {
+            return (schemas, note);
         }
+        let id = self.db.send(DbRequest::Schemas {
+            tables: missing.clone(),
+            default_schema: default_schema.clone(),
+        });
+        self.pending.schemas = Some(SchemaRequest {
+            id,
+            seq: self.detail_seq,
+            row: row.clone(),
+            default_schema,
+            tables: missing,
+            note,
+        });
+        (schemas, Some("Loading table metadata…".to_string()))
+    }
 
-        let schemas = limited
+    fn cached_schemas(
+        &self,
+        tables: &[String],
+        default_schema: &Option<String>,
+    ) -> Vec<TableSchema> {
+        tables
             .iter()
             .filter_map(|t| {
                 self.schema_cache
                     .get(&(default_schema.clone(), t.clone()))
                     .cloned()
             })
+            .collect()
+    }
+
+    /// Cache fetched table metadata and, if the query detail that asked is
+    /// still open (possibly behind its EXPLAIN popup), rebuild its lines.
+    fn finish_schemas(&mut self, request: SchemaRequest, result: anyhow::Result<DbPayload>) {
+        let mut note = request.note;
+        match result {
+            Ok(DbPayload::Schemas(schemas)) => {
+                for (requested, schema) in request.tables.iter().zip(schemas) {
+                    self.schema_cache
+                        .insert((request.default_schema.clone(), requested.clone()), schema);
+                }
+            }
+            Ok(_) => unreachable!("schemas request answered with another payload"),
+            Err(e) => note = Some(format!("Table metadata unavailable: {e:#}")),
+        }
+        if request.seq != self.detail_seq {
+            return;
+        }
+        let limited: Vec<String> = request
+            .row
+            .tables
+            .iter()
+            .take(MAX_DETAIL_TABLES)
+            .cloned()
             .collect();
-        (schemas, note)
+        let schemas = self.cached_schemas(&limited, &request.default_schema);
+        let (_, new_lines) =
+            query_detail_lines(&request.row, &schemas, note.as_deref(), self.engine);
+        let target = match self.detail_back.as_deref_mut() {
+            Some(back) => Some(back),
+            None => self.popup.as_mut(),
+        };
+        if let Some(Popup::Detail {
+            lines,
+            plan_query: Some(_),
+            ..
+        }) = target
+        {
+            *lines = new_lines;
+        }
     }
 
     // ---------------------------------------------------------------- input
@@ -1952,6 +2131,7 @@ impl App {
                         return None;
                     }
                     self.explain_cache = None;
+                    self.pending.explain = None;
                     return None;
                 }
 

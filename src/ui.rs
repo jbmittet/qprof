@@ -1552,6 +1552,7 @@ mod tests {
         COLUMN_ORDER, ColumnLabels, ColumnWeights, Engine, SortColumn, SortSpec, hideable_columns,
     };
     use db_tools_db::demo::DemoSource;
+    use db_tools_db::worker::DbHandle;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use std::path::PathBuf;
@@ -1640,6 +1641,14 @@ mod tests {
     }
 
     fn fixture_startup(engine: Engine, startup: StartupSettings) -> Fixture {
+        fixture_with(
+            DbHandle::inline(Box::new(DemoSource::new())),
+            engine,
+            startup,
+        )
+    }
+
+    fn fixture_with(db: DbHandle, engine: Engine, startup: StartupSettings) -> Fixture {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let store_path = std::env::temp_dir().join(format!(
@@ -1655,13 +1664,7 @@ mod tests {
         let store = Store::open(&store_path).unwrap();
         let mut startup = startup;
         startup.config_path = config_path.clone();
-        let app = App::new(
-            Box::new(DemoSource::new()),
-            store,
-            engine,
-            "synthetic demo dataset".into(),
-            startup,
-        );
+        let app = App::new(db, store, engine, "synthetic demo dataset".into(), startup);
         Fixture {
             app,
             store_path,
@@ -3724,5 +3727,150 @@ mod tests {
         let screen = render(&mut fx.app, 80, 40);
         assert!(screen.contains("weight"));
         assert!(screen.contains("Esc"));
+    }
+
+    // ------------------------------------------------- background DB worker
+
+    /// Demo data behind a real worker thread, with slow aggregate and EXPLAIN
+    /// calls, to check that the UI never waits for the database.
+    struct SlowDemo {
+        delay: std::time::Duration,
+        inner: DemoSource,
+    }
+
+    impl db_tools_db::QuerySource for SlowDemo {
+        fn fetch_queries(&mut self) -> anyhow::Result<Vec<QueryRow>> {
+            std::thread::sleep(self.delay);
+            self.inner.fetch_queries()
+        }
+        fn fetch_sessions(&mut self) -> anyhow::Result<Vec<db_tools_core::model::SessionRow>> {
+            self.inner.fetch_sessions()
+        }
+        fn fetch_table_schemas(
+            &mut self,
+            tables: &[String],
+            default_schema: Option<&str>,
+        ) -> anyhow::Result<Vec<db_tools_core::model::TableSchema>> {
+            self.inner.fetch_table_schemas(tables, default_schema)
+        }
+        fn explain_query(
+            &mut self,
+            row: &QueryRow,
+        ) -> anyhow::Result<db_tools_core::model::PlanReport> {
+            std::thread::sleep(self.delay);
+            self.inner.explain_query(row)
+        }
+    }
+
+    fn slow_fixture(delay_ms: u64) -> Fixture {
+        let source = SlowDemo {
+            delay: std::time::Duration::from_millis(delay_ms),
+            inner: DemoSource::new(),
+        };
+        fixture_with(
+            DbHandle::spawn(Box::new(source)).unwrap(),
+            Engine::Demo,
+            StartupSettings {
+                auto_refresh: false,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Poll the worker until nothing is in flight.
+    fn settle(app: &mut App) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.has_pending() {
+            app.poll_db();
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn startup_fetch_runs_in_the_background() {
+        let started = std::time::Instant::now();
+        let mut fx = slow_fixture(300);
+        assert!(started.elapsed() < std::time::Duration::from_millis(200));
+        assert!(fx.app.rows.is_empty());
+        assert!(fx.app.has_pending());
+        assert!(fx.app.status.contains("Loading query digests"));
+        // The screen can be drawn while loading.
+        render(&mut fx.app, 120, 30);
+
+        settle(&mut fx.app);
+        assert!(!fx.app.rows.is_empty());
+        assert!(
+            fx.app.status.contains("query digests loaded"),
+            "{}",
+            fx.app.status
+        );
+    }
+
+    #[test]
+    fn keys_are_handled_while_a_fetch_is_in_flight() {
+        let mut fx = slow_fixture(1_000);
+        let started = std::time::Instant::now();
+        fx.app.handle_key(key(KeyCode::Char('?')));
+        assert!(matches!(fx.app.popup, Some(Popup::Help { .. })));
+        fx.app.handle_key(key(KeyCode::Esc));
+        // A second refresh while one is pending is coalesced, not queued.
+        fx.app.handle_key(key(KeyCode::Char('r')));
+        fx.app.handle_key(key(KeyCode::Char('q')));
+        assert!(fx.app.quit);
+        assert!(started.elapsed() < std::time::Duration::from_millis(200));
+    }
+
+    #[test]
+    fn explain_result_opens_the_plan_when_it_arrives() {
+        let mut fx = slow_fixture(150);
+        settle(&mut fx.app);
+        fx.app.handle_key(key(KeyCode::Enter));
+        settle(&mut fx.app);
+        let Some(Popup::Detail { lines, .. }) = &fx.app.popup else {
+            panic!("query detail expected");
+        };
+        assert!(!lines.iter().any(|l| l.contains("Loading table metadata")));
+        assert!(lines.iter().any(|l| l.contains("Indexes")), "{lines:#?}");
+        fx.app.handle_key(key(KeyCode::Char('x')));
+        assert!(
+            !fx.app.is_plan_popup(),
+            "plan must not block the key handler"
+        );
+        assert!(fx.app.status.contains("Running EXPLAIN"));
+        // Pressing x again does not queue a second EXPLAIN.
+        fx.app.handle_key(key(KeyCode::Char('x')));
+        assert!(fx.app.status.contains("already running"));
+
+        settle(&mut fx.app);
+        assert!(fx.app.is_plan_popup());
+        assert!(fx.app.has_cached_explain());
+        // Esc goes back to the detail; x restores the cached plan instantly.
+        fx.app.handle_key(key(KeyCode::Esc));
+        assert!(!fx.app.is_plan_popup());
+        fx.app.handle_key(key(KeyCode::Char('x')));
+        assert!(fx.app.is_plan_popup());
+        assert!(!fx.app.has_pending());
+    }
+
+    #[test]
+    fn closing_the_detail_discards_a_running_explain() {
+        let mut fx = slow_fixture(150);
+        settle(&mut fx.app);
+        fx.app.handle_key(key(KeyCode::Enter));
+        settle(&mut fx.app);
+        fx.app.handle_key(key(KeyCode::Char('x')));
+        fx.app.handle_key(key(KeyCode::Esc));
+        assert!(fx.app.popup.is_none());
+        assert!(!fx.app.has_pending());
+
+        // The late plan must not pop up over the main screen.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        fx.app.poll_db();
+        assert!(fx.app.popup.is_none());
+        assert!(!fx.app.has_cached_explain());
     }
 }
