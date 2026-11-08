@@ -4,6 +4,7 @@ mod clipboard;
 mod config;
 mod db;
 mod diagnose;
+mod fmt;
 mod model;
 mod store;
 mod ui;

@@ -1,6 +1,5 @@
-use crate::app::{
-    App, FILTER_FIELDS, FilterForm, PathAction, Popup, Tab, fmt_compact, fmt_compact_opt, fmt_ms,
-};
+use crate::app::{App, FILTER_FIELDS, FilterForm, PathAction, Popup, Tab};
+use crate::fmt::{fmt_compact, fmt_compact_opt, fmt_ms};
 use crate::model::{ColumnLabels, QueryRow, SortColumn, scroll_columns_for, sticky_columns_for};
 use chrono::{DateTime, Local, Utc};
 use ratatui::Frame;

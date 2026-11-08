@@ -4,7 +4,7 @@
 //! Nothing here talks to a database. Everything is a function of the query
 //! text / already-fetched counters, so it is fully unit-testable.
 
-use crate::app::{fmt_int, fmt_ms};
+use crate::fmt::{fmt_int, fmt_ms};
 use crate::model::{
     Engine, PlanCostBasis, PlanCostSource, PlanNode, PlanNodeKind, PlanReport, QueryRow,
 };
