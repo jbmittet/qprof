@@ -8,8 +8,6 @@
 //! band. Every associated step is listed separately.
 
 use crate::model::{PlanNode, PlanNodeKind, PlanReport, extract_cte_names};
-use ratatui::style::{Color, Style};
-use ratatui::text::{Line, Span};
 use std::collections::{HashMap, HashSet};
 
 const MAX_SQL_BYTES: usize = 64 * 1024;
@@ -85,29 +83,6 @@ pub struct QueryScan {
 }
 
 pub const STEP_PALETTE_LEN: usize = 12;
-
-const STEP_COLORS: [Color; STEP_PALETTE_LEN] = [
-    Color::Rgb(24, 62, 96),  // blue
-    Color::Rgb(70, 50, 120), // indigo
-    Color::Rgb(20, 82, 78),  // teal
-    Color::Rgb(96, 76, 18),  // olive
-    Color::Rgb(138, 62, 24), // orange
-    Color::Rgb(104, 38, 96), // magenta
-    Color::Rgb(38, 78, 36),  // green
-    Color::Rgb(92, 60, 40),  // brown
-    Color::Rgb(60, 60, 60),  // slate
-    Color::Rgb(28, 82, 104), // cyan
-    Color::Rgb(84, 42, 70),  // plum
-    Color::Rgb(46, 68, 28),  // moss
-];
-
-/// Stable color for a 1-based plan step. The palette repeats after
-/// `STEP_PALETTE_LEN`; step numbers remain visible so color is never the only
-/// cue.
-pub fn step_style(number: usize) -> Style {
-    let index = number.saturating_sub(1) % STEP_PALETTE_LEN;
-    Style::default().bg(STEP_COLORS[index]).fg(Color::White)
-}
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -1376,10 +1351,32 @@ pub fn plain_query_lines(sql: &str) -> Vec<String> {
     sql.split('\n').map(str::to_string).collect()
 }
 
-pub fn styled_query_lines(sql: &str, attribution: &Attribution) -> Vec<Line<'static>> {
+/// A run of query text, tagged with the plan step it is attributed to.
+/// Presentation (colors) is left to the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Segment {
+    pub text: String,
+    pub step: Option<usize>,
+}
+
+impl Segment {
+    fn plain(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            step: None,
+        }
+    }
+}
+
+/// Split the query into lines of segments, tagging attributed regions with
+/// their primary plan step.
+pub fn query_segments(sql: &str, attribution: &Attribution) -> Vec<Vec<Segment>> {
     let plain = plain_query_lines(sql);
     if attribution.regions.is_empty() {
-        return plain.into_iter().map(Line::from).collect();
+        return plain
+            .into_iter()
+            .map(|text| vec![Segment::plain(text)])
+            .collect();
     }
     let mut lines = Vec::with_capacity(plain.len());
     let mut line_start = 0usize;
@@ -1405,22 +1402,21 @@ pub fn styled_query_lines(sql: &str, attribution: &Attribution) -> Vec<Line<'sta
                 continue;
             }
             if start > cursor {
-                spans.push(Span::raw(sql[cursor..start].to_string()));
+                spans.push(Segment::plain(&sql[cursor..start]));
             }
-            let text = sql[start..end].to_string();
-            match region.primary_step {
-                Some(number) => spans.push(Span::styled(text, step_style(number))),
-                None => spans.push(Span::raw(text)),
-            }
+            spans.push(Segment {
+                text: sql[start..end].to_string(),
+                step: region.primary_step,
+            });
             cursor = cursor.max(end);
         }
         if cursor < line_end {
-            spans.push(Span::raw(sql[cursor..line_end].to_string()));
+            spans.push(Segment::plain(&sql[cursor..line_end]));
         }
         if spans.is_empty() {
-            spans.push(Span::raw(text.clone()));
+            spans.push(Segment::plain(text));
         }
-        lines.push(Line::from(spans));
+        lines.push(spans);
         line_start = line_end + 1;
     }
     lines
@@ -1570,12 +1566,12 @@ mod tests {
                 && region.priority == RegionPriority::Table
         }));
         let plain = plain_query_lines(QUERY);
-        let styled = styled_query_lines(QUERY, &attr);
-        assert_eq!(plain.len(), styled.len());
-        let text: String = styled
+        let segments = query_segments(QUERY, &attr);
+        assert_eq!(plain.len(), segments.len());
+        let text: String = segments
             .iter()
-            .flat_map(|line| line.spans.iter())
-            .map(|span| span.content.as_ref())
+            .flatten()
+            .map(|segment| segment.text.as_str())
             .collect();
         assert_eq!(text, QUERY);
     }
@@ -1658,21 +1654,20 @@ mod tests {
             .expect("WHERE region");
         assert_eq!(where_region.primary_step, Some(2));
 
-        let styled = styled_query_lines(DELETE, &attr);
-        let spans: Vec<&Span> = styled.iter().flat_map(|line| line.spans.iter()).collect();
+        let lines = query_segments(DELETE, &attr);
+        let spans: Vec<&Segment> = lines.iter().flatten().collect();
         let table_span = spans
             .iter()
-            .find(|span| span.content.as_ref() == "sessions.session_store")
-            .expect("styled table span");
+            .find(|span| span.text == "sessions.session_store")
+            .expect("tagged table segment");
         let where_span = spans
             .iter()
-            .find(|span| span.content.as_ref().contains("expires_at"))
-            .expect("styled WHERE span");
-        assert_eq!(table_span.style, step_style(3));
-        assert_eq!(where_span.style, step_style(2));
-        assert_ne!(table_span.style.bg, where_span.style.bg);
+            .find(|span| span.text.contains("expires_at"))
+            .expect("tagged WHERE segment");
+        assert_eq!(table_span.step, Some(3));
+        assert_eq!(where_span.step, Some(2));
 
-        let text: String = spans.iter().map(|span| span.content.as_ref()).collect();
+        let text: String = spans.iter().map(|span| span.text.as_str()).collect();
         assert_eq!(text, DELETE);
     }
 
@@ -1719,13 +1714,5 @@ mod tests {
     fn no_cost_basis_has_no_attribution() {
         let report = PlanReport::default();
         assert!(attribute_query(QUERY, &report).is_none());
-    }
-
-    #[test]
-    fn step_palette_is_distinct_and_cycles() {
-        assert_ne!(step_style(1), step_style(2));
-        assert_eq!(step_style(1), step_style(STEP_PALETTE_LEN + 1));
-        assert!(step_style(1).bg.is_some());
-        assert_eq!(step_style(1).fg, Some(Color::White));
     }
 }

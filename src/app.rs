@@ -9,6 +9,7 @@ use crate::model::{
     SortColumn, SortSpec, TableSchema, hideable_columns, normalize_hidden, normalize_sticky,
     sanitize_weights, scroll_columns_for, sort_columns_for, sort_rows,
 };
+use crate::palette;
 use crate::store::{Store, export_to_file, import_from_file, import_views, make_view};
 use crate::tab::Tab;
 use chrono::{DateTime, Local};
@@ -2374,7 +2375,7 @@ fn plan_detail_view(
                     {
                         spans.push(Span::styled(
                             format!("▌{} ", step.number),
-                            attribution::step_style(step.number),
+                            palette::step_style(step.number),
                         ));
                     }
                     spans.push(Span::raw(format!("~{percent:.1}%  {}{detail}", node.label)));
@@ -2435,7 +2436,7 @@ fn plan_detail_view(
                         Span::raw(indent.to_string()),
                         Span::styled(
                             format!("▌{} ", step.number),
-                            attribution::step_style(step.number),
+                            palette::step_style(step.number),
                         ),
                         Span::raw(rest.to_string()),
                         Span::raw(format!("   [~{:.1}% est. cost]", step.percent)),
@@ -2477,7 +2478,7 @@ fn push_step_legend(body: &mut PlanBody, attribution: &attribution::Attribution)
             Span::raw("  "),
             Span::styled(
                 format!("▌{}", step.number),
-                attribution::step_style(step.number),
+                palette::step_style(step.number),
             ),
             Span::raw(format!("  ~{:5.1}%  {label}", step.percent)),
         ]));
@@ -2515,7 +2516,7 @@ fn push_query_section(
 
     let plain_query = attribution::plain_query_lines(&row.query);
     let styled_query = attribution
-        .map(|attribution| attribution::styled_query_lines(&row.query, attribution))
+        .map(|attribution| palette::styled_query_lines(&row.query, attribution))
         .unwrap_or_else(|| plain_query.iter().cloned().map(Line::from).collect());
     for (plain, styled) in plain_query.into_iter().zip(styled_query) {
         body.plain.push(plain);
@@ -2548,7 +2549,7 @@ fn push_query_section(
                             "[{} {} {:.1}%]",
                             step.number, step.short_label, step.percent
                         ),
-                        attribution::step_style(step.number),
+                        palette::step_style(step.number),
                     ));
                 }
                 body.push_styled(Line::from(spans));
@@ -2844,7 +2845,7 @@ mod tests {
             view.styled.iter().any(|line| {
                 line.spans.iter().any(|span| {
                     span.content == format!("▌{number} ")
-                        && span.style == crate::attribution::step_style(number)
+                        && span.style == crate::palette::step_style(number)
                 }) && line.spans.iter().any(|span| span.content.contains(text))
             })
         };
@@ -2858,10 +2859,10 @@ mod tests {
             .expect("table entry line");
         let styled_entry = &view.styled[entry];
         assert!(styled_entry.spans.iter().any(|span| {
-            span.content == "[2 Heap 65.2%]" && span.style == crate::attribution::step_style(2)
+            span.content == "[2 Heap 65.2%]" && span.style == crate::palette::step_style(2)
         }));
         assert!(styled_entry.spans.iter().any(|span| {
-            span.content == "[3 Index 21.7%]" && span.style == crate::attribution::step_style(3)
+            span.content == "[3 Index 21.7%]" && span.style == crate::palette::step_style(3)
         }));
         assert!(
             view.plain

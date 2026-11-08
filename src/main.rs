@@ -6,6 +6,7 @@ mod db;
 mod diagnose;
 mod fmt;
 mod model;
+mod palette;
 mod store;
 mod tab;
 mod ui;
