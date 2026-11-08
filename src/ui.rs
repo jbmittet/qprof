@@ -1,4 +1,5 @@
 use crate::app::{App, FILTER_FIELDS, FilterForm, PathAction, Popup};
+use crate::palette;
 use crate::tab::Tab;
 use chrono::{DateTime, Local, Utc};
 use db_tools_core::fmt::{fmt_compact, fmt_compact_opt, fmt_ms};
@@ -1347,9 +1348,7 @@ fn draw_popup(f: &mut Frame, app: &App, popup: &Popup) -> Option<u16> {
             );
         }
         Popup::Detail {
-            title,
-            lines,
-            styled_lines,
+            doc,
             scroll,
             plan_query,
         } => {
@@ -1359,17 +1358,14 @@ fn draw_popup(f: &mut Frame, app: &App, popup: &Popup) -> Option<u16> {
                 (f.area().height * 85 / 100).max(10),
             );
             let inner = Block::default().borders(Borders::ALL).inner(area);
-            let body = lines.join("\n");
+            let paragraph =
+                Paragraph::new(palette::styled_lines(&doc.lines)).wrap(Wrap { trim: false });
 
             // Decide whether a scrollbar is needed using the full content
             // width; when it is, reserve the last column for the bar and
             // recompute wrapping at the narrower width.
-            let probe = match styled_lines {
-                Some(styled) => Paragraph::new(styled.clone()).wrap(Wrap { trim: false }),
-                None => Paragraph::new(body.as_str()).wrap(Wrap { trim: false }),
-            };
             let needs_scrollbar =
-                inner.width > 2 && probe.line_count(inner.width) > inner.height as usize;
+                inner.width > 2 && paragraph.line_count(inner.width) > inner.height as usize;
             let content_area = if needs_scrollbar {
                 Rect {
                     width: inner.width - 1,
@@ -1377,10 +1373,6 @@ fn draw_popup(f: &mut Frame, app: &App, popup: &Popup) -> Option<u16> {
                 }
             } else {
                 inner
-            };
-            let paragraph = match styled_lines {
-                Some(styled) => Paragraph::new(styled.clone()).wrap(Wrap { trim: false }),
-                None => Paragraph::new(body.as_str()).wrap(Wrap { trim: false }),
             };
             let total_lines = paragraph.line_count(content_area.width);
             let max_scroll = total_lines.saturating_sub(inner.height as usize) as u16;
@@ -1404,7 +1396,7 @@ fn draw_popup(f: &mut Frame, app: &App, popup: &Popup) -> Option<u16> {
             let block = Block::default()
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(ACCENT))
-                .title(format!(" {title} "))
+                .title(format!(" {} ", doc.title))
                 .title_bottom(Line::from(Span::styled(hint, Style::default().fg(MUTED))));
             f.render_widget(block, area);
             f.render_widget(paragraph.scroll((scroll, 0)), content_area);
@@ -2029,7 +2021,8 @@ mod tests {
         assert!(screen.contains("Digest:"));
         assert!(screen.contains("Rows examined (MySQL):"));
         match &fx.app.popup {
-            Some(Popup::Detail { lines, .. }) => {
+            Some(Popup::Detail { doc, .. }) => {
+                let lines = &doc.plain_lines();
                 assert!(lines.iter().any(|l| l.contains("Schema objects:")));
                 assert!(
                     lines
@@ -2061,7 +2054,8 @@ mod tests {
         fx.app.handle_key(key(KeyCode::Enter));
         fx.app.handle_key(key(KeyCode::Char('x')));
         match &fx.app.popup {
-            Some(Popup::Detail { lines, .. }) => {
+            Some(Popup::Detail { doc, .. }) => {
+                let lines = &doc.plain_lines();
                 let query_at = lines
                     .iter()
                     .position(|line| line.starts_with("Query text (normalized)"))
@@ -2089,7 +2083,8 @@ mod tests {
         assert!(screen.contains("Diagnosis"));
         assert!(screen.contains("Press x to run EXPLAIN"));
         match &fx.app.popup {
-            Some(Popup::Detail { lines, .. }) => {
+            Some(Popup::Detail { doc, .. }) => {
+                let lines = &doc.plain_lines();
                 assert!(lines.iter().any(|l| l.contains("Diagnosis")));
                 assert!(lines.iter().any(|l| l.contains("x to run EXPLAIN")));
             }
@@ -2112,11 +2107,10 @@ mod tests {
             "plan lines should carry estimated-cost annotations"
         );
         match &fx.app.popup {
-            Some(Popup::Detail {
-                lines,
-                styled_lines,
-                ..
-            }) => {
+            Some(Popup::Detail { doc, .. }) => {
+                let lines = &doc.plain_lines();
+                // The colors as the renderer draws them.
+                let styled = &crate::palette::styled_lines(&doc.lines);
                 assert!(
                     lines
                         .iter()
@@ -2138,7 +2132,6 @@ mod tests {
                 );
                 assert!(lines.iter().any(|line| line.contains("Step colors")));
                 assert!(lines.iter().any(|line| line.contains("shop.orders")));
-                let styled = styled_lines.as_ref().expect("styled plan body");
                 assert_eq!(styled.len(), lines.len());
                 let styled_text = styled
                     .iter()
@@ -2365,15 +2358,18 @@ mod tests {
         assert!(fx.app.has_cached_explain());
         let screen = render(&mut fx, 140, 40);
         assert!(screen.contains("Esc back"));
-        let first_lines = match &fx.app.popup {
-            Some(Popup::Detail { lines, .. }) => lines.clone(),
+        let first_doc = match &fx.app.popup {
+            Some(Popup::Detail { doc, .. }) => doc.clone(),
             _ => panic!("expected EXPLAIN popup"),
         };
-        let first_styled = match &fx.app.popup {
-            Some(Popup::Detail { styled_lines, .. }) => styled_lines.clone(),
-            _ => panic!("expected EXPLAIN popup"),
-        };
-        assert!(first_styled.is_some());
+        assert!(
+            first_doc
+                .lines
+                .iter()
+                .flatten()
+                .any(|seg| seg.step.is_some()),
+            "the plan carries step tags"
+        );
 
         // Move inside the plan, leave it, and reopen it.
         fx.app.handle_key(key(KeyCode::Down));
@@ -2390,10 +2386,10 @@ mod tests {
         assert!(fx.app.has_cached_explain());
         match &fx.app.popup {
             Some(Popup::Detail {
-                title,
+                doc,
                 plan_query: Some(_),
                 ..
-            }) => assert!(title.starts_with("Query detail")),
+            }) => assert!(doc.title.starts_with("Query detail")),
             _ => panic!("expected the query detail to be restored"),
         }
 
@@ -2405,16 +2401,10 @@ mod tests {
             fx.app.status
         );
         match &fx.app.popup {
-            Some(Popup::Detail {
-                lines,
-                styled_lines,
-                scroll,
-                ..
-            }) => {
-                assert_eq!(lines, &first_lines, "the plan content must be unchanged");
+            Some(Popup::Detail { doc, scroll, .. }) => {
                 assert_eq!(
-                    styled_lines, &first_styled,
-                    "styled plan content must be cached too"
+                    doc, &first_doc,
+                    "the plan content, including step tags, must be unchanged"
                 );
                 assert_eq!(*scroll, plan_scroll, "plan scroll must be preserved");
             }
@@ -2823,7 +2813,7 @@ mod tests {
         fx.app.handle_key(key(KeyCode::Down));
         fx.app.handle_key(key(KeyCode::Enter));
         let detail_len = match &fx.app.popup {
-            Some(Popup::Detail { lines, .. }) => lines.len(),
+            Some(Popup::Detail { doc, .. }) => doc.lines.len(),
             _ => panic!("expected long query detail"),
         };
         assert!(
@@ -2870,7 +2860,7 @@ mod tests {
 
         fx.app.handle_key(key(KeyCode::Char('x')));
         let plan_len = match &fx.app.popup {
-            Some(Popup::Detail { lines, .. }) => lines.len(),
+            Some(Popup::Detail { doc, .. }) => doc.lines.len(),
             _ => panic!("expected long EXPLAIN popup"),
         };
         assert!(
@@ -3861,9 +3851,10 @@ mod tests {
         settle(&mut fx.app);
         fx.app.handle_key(key(KeyCode::Enter));
         settle(&mut fx.app);
-        let Some(Popup::Detail { lines, .. }) = &fx.app.popup else {
+        let Some(Popup::Detail { doc, .. }) = &fx.app.popup else {
             panic!("query detail expected");
         };
+        let lines = doc.plain_lines();
         assert!(!lines.iter().any(|l| l.contains("Loading table metadata")));
         assert!(lines.iter().any(|l| l.contains("Indexes")), "{lines:#?}");
         fx.app.handle_key(key(KeyCode::Char('x')));

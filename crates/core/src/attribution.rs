@@ -1361,10 +1361,19 @@ pub struct Segment {
 }
 
 impl Segment {
-    fn plain(text: impl Into<String>) -> Self {
+    /// Untagged text.
+    pub fn plain(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
             step: None,
+        }
+    }
+
+    /// Text attributed to 1-based plan step `step`.
+    pub fn step(text: impl Into<String>, step: usize) -> Self {
+        Self {
+            text: text.into(),
+            step: Some(step),
         }
     }
 }

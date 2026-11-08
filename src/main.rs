@@ -1,6 +1,7 @@
 mod app;
 mod clipboard;
 mod config;
+mod detail;
 mod palette;
 mod store;
 mod tab;

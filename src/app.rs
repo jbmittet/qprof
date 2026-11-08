@@ -1,21 +1,17 @@
 use crate::clipboard;
 use crate::config::{self, ExplainQueryPosition};
-use crate::palette;
+use crate::detail::{self, Doc};
 use crate::store::{Store, export_to_file, import_from_file, import_views, make_view};
 use crate::tab::Tab;
 use crate::ui::Clamped;
 use chrono::{DateTime, Local};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
-use db_tools_core::attribution;
-use db_tools_core::diagnose;
-use db_tools_core::fmt::{empty_dash, fmt_bytes, fmt_cost, fmt_int, fmt_ms, fmt_opt};
 use db_tools_core::model::{
-    ColumnLabels, ColumnWeights, Engine, FilterSet, PlanReport, QueryRow, SavedView, SessionRow,
-    SortColumn, SortSpec, TableSchema, hideable_columns, normalize_hidden, normalize_sticky,
-    sanitize_weights, scroll_columns_for, sort_columns_for, sort_rows,
+    ColumnLabels, ColumnWeights, Engine, FilterSet, QueryRow, SavedView, SessionRow, SortColumn,
+    SortSpec, TableSchema, hideable_columns, normalize_hidden, normalize_sticky, sanitize_weights,
+    scroll_columns_for, sort_columns_for, sort_rows,
 };
 use db_tools_db::worker::{DbHandle, DbPayload, DbRequest, DbResponse, RequestId};
-use ratatui::text::{Line, Span};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -229,9 +225,7 @@ fn parse_opt_f64(s: &str, label: &str) -> Result<Option<f64>, String> {
 /// detail ↔ plan does not hit the database again.
 #[derive(Debug, Clone, Default)]
 struct ExplainCache {
-    plan_title: String,
-    plan_lines: Vec<String>,
-    plan_styled: Option<Vec<Line<'static>>>,
+    plan: Doc,
     plan_scroll: u16,
 }
 
@@ -276,11 +270,7 @@ pub enum Popup {
         value: String,
     },
     Detail {
-        title: String,
-        lines: Vec<String>,
-        /// Styled rendering for the EXPLAIN body; plain lines remain the
-        /// source of truth for tests and scrolling semantics.
-        styled_lines: Option<Vec<Line<'static>>>,
+        doc: Doc,
         scroll: u16,
         /// Some for query details so `x` can run EXPLAIN; None for session/view details.
         plan_query: Option<Box<QueryRow>>,
@@ -1078,27 +1068,24 @@ impl App {
         self.detail_back = None;
         self.pending.explain = None;
         self.detail_seq += 1;
-        let detail: Option<(String, Vec<String>, Option<Box<QueryRow>>)> = match self.tab {
+        let detail: Option<(Doc, Option<Box<QueryRow>>)> = match self.tab {
             Tab::Queries => self.rows.get(self.q_selected).cloned().map(|row| {
                 let (schemas, note) = self.table_schemas_for(&row);
-                let (title, lines) =
-                    query_detail_lines(&row, &schemas, note.as_deref(), self.engine);
-                (title, lines, Some(Box::new(row)))
+                let doc = detail::query_detail(&row, &schemas, note.as_deref(), self.engine);
+                (doc, Some(Box::new(row)))
             }),
-            Tab::Sessions => self.sessions.get(self.s_selected).map(|row| {
-                let (title, lines) = session_detail_lines(row);
-                (title, lines, None)
-            }),
-            Tab::Views => self.views.get(self.v_selected).map(|row| {
-                let (title, lines) = view_detail_lines(row);
-                (title, lines, None)
-            }),
+            Tab::Sessions => self
+                .sessions
+                .get(self.s_selected)
+                .map(|row| (detail::session_detail(row), None)),
+            Tab::Views => self
+                .views
+                .get(self.v_selected)
+                .map(|row| (detail::view_detail(row), None)),
         };
-        if let Some((title, lines, plan_query)) = detail {
+        if let Some((doc, plan_query)) = detail {
             self.popup = Some(Popup::Detail {
-                title,
-                lines,
-                styled_lines: None,
+                doc,
                 scroll: 0,
                 plan_query,
             });
@@ -1112,9 +1099,7 @@ impl App {
     fn open_plan_from_detail(&mut self, original: Popup, row: QueryRow) {
         if let Some(cache) = &self.explain_cache {
             let plan = Popup::Detail {
-                title: cache.plan_title.clone(),
-                lines: cache.plan_lines.clone(),
-                styled_lines: cache.plan_styled.clone(),
+                doc: cache.plan.clone(),
                 scroll: cache.plan_scroll,
                 plan_query: None,
             };
@@ -1160,18 +1145,14 @@ impl App {
         };
         match result {
             Ok(DbPayload::Plan(report)) => {
-                let view = plan_detail_view(row, &report, self.explain_query_position);
+                let plan = detail::plan_detail(row, &report, self.explain_query_position);
                 self.explain_cache = Some(ExplainCache {
-                    plan_title: view.title.clone(),
-                    plan_lines: view.plain.clone(),
-                    plan_styled: Some(view.styled.clone()),
+                    plan: plan.clone(),
                     plan_scroll: 0,
                 });
                 self.detail_back = Some(Box::new(original));
                 self.popup = Some(Popup::Detail {
-                    title: view.title,
-                    lines: view.plain,
-                    styled_lines: Some(view.styled),
+                    doc: plan,
                     scroll: 0,
                     plan_query: None,
                 });
@@ -1287,8 +1268,8 @@ impl App {
                 plan_query: Some(row),
                 ..
             } => Some((row.query.clone(), "query")),
-            Popup::Detail { lines, .. } => {
-                if lines.is_empty() {
+            Popup::Detail { doc, .. } => {
+                if doc.is_empty() {
                     None
                 } else {
                     let label = if self.detail_back.is_some() {
@@ -1296,7 +1277,7 @@ impl App {
                     } else {
                         "detail text"
                     };
-                    Some((lines.join("\n"), label))
+                    Some((doc.text(), label))
                 }
             }
             Popup::Error { body, .. } => Some((body.clone(), "error text")),
@@ -1351,13 +1332,13 @@ impl App {
     #[cfg(test)]
     pub fn copy_full_payload_for_test(&self) -> Option<(String, &'static str)> {
         match &self.popup {
-            Some(Popup::Detail { lines, .. }) if !lines.is_empty() => {
+            Some(Popup::Detail { doc, .. }) if !doc.is_empty() => {
                 let label = if self.detail_back.is_some() {
                     "plan text"
                 } else {
                     "detail text"
                 };
-                Some((lines.join("\n"), label))
+                Some((doc.text(), label))
             }
             _ => None,
         }
@@ -1496,19 +1477,18 @@ impl App {
             .cloned()
             .collect();
         let schemas = self.cached_schemas(&limited, &request.default_schema);
-        let (_, new_lines) =
-            query_detail_lines(&request.row, &schemas, note.as_deref(), self.engine);
+        let rebuilt = detail::query_detail(&request.row, &schemas, note.as_deref(), self.engine);
         let target = match self.detail_back.as_deref_mut() {
             Some(back) => Some(back),
             None => self.popup.as_mut(),
         };
         if let Some(Popup::Detail {
-            lines,
+            doc,
             plan_query: Some(_),
             ..
         }) = target
         {
-            *lines = new_lines;
+            *doc = rebuilt;
         }
     }
 
@@ -1538,9 +1518,7 @@ impl App {
         let mut changed = false;
         let popup = match popup {
             Popup::Detail {
-                title,
-                lines,
-                styled_lines,
+                doc,
                 mut scroll,
                 plan_query,
             } => {
@@ -1556,9 +1534,7 @@ impl App {
                     _ => {}
                 }
                 Popup::Detail {
-                    title,
-                    lines,
-                    styled_lines,
+                    doc,
                     scroll,
                     plan_query,
                 }
@@ -2120,9 +2096,7 @@ impl App {
                 _ => Some(Popup::Path { action, value }),
             },
             Popup::Detail {
-                title,
-                lines,
-                styled_lines,
+                doc,
                 mut scroll,
                 plan_query,
             } => {
@@ -2147,18 +2121,14 @@ impl App {
                     if self.detail_back.is_some() {
                         self.set_status("Already showing the cached EXPLAIN plan; Esc goes back");
                         return Some(Popup::Detail {
-                            title,
-                            lines,
-                            styled_lines,
+                            doc,
                             scroll,
                             plan_query,
                         });
                     }
                     if let Some(row) = plan_query.as_deref().cloned() {
                         let original = Popup::Detail {
-                            title,
-                            lines,
-                            styled_lines,
+                            doc,
                             scroll,
                             plan_query,
                         };
@@ -2182,12 +2152,10 @@ impl App {
                         let text = plan_query
                             .as_deref()
                             .map(|row| row.query.clone())
-                            .unwrap_or_else(|| lines.join("\n"));
+                            .unwrap_or_else(|| doc.text());
                         self.copy_text(&text, label);
                         Some(Popup::Detail {
-                            title,
-                            lines,
-                            styled_lines,
+                            doc,
                             scroll,
                             plan_query,
                         })
@@ -2198,11 +2166,9 @@ impl App {
                         } else {
                             "detail text"
                         };
-                        self.copy_text(&lines.join("\n"), label);
+                        self.copy_text(&doc.text(), label);
                         Some(Popup::Detail {
-                            title,
-                            lines,
-                            styled_lines,
+                            doc,
                             scroll,
                             plan_query,
                         })
@@ -2210,9 +2176,7 @@ impl App {
                     KeyCode::Down | KeyCode::Char('j') => {
                         scroll = scroll.saturating_add(1);
                         Some(Popup::Detail {
-                            title,
-                            lines,
-                            styled_lines,
+                            doc,
                             scroll,
                             plan_query,
                         })
@@ -2220,9 +2184,7 @@ impl App {
                     KeyCode::Up | KeyCode::Char('k') => {
                         scroll = scroll.saturating_sub(1);
                         Some(Popup::Detail {
-                            title,
-                            lines,
-                            styled_lines,
+                            doc,
                             scroll,
                             plan_query,
                         })
@@ -2230,9 +2192,7 @@ impl App {
                     KeyCode::PageDown | KeyCode::Char(' ') => {
                         scroll = scroll.saturating_add(15);
                         Some(Popup::Detail {
-                            title,
-                            lines,
-                            styled_lines,
+                            doc,
                             scroll,
                             plan_query,
                         })
@@ -2240,24 +2200,18 @@ impl App {
                     KeyCode::PageUp => {
                         scroll = scroll.saturating_sub(15);
                         Some(Popup::Detail {
-                            title,
-                            lines,
-                            styled_lines,
+                            doc,
                             scroll,
                             plan_query,
                         })
                     }
                     KeyCode::Home | KeyCode::Char('g') => Some(Popup::Detail {
-                        title,
-                        lines,
-                        styled_lines,
+                        doc,
                         scroll: 0,
                         plan_query,
                     }),
                     KeyCode::End | KeyCode::Char('G') => Some(Popup::Detail {
-                        title,
-                        lines,
-                        styled_lines,
+                        doc,
                         scroll: u16::MAX,
                         plan_query,
                     }),
@@ -2266,9 +2220,7 @@ impl App {
                     KeyCode::Char('A') => {
                         self.toggle_auto_refresh();
                         Some(Popup::Detail {
-                            title,
-                            lines,
-                            styled_lines,
+                            doc,
                             scroll,
                             plan_query,
                         })
@@ -2276,9 +2228,7 @@ impl App {
                     KeyCode::Char('W') => {
                         if self.save_settings() {
                             Some(Popup::Detail {
-                                title,
-                                lines,
-                                styled_lines,
+                                doc,
                                 scroll,
                                 plan_query,
                             })
@@ -2287,9 +2237,7 @@ impl App {
                         }
                     }
                     _ => Some(Popup::Detail {
-                        title,
-                        lines,
-                        styled_lines,
+                        doc,
                         scroll,
                         plan_query,
                     }),
@@ -2330,814 +2278,9 @@ fn suggest_export_path(all: bool) -> String {
     format!("db_tools_views{}.json", if all { "_all" } else { "" })
 }
 
-fn query_detail_lines(
-    row: &QueryRow,
-    schemas: &[TableSchema],
-    schema_note: Option<&str>,
-    engine: Engine,
-) -> (String, Vec<String>) {
-    // Engine-specific sections: MySQL-only lines when connected to MySQL,
-    // PostgreSQL-only lines when connected to PostgreSQL, both for demo data.
-    let show_mysql = !matches!(engine, Engine::Postgres);
-    let show_pg = !matches!(engine, Engine::MySql);
-
-    let schema_line = match engine {
-        Engine::Postgres => format!(
-            "Database:      {}",
-            row.database
-                .clone()
-                .or_else(|| row.schema.clone())
-                .unwrap_or_else(|| "—".into())
-        ),
-        Engine::MySql => format!("Schema:        {}", row.display_schema()),
-        Engine::Demo => format!("Schema/DB:     {}", row.display_schema()),
-    };
-    let mut lines = vec![
-        format!("Digest:        {}", empty_dash(&row.digest)),
-        schema_line,
-    ];
-    if show_pg {
-        lines.push(format!("User:          {}", row.display_user()));
-    }
-    lines.push(format!("Tables:        {}", row.table_list()));
-    if !schemas.is_empty() {
-        let summary = schemas
-            .iter()
-            .map(|s| {
-                format!(
-                    "{} ({} cols, {} idx)",
-                    s.qualified_name(),
-                    s.columns.len(),
-                    s.indexes.len()
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" · ");
-        lines.push(format!("Schema objects: {summary}"));
-    }
-    lines.extend([
-        format!("Calls:         {}", fmt_int(row.calls)),
-        format!("Total time:    {}", fmt_ms(row.total_time_ms)),
-        format!("Mean time:     {}", fmt_ms(row.mean_time_ms)),
-    ]);
-    if show_pg {
-        lines.push(format!(
-            "Max time (PG):  {}",
-            row.max_time_ms.map(fmt_ms).unwrap_or_else(|| "—".into())
-        ));
-    }
-    lines.push(format!("Rows returned: {}", fmt_opt(row.rows_sent)));
-    if show_mysql {
-        lines.push(format!(
-            "Rows examined (MySQL): {}",
-            fmt_opt(row.rows_examined)
-        ));
-        lines.push(format!(
-            "No index used (MySQL): {}",
-            fmt_opt(row.no_index_used)
-        ));
-        lines.push(format!(
-            "Disk temp (MySQL):     {}",
-            fmt_opt(row.tmp_disk_tables)
-        ));
-    }
-    if show_pg {
-        lines.push(format!(
-            "Blocks touched (PG):   {}",
-            fmt_opt(row.blocks_touched)
-        ));
-        lines.push(format!(
-            "Cache hit (PG): {}",
-            row.cache_hit_pct
-                .map(|v| format!("{v:.1}%"))
-                .unwrap_or_else(|| "—".into())
-        ));
-    }
-    if show_mysql {
-        lines.push(format!(
-            "First seen:    {}",
-            row.first_seen
-                .map(|d| d.with_timezone(&Local).to_rfc3339())
-                .unwrap_or_else(|| "—".into())
-        ));
-        lines.push(format!(
-            "Last seen:     {}",
-            row.last_seen
-                .map(|d| d.with_timezone(&Local).to_rfc3339())
-                .unwrap_or_else(|| "—".into())
-        ));
-    }
-
-    let findings = diagnose::diagnose(row, engine);
-    lines.push(String::new());
-    lines.push("Diagnosis (cumulative counters + SQL heuristics):".to_string());
-    if findings.is_empty() {
-        lines.push("  No obvious red flags from the available counters/SQL patterns.".to_string());
-    } else {
-        for finding in findings {
-            lines.push(format!("  ⚠ {finding}"));
-        }
-    }
-    lines.push("  Press x to run EXPLAIN (plan only; the statement is not executed).".to_string());
-
-    lines.push(String::new());
-    lines.push("Query:".to_string());
-    lines.extend(row.query.lines().map(|l| l.to_string()));
-
-    if !row.tables.is_empty() {
-        lines.push(String::new());
-        lines.push("Table schema and indexes:".to_string());
-        if let Some(note) = schema_note {
-            lines.push(format!("  note: {note}"));
-        }
-        if schemas.is_empty() {
-            lines.push("  (no catalog metadata available)".to_string());
-        } else {
-            for schema in schemas {
-                lines.extend(table_schema_lines(schema));
-            }
-        }
-    }
-
-    let title = format!(
-        "Query detail — {}…",
-        row.query
-            .chars()
-            .take(48)
-            .collect::<String>()
-            .replace('\n', " ")
-    );
-    (title, lines)
-}
-
-struct PlanDetailView {
-    title: String,
-    plain: Vec<String>,
-    styled: Vec<Line<'static>>,
-}
-
-#[derive(Default)]
-struct PlanBody {
-    plain: Vec<String>,
-    styled: Vec<Line<'static>>,
-}
-
-impl PlanBody {
-    fn push(&mut self, text: impl Into<String>) {
-        let text = text.into();
-        self.plain.push(text.clone());
-        self.styled.push(Line::from(text));
-    }
-
-    fn push_styled(&mut self, line: Line<'static>) {
-        let plain = line
-            .spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect::<String>();
-        self.plain.push(plain);
-        self.styled.push(line);
-    }
-
-    fn blank(&mut self) {
-        self.push(String::new());
-    }
-}
-
-#[cfg(test)]
-fn plan_detail_lines(row: &QueryRow, report: &PlanReport) -> (String, Vec<String>) {
-    let view = plan_detail_view(row, report, ExplainQueryPosition::After);
-    (view.title, view.plain)
-}
-
-fn plan_detail_view(
-    row: &QueryRow,
-    report: &PlanReport,
-    query_position: ExplainQueryPosition,
-) -> PlanDetailView {
-    let attribution = attribution::attribute_query(&row.query, report);
-    let mut body = PlanBody::default();
-    body.push("EXPLAIN only — the statement was not executed (no ANALYZE).");
-    body.blank();
-    if let Some(note) = &report.note {
-        body.push(format!("Note: {note}"));
-        body.blank();
-    }
-
-    let query_first = query_position == ExplainQueryPosition::First;
-    if query_first {
-        push_query_section(&mut body, row, attribution.as_ref());
-        body.blank();
-    }
-
-    if let Some(basis) = &report.cost_basis {
-        let hotspots = report.hotspots(6);
-        if !hotspots.is_empty() {
-            body.push("Estimated cost breakdown (planner estimates, NOT measured time):");
-            body.push(format!("  Basis: {}", basis.source.description()));
-            body.push(format!(
-                "  Total estimated cost: {} (planner cost units)",
-                fmt_cost(basis.total_cost)
-            ));
-            body.push("  Top contributors (self cost; child nodes excluded):");
-            for node in &hotspots {
-                if let Some(percent) = node.percent {
-                    let mut detail = Vec::new();
-                    if let Some(cost) = node.self_cost {
-                        detail.push(format!("self {}", fmt_cost(cost)));
-                    }
-                    if let Some(rows) = node.estimated_rows {
-                        detail.push(format!("rows {}", fmt_int(rows)));
-                    }
-                    let detail = if detail.is_empty() {
-                        String::new()
-                    } else {
-                        format!("  ({})", detail.join(", "))
-                    };
-                    let mut spans = vec![Span::raw("    ")];
-                    if let Some(step) = attribution
-                        .as_ref()
-                        .and_then(|attribution| attribution.step_for_node(node.id))
-                    {
-                        spans.push(Span::styled(
-                            format!("▌{} ", step.number),
-                            palette::step_style(step.number),
-                        ));
-                    }
-                    spans.push(Span::raw(format!("~{percent:.1}%  {}{detail}", node.label)));
-                    body.push_styled(Line::from(spans));
-                }
-            }
-            let contributors = report
-                .nodes
-                .iter()
-                .filter(|node| node.percent.is_some_and(|percent| percent > 0.0))
-                .count();
-            if contributors > hotspots.len() {
-                body.push(format!(
-                    "    … {} more contributor(s)",
-                    contributors - hotspots.len()
-                ));
-            }
-            body.push("  Shares exclude child nodes and may not sum exactly to 100%.");
-            body.blank();
-        }
-    }
-
-    body.push("Plan warnings:");
-    if report.warnings.is_empty() {
-        body.push("  none detected");
-    } else {
-        for warning in &report.warnings {
-            body.push(format!("  ⚠ {warning}"));
-        }
-    }
-    body.blank();
-    body.push("Execution plan:");
-    if let Some(attribution) = &attribution {
-        push_step_legend(&mut body, attribution);
-    }
-    if report.lines.is_empty() {
-        body.push("  (empty plan)");
-    } else {
-        let mut line_steps: HashMap<usize, &attribution::AttributionStep> = HashMap::new();
-        if let Some(attribution) = &attribution {
-            for step in &attribution.steps {
-                if let Some(index) = step.line_index {
-                    let replace = line_steps
-                        .get(&index)
-                        .is_none_or(|current| step.percent > current.percent);
-                    if replace {
-                        line_steps.insert(index, step);
-                    }
-                }
-            }
-        }
-        for (index, line) in report.lines.iter().enumerate() {
-            match line_steps.get(&index) {
-                Some(step) => {
-                    let indent_len = line.len() - line.trim_start_matches(' ').len();
-                    let (indent, rest) = line.split_at(indent_len);
-                    body.push_styled(Line::from(vec![
-                        Span::raw(indent.to_string()),
-                        Span::styled(
-                            format!("▌{} ", step.number),
-                            palette::step_style(step.number),
-                        ),
-                        Span::raw(rest.to_string()),
-                        Span::raw(format!("   [~{:.1}% est. cost]", step.percent)),
-                    ]));
-                }
-                None => body.push(line.clone()),
-            }
-        }
-    }
-
-    if !query_first {
-        body.blank();
-        push_query_section(&mut body, row, attribution.as_ref());
-    }
-
-    let title = format!(
-        "EXPLAIN — {}…",
-        row.query
-            .chars()
-            .take(48)
-            .collect::<String>()
-            .replace('\n', " ")
-    );
-    PlanDetailView {
-        title,
-        plain: body.plain,
-        styled: body.styled,
-    }
-}
-
-fn push_step_legend(body: &mut PlanBody, attribution: &attribution::Attribution) {
-    if attribution.steps.is_empty() {
-        return;
-    }
-    body.push("Step colors (▌N = plan step N; estimated planner cost, NOT time):");
-    for step in attribution.steps.iter().take(attribution::STEP_PALETTE_LEN) {
-        let label = shorten_step_label(&step.label, 56);
-        body.push_styled(Line::from(vec![
-            Span::raw("  "),
-            Span::styled(
-                format!("▌{}", step.number),
-                palette::step_style(step.number),
-            ),
-            Span::raw(format!("  ~{:5.1}%  {label}", step.percent)),
-        ]));
-    }
-    if attribution.steps.len() > attribution::STEP_PALETTE_LEN {
-        body.push(format!(
-            "  … {} more step(s); the ▌N markers in the plan identify them.",
-            attribution.steps.len() - attribution::STEP_PALETTE_LEN
-        ));
-    }
-}
-
-fn shorten_step_label(text: &str, max: usize) -> String {
-    let mut chars = text.chars();
-    let shortened: String = chars.by_ref().take(max).collect();
-    if chars.next().is_some() {
-        format!("{shortened}…")
-    } else {
-        shortened
-    }
-}
-
-fn push_query_section(
-    body: &mut PlanBody,
-    row: &QueryRow,
-    attribution: Option<&attribution::Attribution>,
-) {
-    let has_attribution = attribution.is_some_and(|attribution| !attribution.is_empty());
-
-    if has_attribution {
-        body.push("Query text (normalized) — plan-step attribution (approximate, NOT time):");
-    } else {
-        body.push("Query text (normalized):");
-    }
-
-    let plain_query = attribution::plain_query_lines(&row.query);
-    let styled_query = attribution
-        .map(|attribution| palette::styled_query_lines(&row.query, attribution))
-        .unwrap_or_else(|| plain_query.iter().cloned().map(Line::from).collect());
-    for (plain, styled) in plain_query.into_iter().zip(styled_query) {
-        body.plain.push(plain);
-        body.styled.push(styled);
-    }
-
-    if let Some(attribution) = attribution {
-        if has_attribution {
-            body.blank();
-            for entry in attribution.entries.iter().take(10) {
-                let associated = if entry.associated {
-                    " (associated)"
-                } else {
-                    ""
-                };
-                let mut spans = vec![
-                    Span::raw("    "),
-                    Span::raw(format!("~{:5.1}%", entry.percent)),
-                ];
-                if entry.total_percent && entry.steps.len() > 1 {
-                    spans.push(Span::raw(" total"));
-                }
-                spans.push(Span::raw(format!("  {}{}  ", entry.label, associated)));
-                for (index, step) in entry.steps.iter().enumerate() {
-                    if index > 0 {
-                        spans.push(Span::raw(" "));
-                    }
-                    spans.push(Span::styled(
-                        format!(
-                            "[{} {} {:.1}%]",
-                            step.number, step.short_label, step.percent
-                        ),
-                        palette::step_style(step.number),
-                    ));
-                }
-                body.push_styled(Line::from(spans));
-            }
-            if attribution.unattributed_percent > 0.05 {
-                body.push(format!(
-                    "    ~{:5.1}%  unattributed ({} node(s))",
-                    attribution.unattributed_percent, attribution.unattributed_nodes
-                ));
-            }
-            body.push(
-                "Approximate attribution: the query text is normalized, not the original \
-                 statement; colors identify plan steps (not cost severity) and come from \
-                 estimated planner costs, not elapsed time. Table text uses the access \
-                 step (deepest matching scan); clauses use their predicate step. Tags list \
-                 every associated step, and a step can cover several fragments.",
-            );
-            if !attribution.unmatched_tables.is_empty() {
-                body.push(format!(
-                    "  unmatched table(s): {}",
-                    attribution.unmatched_tables.join(", ")
-                ));
-            }
-            for note in &attribution.notes {
-                body.push(format!("  note: {note}"));
-            }
-        } else {
-            body.blank();
-            body.push(
-                "Cost attribution is unavailable for this plan format or no reliable \
-                 table/clause match was found.",
-            );
-            if !attribution.steps.is_empty() {
-                body.push("  Plan-step markers and colors are still shown in the execution plan.");
-            }
-            for note in &attribution.notes {
-                body.push(format!("  note: {note}"));
-            }
-        }
-    } else {
-        body.blank();
-        body.push(
-            "Cost attribution is unavailable for this plan format (no per-node planner costs).",
-        );
-    }
-}
-
-fn table_schema_lines(schema: &TableSchema) -> Vec<String> {
-    const MAX_COLUMNS: usize = 80;
-    const MAX_INDEXES: usize = 40;
-    let mut lines = Vec::new();
-    let mut head = schema.qualified_name();
-    if let Some(kind) = &schema.kind {
-        head.push_str(" · ");
-        head.push_str(kind);
-    }
-    if let Some(rows) = schema.row_estimate {
-        head.push_str(&format!(" · ~{} rows", fmt_int(rows)));
-    }
-    if let Some(size) = schema.size_bytes {
-        head.push_str(&format!(" · {}", fmt_bytes(size)));
-    }
-    lines.push(String::new());
-    lines.push(head);
-    if let Some(note) = &schema.note {
-        lines.push(format!("  note: {note}"));
-    }
-
-    if schema.columns.is_empty() {
-        lines.push("  Columns: (none visible)".to_string());
-    } else {
-        lines.push(format!("  Columns ({}):", schema.columns.len()));
-        for col in schema.columns.iter().take(MAX_COLUMNS) {
-            let mut line = format!(
-                "    {:<28} {:<24} {}",
-                col.name,
-                col.data_type,
-                if col.nullable { "NULL" } else { "NOT NULL" }
-            );
-            if let Some(key) = &col.key {
-                line.push_str(&format!("  {key}"));
-            }
-            if let Some(default) = &col.default {
-                line.push_str(&format!("  default={default}"));
-            }
-            if let Some(extra) = &col.extra {
-                line.push_str(&format!("  {extra}"));
-            }
-            lines.push(line);
-        }
-        if schema.columns.len() > MAX_COLUMNS {
-            lines.push(format!(
-                "    … {} more column(s)",
-                schema.columns.len() - MAX_COLUMNS
-            ));
-        }
-    }
-
-    if schema.indexes.is_empty() {
-        lines.push("  Indexes: (none)".to_string());
-    } else {
-        lines.push(format!("  Indexes ({}):", schema.indexes.len()));
-        for index in schema.indexes.iter().take(MAX_INDEXES) {
-            let mut line = format!("    {:<30}", index.name);
-            if let Some(definition) = &index.definition {
-                line.push_str(definition);
-            } else {
-                line.push('(');
-                line.push_str(&index.columns.join(", "));
-                line.push(')');
-                if index.unique {
-                    line.push_str(" UNIQUE");
-                }
-                if let Some(kind) = &index.kind {
-                    line.push(' ');
-                    line.push_str(kind);
-                }
-            }
-            if let Some(size) = index.size_bytes {
-                line.push_str(&format!(" · ~{}", fmt_bytes(size)));
-            }
-            lines.push(line);
-        }
-        if schema.indexes.len() > MAX_INDEXES {
-            lines.push(format!(
-                "    … {} more index(es)",
-                schema.indexes.len() - MAX_INDEXES
-            ));
-        }
-    }
-    lines
-}
-
-fn session_detail_lines(row: &SessionRow) -> (String, Vec<String>) {
-    let mut lines = vec![
-        format!("Session id: {}", empty_dash(&row.id)),
-        format!("User:       {}", row.user.as_deref().unwrap_or("—")),
-        format!("Host:       {}", row.host.as_deref().unwrap_or("—")),
-        format!("Database:   {}", row.database.as_deref().unwrap_or("—")),
-        format!("State:      {}", row.state.as_deref().unwrap_or("—")),
-        format!(
-            "Duration:   {}",
-            row.duration_ms.map(fmt_ms).unwrap_or_else(|| "—".into())
-        ),
-        String::new(),
-        "Query:".to_string(),
-    ];
-    lines.extend(
-        row.query
-            .as_deref()
-            .unwrap_or("(no current query)")
-            .lines()
-            .map(|l| l.to_string()),
-    );
-    (format!("Session {}", row.id), lines)
-}
-
-fn view_detail_lines(view: &SavedView) -> (String, Vec<String>) {
-    let lines = vec![
-        format!("Name:        {}", view.name),
-        format!(
-            "Engine:      {}",
-            view.engine
-                .map(|e| e.label().to_string())
-                .unwrap_or_else(|| "any".into())
-        ),
-        format!("Description: {}", empty_dash(&view.description)),
-        format!("Filters:     {}", view.filters.summary()),
-        format!("Sort:        {}", view.sort.summary()),
-        format!("Created:     {}", empty_dash(&view.created_at)),
-        format!("Updated:     {}", empty_dash(&view.updated_at)),
-    ];
-    (format!("Saved view — {}", view.name), lines)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use db_tools_core::model::{
-        ColumnSchema, IndexSchema, PlanCostBasis, PlanCostSource, PlanNode, PlanNodeKind,
-    };
-
-    fn metric_row() -> QueryRow {
-        QueryRow {
-            digest: "d".into(),
-            query: "SELECT 1".into(),
-            schema: Some("shop".into()),
-            database: Some("shop".into()),
-            user: Some("alice".into()),
-            tables: vec![],
-            calls: 10,
-            total_time_ms: 1_000.0,
-            mean_time_ms: 100.0,
-            max_time_ms: Some(500.0),
-            rows_examined: Some(1_000),
-            rows_sent: Some(10),
-            no_index_used: Some(2),
-            tmp_disk_tables: Some(1),
-            blocks_touched: Some(500),
-            cache_hit_pct: Some(90.0),
-            first_seen: None,
-            last_seen: None,
-        }
-    }
-
-    fn has(lines: &[String], prefix: &str) -> bool {
-        lines.iter().any(|line| line.starts_with(prefix))
-    }
-
-    #[test]
-    fn plan_detail_lines_omits_breakdown_without_cost_basis() {
-        let row = metric_row();
-        let report = PlanReport {
-            lines: vec!["Seq Scan on shop.orders  (cost=0.00..1.00 rows=1 width=4)".into()],
-            note: Some("EXPLAIN only; the statement was not executed.".into()),
-            ..Default::default()
-        };
-        let (_, lines) = plan_detail_lines(&row, &report);
-        assert!(
-            !lines
-                .iter()
-                .any(|line| line.contains("Estimated cost breakdown"))
-        );
-        assert!(lines.iter().any(|line| line.contains("Execution plan:")));
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.contains("Seq Scan on shop.orders"))
-        );
-    }
-
-    #[test]
-    fn plan_step_markers_and_entry_tags_share_the_palette() {
-        let mut row = metric_row();
-        row.query = "DELETE FROM sessions.session_store WHERE expires_at < ?".into();
-
-        let node = |id: usize,
-                    depth: usize,
-                    node_type: &str,
-                    kind: PlanNodeKind,
-                    percent: f64,
-                    line_index: usize,
-                    conditions: Vec<String>| PlanNode {
-            id,
-            depth,
-            label: format!("{node_type} on sessions.session_store"),
-            kind,
-            percent: Some(percent),
-            self_cost: Some(percent),
-            inclusive_cost: Some(percent),
-            line_index: Some(line_index),
-            node_type: Some(node_type.to_string()),
-            relation: Some("sessions.session_store".into()),
-            conditions,
-            ..Default::default()
-        };
-        let report = PlanReport {
-            lines: vec![
-                "Delete on sessions.session_store".into(),
-                "  ->  Bitmap Heap Scan on sessions.session_store".into(),
-                "        ->  Bitmap Index Scan on sessions.session_store".into(),
-            ],
-            cost_basis: Some(PlanCostBasis {
-                source: PlanCostSource::PostgresJson,
-                total_cost: 126.5,
-            }),
-            nodes: vec![
-                node(0, 0, "Delete", PlanNodeKind::Unknown, 13.0, 0, vec![]),
-                node(
-                    1,
-                    1,
-                    "Bitmap Heap Scan",
-                    PlanNodeKind::Scan,
-                    65.2,
-                    1,
-                    vec!["expires_at < ?".into()],
-                ),
-                node(
-                    2,
-                    2,
-                    "Bitmap Index Scan",
-                    PlanNodeKind::Scan,
-                    21.7,
-                    2,
-                    vec![],
-                ),
-            ],
-            ..Default::default()
-        };
-        let view = plan_detail_view(&row, &report, ExplainQueryPosition::After);
-
-        let has_marker = |text: &str, number: usize| {
-            view.styled.iter().any(|line| {
-                line.spans.iter().any(|span| {
-                    span.content == format!("▌{number} ")
-                        && span.style == crate::palette::step_style(number)
-                }) && line.spans.iter().any(|span| span.content.contains(text))
-            })
-        };
-        assert!(has_marker("Bitmap Heap Scan", 2));
-        assert!(has_marker("Bitmap Index Scan", 3));
-
-        let entry = view
-            .plain
-            .iter()
-            .position(|line| line.contains("86.9%") && line.contains("sessions.session_store"))
-            .expect("table entry line");
-        let styled_entry = &view.styled[entry];
-        assert!(styled_entry.spans.iter().any(|span| {
-            span.content == "[2 Heap 65.2%]" && span.style == crate::palette::step_style(2)
-        }));
-        assert!(styled_entry.spans.iter().any(|span| {
-            span.content == "[3 Index 21.7%]" && span.style == crate::palette::step_style(3)
-        }));
-        assert!(
-            view.plain
-                .iter()
-                .any(|line| line.contains("Step colors") && line.contains("plan step N"))
-        );
-    }
-
-    #[test]
-    fn detail_metrics_follow_the_connected_engine() {
-        let row = metric_row();
-
-        let (_, mysql) = query_detail_lines(&row, &[], None, Engine::MySql);
-        assert!(has(&mysql, "Schema:"));
-        assert!(has(&mysql, "Rows examined (MySQL):"));
-        assert!(has(&mysql, "No index used (MySQL):"));
-        assert!(has(&mysql, "Disk temp (MySQL):"));
-        assert!(has(&mysql, "First seen:"));
-        assert!(has(&mysql, "Last seen:"));
-        assert!(has(&mysql, "Rows returned:"));
-        assert!(!has(&mysql, "User:"));
-        assert!(!has(&mysql, "Max time"));
-        assert!(!has(&mysql, "Blocks touched"));
-        assert!(!has(&mysql, "Cache hit"));
-
-        let (_, pg) = query_detail_lines(&row, &[], None, Engine::Postgres);
-        assert!(has(&pg, "Database:"));
-        assert!(has(&pg, "User:"));
-        assert!(has(&pg, "Max time (PG):"));
-        assert!(has(&pg, "Blocks touched (PG):"));
-        assert!(has(&pg, "Cache hit (PG):"));
-        assert!(has(&pg, "Rows returned:"));
-        assert!(!has(&pg, "Rows examined"));
-        assert!(!has(&pg, "No index used"));
-        assert!(!has(&pg, "Disk temp"));
-        assert!(!has(&pg, "First seen"));
-        assert!(!has(&pg, "Last seen"));
-
-        let (_, demo) = query_detail_lines(&row, &[], None, Engine::Demo);
-        assert!(has(&demo, "Rows examined (MySQL):"));
-        assert!(has(&demo, "Max time (PG):"));
-        assert!(has(&demo, "User:"));
-        assert!(has(&demo, "Blocks touched (PG):"));
-        assert!(has(&demo, "First seen:"));
-    }
-
-    #[test]
-    fn table_metadata_lines_include_columns_and_indexes() {
-        let schema = TableSchema {
-            schema: "shop".into(),
-            name: "orders".into(),
-            kind: Some("InnoDB".into()),
-            row_estimate: Some(12_345),
-            size_bytes: Some(2 * 1024 * 1024),
-            columns: vec![
-                ColumnSchema {
-                    name: "id".into(),
-                    data_type: "bigint".into(),
-                    nullable: false,
-                    key: Some("PRI".into()),
-                    default: None,
-                    extra: Some("auto_increment".into()),
-                },
-                ColumnSchema {
-                    name: "customer_id".into(),
-                    data_type: "bigint".into(),
-                    nullable: false,
-                    key: Some("MUL".into()),
-                    default: None,
-                    extra: None,
-                },
-            ],
-            indexes: vec![IndexSchema {
-                name: "idx_orders_customer".into(),
-                columns: vec!["customer_id".into()],
-                unique: false,
-                kind: Some("BTREE".into()),
-                definition: None,
-                size_bytes: None,
-            }],
-            note: None,
-        };
-        let lines = table_schema_lines(&schema);
-        assert!(lines.iter().any(|l| l.contains("shop.orders")));
-        assert!(lines.iter().any(|l| l.contains("2.0 MB")));
-        assert!(lines.iter().any(|l| l.contains("customer_id")));
-        assert!(lines.iter().any(|l| l.contains("idx_orders_customer")));
-        assert!(lines.iter().any(|l| l.contains("PRI")));
-    }
 
     #[test]
     fn filter_form_parses_numbers() {

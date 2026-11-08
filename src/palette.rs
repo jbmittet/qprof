@@ -1,8 +1,8 @@
-//! Terminal colors for plan-step attribution. The analysis in
-//! `attribution` only tags text with step numbers; this module maps those
-//! numbers to ratatui styles.
+//! Terminal colors for plan-step attribution. `attribution` and `detail` only
+//! tag text with step numbers; this module maps those numbers to ratatui
+//! styles.
 
-use db_tools_core::attribution::{Attribution, STEP_PALETTE_LEN, query_segments};
+use db_tools_core::attribution::{STEP_PALETTE_LEN, Segment};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
@@ -29,17 +29,18 @@ pub fn step_style(number: usize) -> Style {
     Style::default().bg(STEP_COLORS[index]).fg(Color::White)
 }
 
-/// Query text with attributed regions colored by their primary plan step.
-pub fn styled_query_lines(sql: &str, attribution: &Attribution) -> Vec<Line<'static>> {
-    query_segments(sql, attribution)
-        .into_iter()
+/// Lines of step-tagged segments as styled terminal lines: a segment tagged
+/// with a plan step gets that step's color.
+pub fn styled_lines(lines: &[Vec<Segment>]) -> Vec<Line<'static>> {
+    lines
+        .iter()
         .map(|segments| {
             Line::from(
                 segments
-                    .into_iter()
+                    .iter()
                     .map(|segment| match segment.step {
-                        Some(number) => Span::styled(segment.text, step_style(number)),
-                        None => Span::raw(segment.text),
+                        Some(number) => Span::styled(segment.text.clone(), step_style(number)),
+                        None => Span::raw(segment.text.clone()),
                     })
                     .collect::<Vec<_>>(),
             )
@@ -57,5 +58,15 @@ mod tests {
         assert_eq!(step_style(1), step_style(STEP_PALETTE_LEN + 1));
         assert!(step_style(1).bg.is_some());
         assert_eq!(step_style(1).fg, Some(Color::White));
+    }
+
+    #[test]
+    fn tagged_segments_get_their_step_color() {
+        let lines = styled_lines(&[vec![Segment::plain("a "), Segment::step("b", 3)]]);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].spans[0].content, "a ");
+        assert_eq!(lines[0].spans[0].style, Style::default());
+        assert_eq!(lines[0].spans[1].content, "b");
+        assert_eq!(lines[0].spans[1].style, step_style(3));
     }
 }
