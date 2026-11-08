@@ -1,11 +1,12 @@
+mod plan;
+
+pub use plan::{postgres_json_plan_report, postgres_plan_report};
+
 use crate::db::QuerySource;
-use crate::diagnose::{
-    normalize_for_explain, postgres_json_plan_report, postgres_plan_report, replace_pg_placeholders,
-};
 use crate::model::{
     ColumnSchema, Engine, IndexSchema, PlanReport, QueryRow, SessionRow, TableSchema,
-    extract_tables,
 };
+use crate::sql::{extract_tables, normalize_for_explain, replace_pg_placeholders};
 use anyhow::{Context, Result, bail};
 use postgres::{Client, Row};
 use postgres_native_tls::MakeTlsConnector;

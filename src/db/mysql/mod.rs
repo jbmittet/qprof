@@ -1,11 +1,13 @@
+mod plan;
+
+pub use plan::{mysql_json_plan_report, mysql_plan_report, mysql_tree_plan_report};
+
 use crate::db::QuerySource;
-use crate::diagnose::{
-    is_truncated_digest, mysql_json_plan_report, mysql_plan_report, mysql_tree_plan_report,
-    normalize_for_explain, replace_mysql_placeholders,
-};
 use crate::model::{
     ColumnSchema, Engine, IndexSchema, PlanReport, QueryRow, SessionRow, TableSchema,
-    extract_tables,
+};
+use crate::sql::{
+    extract_tables, is_truncated_digest, normalize_for_explain, replace_mysql_placeholders,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};

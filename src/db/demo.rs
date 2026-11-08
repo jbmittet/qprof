@@ -1,11 +1,10 @@
 use crate::db::QuerySource;
-use crate::diagnose::{
-    normalize_for_explain, postgres_json_plan_report, replace_mysql_placeholders,
-    replace_pg_placeholders,
-};
+use crate::db::postgres::postgres_json_plan_report;
 use crate::model::{
     ColumnSchema, Engine, IndexSchema, PlanReport, QueryRow, SessionRow, TableSchema,
-    extract_tables,
+};
+use crate::sql::{
+    extract_tables, normalize_for_explain, replace_mysql_placeholders, replace_pg_placeholders,
 };
 use anyhow::Result;
 use chrono::{Duration, Utc};

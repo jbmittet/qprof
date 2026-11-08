@@ -1,5 +1,6 @@
 pub mod demo;
 pub mod mysql;
+pub mod plan_common;
 pub mod postgres;
 
 use crate::model::{Engine, PlanReport, QueryRow, SessionRow, TableSchema};

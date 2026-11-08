@@ -7,7 +7,8 @@
 //! and colors each region by its primary **plan step** rather than by a cost
 //! band. Every associated step is listed separately.
 
-use crate::model::{PlanNode, PlanNodeKind, PlanReport, extract_cte_names};
+use crate::model::{PlanNode, PlanNodeKind, PlanReport};
+use crate::sql::extract_cte_names;
 use std::collections::{HashMap, HashSet};
 
 const MAX_SQL_BYTES: usize = 64 * 1024;

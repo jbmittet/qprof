@@ -7,6 +7,7 @@ mod diagnose;
 mod fmt;
 mod model;
 mod palette;
+mod sql;
 mod store;
 mod tab;
 mod ui;
