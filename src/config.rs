@@ -1,10 +1,10 @@
-use crate::app::Tab;
 use crate::db;
 use crate::model::{
     ColumnLabels, ColumnWeights, SortColumn, SortSpec, sanitize_hidden, sanitize_sticky,
     sanitize_weights,
 };
 use crate::store;
+use crate::tab::Tab;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

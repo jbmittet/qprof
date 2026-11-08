@@ -7,6 +7,7 @@ mod diagnose;
 mod fmt;
 mod model;
 mod store;
+mod tab;
 mod ui;
 
 use anyhow::{Context, Result, bail};
