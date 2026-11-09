@@ -1365,7 +1365,7 @@ fn draw_popup(f: &mut Frame, app: &App, popup: &Popup) -> Option<u16> {
             // width; when it is, reserve the last column for the bar and
             // recompute wrapping at the narrower width.
             let needs_scrollbar =
-                inner.width > 2 && paragraph.line_count(inner.width) > inner.height as usize;
+                inner.width > 2 && wrapped_height(&paragraph, inner.width) > inner.height as usize;
             let content_area = if needs_scrollbar {
                 Rect {
                     width: inner.width - 1,
@@ -1374,7 +1374,7 @@ fn draw_popup(f: &mut Frame, app: &App, popup: &Popup) -> Option<u16> {
             } else {
                 inner
             };
-            let total_lines = paragraph.line_count(content_area.width);
+            let total_lines = wrapped_height(&paragraph, content_area.width);
             let max_scroll = total_lines.saturating_sub(inner.height as usize) as u16;
             let scroll = (*scroll).min(max_scroll);
 
@@ -1451,6 +1451,15 @@ fn draw_popup(f: &mut Frame, app: &App, popup: &Popup) -> Option<u16> {
         }
     }
     None
+}
+
+/// Number of terminal rows a wrapped paragraph occupies at `width`.
+///
+/// This is the only use of ratatui's unstable `unstable-rendered-line-info`
+/// feature (`Paragraph::line_count`, enabled in Cargo.toml). If a ratatui
+/// upgrade changes or removes it, only this function needs updating.
+fn wrapped_height(paragraph: &Paragraph, width: u16) -> usize {
+    paragraph.line_count(width)
 }
 
 fn render_popup_paragraph(
