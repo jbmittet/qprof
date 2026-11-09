@@ -1,425 +1,293 @@
-//! Heuristic extraction of table names referenced by a SQL statement.
+//! Heuristic extraction of the tables a SQL statement references, over the
+//! shared [`lexer`](super::lexer). Used both for the Table column / filters
+//! ([`extract_tables`]) and for plan attribution ([`find_tables`], which also
+//! returns spans and aliases).
 
-/// Extract table names referenced by a (possibly normalized) SQL statement.
-/// This is deliberately heuristic: it understands the usual
-/// `FROM` / `JOIN` / `UPDATE` / `INTO` positions, schema-qualified and quoted
-/// identifiers, and ignores subqueries and CTE names as best it can.
+use super::lexer::{ByteSpan, Token, TokenKind, skip_balanced, tokenize};
+use std::collections::HashSet;
+
+/// One table reference found in a statement.
+#[derive(Debug, Clone)]
+pub struct TableRef {
+    pub span: ByteSpan,
+    /// As written, case preserved, schema-qualified if it was: `shop.orders`.
+    pub qualified: String,
+    /// Lower-cased last part: `orders`.
+    pub name: String,
+    pub alias: Option<String>,
+    pub alias_span: Option<ByteSpan>,
+    /// Refers to a CTE declared in the statement, not to a real table.
+    pub is_cte: bool,
+}
+
+/// Real tables referenced by `sql`, case preserved, without CTEs, table
+/// functions or duplicates (compared case-insensitively).
 pub fn extract_tables(sql: &str) -> Vec<String> {
-    let cte_names = extract_cte_names(sql);
-    let mut tables: Vec<String> = Vec::new();
-    let bytes = sql.as_bytes();
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        // Quoted/skip regions: treat string literals and comments as opaque.
-        if sql[i..].starts_with("--") {
-            if let Some(nl) = sql[i..].find('\n') {
-                i += nl + 1;
-            } else {
-                break;
-            }
-            continue;
-        }
-        if sql[i..].starts_with("/*") {
-            if let Some(end) = sql[i..].find("*/") {
-                i += end + 2;
-            } else {
-                break;
-            }
-            continue;
-        }
-        let c = sql[i..].chars().next().unwrap();
-        if c == '\'' || c == '"' && !looks_like_identifier_quote(sql, i) {
-            let quote = c;
-            i += 1;
-            while i < bytes.len() {
-                let ch = sql[i..].chars().next().unwrap();
-                i += ch.len_utf8();
-                if ch == '\\' {
-                    if i < bytes.len() {
-                        let n = sql[i..].chars().next().unwrap();
-                        i += n.len_utf8();
-                    }
-                } else if ch == quote {
-                    break;
-                }
-            }
-            continue;
-        }
-
-        if c.is_alphanumeric() || c == '_' || c == '$' || c == '`' || c == '"' {
-            let ident = read_identifier(sql, &mut i);
-            let upper = ident.to_ascii_uppercase();
-            let trigger = matches!(
-                upper.as_str(),
-                "FROM" | "JOIN" | "UPDATE" | "INTO" | "TABLE"
-            );
-            if trigger {
-                let names = read_table_list(sql, &mut i, &upper);
-                for name in names {
-                    let lower = name.to_ascii_lowercase();
-                    let is_cte = cte_names.iter().any(|c| c == &lower);
-                    if !is_cte
-                        && !tables.iter().any(|t| t.eq_ignore_ascii_case(&lower))
-                        && !is_noise_table(&lower)
-                    {
-                        // Preserve case: catalog lookups are case-sensitive in
-                        // some databases, and filters compare case-insensitively.
-                        tables.push(name);
-                    }
-                }
-            }
-        } else {
-            i += c.len_utf8();
+    let tokens = tokenize(sql);
+    let ctes = cte_names(sql, &tokens);
+    let mut out: Vec<String> = Vec::new();
+    for table in find_tables(sql, &tokens, &ctes) {
+        if !table.is_cte && !out.iter().any(|t| t.eq_ignore_ascii_case(&table.qualified)) {
+            out.push(table.qualified);
         }
     }
-    tables
+    out
 }
 
-fn looks_like_identifier_quote(sql: &str, i: usize) -> bool {
-    // Treat `"` as an identifier quote only when it starts with a letter and is
-    // closed soon after, which covers `"schema"."table"`.
-    let rest = &sql[i + 1..];
-    rest.chars()
-        .next()
-        .is_some_and(|c| c.is_alphanumeric() || c == '_')
+/// Sorted CTE names of `sql` (test helper over [`cte_names`]).
+#[cfg(test)]
+fn extract_cte_names(sql: &str) -> Vec<String> {
+    let tokens = tokenize(sql);
+    let mut names: Vec<String> = cte_names(sql, &tokens).into_iter().collect();
+    names.sort();
+    names
 }
 
-/// Collect CTE names declared by `WITH [RECURSIVE] name [(cols)] AS (...)`.
-/// They look like tables to the simple scanner but are not real tables, so
-/// they must not appear in the Table column or match a table filter.
-pub(crate) fn extract_cte_names(sql: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    let mut i = 0usize;
-    while i < sql.len() {
-        if sql[i..].starts_with("--") {
-            match sql[i..].find('\n') {
-                Some(nl) => i += nl + 1,
-                None => break,
-            }
+/// Lower-cased names declared by `WITH [RECURSIVE] name [(cols)] AS
+/// [[NOT] MATERIALIZED] (…)`, for every `WITH` in the statement.
+pub(crate) fn cte_names(sql: &str, tokens: &[Token]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for (with, token) in tokens.iter().enumerate() {
+        if !token.is_word("WITH") {
             continue;
         }
-        if sql[i..].starts_with("/*") {
-            match sql[i..].find("*/") {
-                Some(end) => i += end + 2,
-                None => break,
-            }
-            continue;
-        }
-        let c = sql[i..].chars().next().unwrap();
-        if c == '\'' {
+        let mut i = with + 1;
+        if tokens.get(i).is_some_and(|t| t.is_word("RECURSIVE")) {
             i += 1;
-            while i < sql.len() {
-                let ch = sql[i..].chars().next().unwrap();
-                i += ch.len_utf8();
-                if ch == '\'' {
-                    break;
-                }
-            }
-            continue;
         }
-        if c.is_alphanumeric() || c == '_' || c == '$' {
-            let word = read_identifier_part(sql, &mut i);
-            if !word.eq_ignore_ascii_case("WITH") {
-                continue;
+        while let Some(name) = tokens.get(i).filter(|t| t.is_identifier()) {
+            i += 1;
+            if tokens.get(i).is_some_and(|t| t.is_symbol(sql, '(')) {
+                i = skip_balanced(sql, tokens, i);
             }
-            skip_space_and_comments(sql, &mut i);
-            // Optional RECURSIVE keyword.
-            let save = i;
-            let maybe_recursive = read_identifier_part(sql, &mut i);
-            if !maybe_recursive.eq_ignore_ascii_case("RECURSIVE") {
-                i = save;
-            }
-            loop {
-                skip_space_and_comments(sql, &mut i);
-                let name = read_identifier_part(sql, &mut i);
-                if name.is_empty() {
-                    break;
-                }
-                skip_space_and_comments(sql, &mut i);
-                // Optional column list: name (col, col) AS (...)
-                if i < sql.len() && sql[i..].starts_with('(') {
-                    skip_balanced_parens(sql, &mut i);
-                    skip_space_and_comments(sql, &mut i);
-                }
-                let as_kw = read_identifier_part(sql, &mut i);
-                if !as_kw.eq_ignore_ascii_case("AS") {
-                    break;
-                }
-                skip_space_and_comments(sql, &mut i);
-                // Optional MATERIALIZED / NOT MATERIALIZED (PostgreSQL).
-                let before_modifier = i;
-                let modifier = read_identifier_part(sql, &mut i);
-                if modifier.eq_ignore_ascii_case("MATERIALIZED") {
-                    skip_space_and_comments(sql, &mut i);
-                } else if modifier.eq_ignore_ascii_case("NOT") {
-                    skip_space_and_comments(sql, &mut i);
-                    let second = read_identifier_part(sql, &mut i);
-                    if second.eq_ignore_ascii_case("MATERIALIZED") {
-                        skip_space_and_comments(sql, &mut i);
-                    } else {
-                        i = before_modifier;
-                    }
-                } else {
-                    i = before_modifier;
-                }
-                if !(i < sql.len() && sql[i..].starts_with('(')) {
-                    break;
-                }
-                skip_balanced_parens(sql, &mut i);
-                names.push(name.to_ascii_lowercase());
-                skip_space_and_comments(sql, &mut i);
-                if i < sql.len() && sql[i..].starts_with(',') {
-                    // The next item is either another CTE or the main query.
-                    // The loop top will read a name and stop harmlessly if it
-                    // is not followed by AS (...).
-                    i += 1;
-                    continue;
-                }
+            if !tokens.get(i).is_some_and(|t| t.is_word("AS")) {
                 break;
+            }
+            i += 1;
+            if tokens.get(i).is_some_and(|t| t.is_word("NOT")) {
+                i += 1;
+            }
+            if tokens.get(i).is_some_and(|t| t.is_word("MATERIALIZED")) {
+                i += 1;
+            }
+            if !tokens.get(i).is_some_and(|t| t.is_symbol(sql, '(')) {
+                break;
+            }
+            names.insert(name.value(sql).to_ascii_lowercase());
+            i = skip_balanced(sql, tokens, i);
+            if tokens.get(i).is_some_and(|t| t.is_symbol(sql, ',')) {
+                i += 1;
+                continue;
             }
             break;
         }
-        i += c.len_utf8();
     }
     names
 }
 
-fn skip_balanced_parens(sql: &str, i: &mut usize) {
-    if !(*i < sql.len() && sql[*i..].starts_with('(')) {
-        return;
-    }
-    let mut depth = 0usize;
-    while *i < sql.len() {
-        let c = sql[*i..].chars().next().unwrap();
-        *i += c.len_utf8();
-        match c {
-            '(' => depth += 1,
-            ')' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    break;
-                }
+/// Every table reference after `FROM`, `JOIN`, `UPDATE`, `INTO` and `TABLE`,
+/// including inside subqueries, in text order.
+pub(crate) fn find_tables(sql: &str, tokens: &[Token], ctes: &HashSet<String>) -> Vec<TableRef> {
+    let mut tables = Vec::new();
+    scan(sql, tokens, ctes, &mut tables);
+    tables.sort_by_key(|table| table.span.start);
+    tables
+}
+
+fn scan(sql: &str, tokens: &[Token], ctes: &HashSet<String>, tables: &mut Vec<TableRef>) {
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if token.kind == TokenKind::Word {
+            let column_list = match token.upper.as_deref().unwrap_or("") {
+                "FROM" | "JOIN" | "STRAIGHT_JOIN" | "UPDATE" => Some(false),
+                // `INTO t (cols)` and `TABLE t (cols)`: parentheses after the
+                // name are a column list, not a table-function call.
+                "INTO" | "TABLE" => Some(true),
+                _ => None,
+            };
+            if let Some(paren_is_column_list) = column_list {
+                i = scan_table_list(sql, tokens, i + 1, ctes, tables, paren_is_column_list);
+                continue;
             }
-            '\'' => {
-                while *i < sql.len() {
-                    let ch = sql[*i..].chars().next().unwrap();
-                    *i += ch.len_utf8();
-                    if ch == '\'' {
-                        break;
-                    }
-                }
-            }
-            _ => {}
         }
+        i += 1;
     }
 }
 
+/// Read comma-separated table references starting at `start`; returns the
+/// index of the first token after them.
+fn scan_table_list(
+    sql: &str,
+    tokens: &[Token],
+    start: usize,
+    ctes: &HashSet<String>,
+    tables: &mut Vec<TableRef>,
+    paren_is_column_list: bool,
+) -> usize {
+    let mut i = start;
+    loop {
+        // `CREATE TABLE IF NOT EXISTS t`, `DROP TABLE IF EXISTS t`.
+        if tokens.get(i).is_some_and(|t| t.is_word("IF")) {
+            i += 1;
+            if tokens.get(i).is_some_and(|t| t.is_word("NOT")) {
+                i += 1;
+            }
+            if tokens.get(i).is_some_and(|t| t.is_word("EXISTS")) {
+                i += 1;
+            }
+        }
+        while tokens
+            .get(i)
+            .is_some_and(|t| t.is_word("LATERAL") || t.is_word("ONLY"))
+        {
+            i += 1;
+        }
+        let Some(token) = tokens.get(i) else {
+            return i;
+        };
+
+        if token.is_symbol(sql, '(') {
+            // Derived table / subquery: its own tables count too.
+            let close = skip_balanced(sql, tokens, i);
+            let closed = close > i + 1 && tokens[close - 1].is_symbol(sql, ')');
+            let inner_end = if closed { close - 1 } else { close };
+            scan(sql, &tokens[i + 1..inner_end], ctes, tables);
+            let (next, _, _) = read_alias(sql, tokens, close);
+            i = next;
+        } else {
+            let Some((qualified, span, next)) = read_qualified(sql, tokens, i) else {
+                return i;
+            };
+            i = next;
+            let mut table_function = false;
+            if !paren_is_column_list && tokens.get(i).is_some_and(|t| t.is_symbol(sql, '(')) {
+                table_function = true;
+                i = skip_balanced(sql, tokens, i);
+            }
+            let (next, alias, alias_span) = read_alias(sql, tokens, i);
+            i = next;
+
+            let name = qualified
+                .rsplit('.')
+                .next()
+                .unwrap_or(&qualified)
+                .to_ascii_lowercase();
+            if !table_function && !is_noise_table(&name) {
+                tables.push(TableRef {
+                    span,
+                    is_cte: ctes.contains(&name),
+                    qualified,
+                    name,
+                    alias,
+                    alias_span,
+                });
+            }
+        }
+
+        if tokens.get(i).is_some_and(|t| t.is_symbol(sql, ',')) {
+            i += 1;
+            continue;
+        }
+        return i;
+    }
+}
+
+fn read_qualified(sql: &str, tokens: &[Token], start: usize) -> Option<(String, ByteSpan, usize)> {
+    let first = tokens.get(start).filter(|t| t.is_identifier())?;
+    let mut parts = vec![first.value(sql)];
+    let mut span = ByteSpan {
+        start: first.start,
+        end: first.end,
+    };
+    let mut i = start + 1;
+    while i + 1 < tokens.len() && tokens[i].is_symbol(sql, '.') && tokens[i + 1].is_identifier() {
+        parts.push(tokens[i + 1].value(sql));
+        span.end = tokens[i + 1].end;
+        i += 2;
+    }
+    Some((parts.join("."), span, i))
+}
+
+fn read_alias(
+    sql: &str,
+    tokens: &[Token],
+    start: usize,
+) -> (usize, Option<String>, Option<ByteSpan>) {
+    let mut i = start;
+    if tokens.get(i).is_some_and(|t| t.is_word("AS")) {
+        i += 1;
+    }
+    let Some(token) = tokens.get(i).filter(|t| t.is_identifier()) else {
+        return (i, None, None);
+    };
+    let value = token.value(sql);
+    if token.kind == TokenKind::Word && is_clause_keyword(&value) {
+        return (i, None, None);
+    }
+    let span = ByteSpan {
+        start: token.start,
+        end: token.end,
+    };
+    (i + 1, Some(value), Some(span))
+}
+
+/// Names that follow `FROM` but are not tables.
 fn is_noise_table(name: &str) -> bool {
     matches!(
         name,
-        "select" | "dual" | "lateral" | "only" | "unnest" | "values" | "generate_series"
+        "select"
+            | "dual"
+            | "lateral"
+            | "only"
+            | "unnest"
+            | "values"
+            | "generate_series"
+            | "json_table"
+            | "jsonb_to_record"
+            | "json_to_record"
+            | "rows"
     )
 }
 
-/// Read a possibly schema-qualified and/or quoted identifier such as
-/// `shop.orders`, "shop"."orders" or `orders`. Parts are joined with a dot.
-fn read_identifier(sql: &str, i: &mut usize) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    loop {
-        let part = read_identifier_part(sql, i);
-        if part.is_empty() {
-            break;
-        }
-        parts.push(part);
-        // Allow whitespace around the qualifier dot, then decide whether to
-        // consume the next part.
-        let save = *i;
-        skip_plain_space(sql, i);
-        if *i < sql.len() && sql[*i..].starts_with('.') {
-            *i += 1;
-            skip_plain_space(sql, i);
-        } else {
-            *i = save;
-            break;
-        }
-    }
-    parts.join(".")
-}
-
-fn read_identifier_part(sql: &str, i: &mut usize) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::new();
-    if *i < bytes.len() {
-        let c = sql[*i..].chars().next().unwrap();
-        if c == '`' || c == '"' || c == '[' {
-            let close = if c == '[' { ']' } else { c };
-            *i += c.len_utf8();
-            while *i < bytes.len() {
-                let ch = sql[*i..].chars().next().unwrap();
-                *i += ch.len_utf8();
-                if ch == close {
-                    break;
-                }
-                out.push(ch);
-            }
-            return out;
-        }
-    }
-    while *i < bytes.len() {
-        let ch = sql[*i..].chars().next().unwrap();
-        if ch.is_alphanumeric() || ch == '_' || ch == '$' {
-            out.push(ch);
-            *i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    out
-}
-
-fn skip_plain_space(sql: &str, i: &mut usize) {
-    while *i < sql.len() {
-        let ch = sql[*i..].chars().next().unwrap();
-        if ch.is_whitespace() {
-            *i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-}
-
-/// After a trigger keyword, read one or more comma-separated table names.
-/// Subqueries (`FROM (`), `LATERAL`, aliases and table-valued functions are
-/// handled. `trigger` decides whether a following `(` is a column list
-/// (`INSERT INTO t (…)`, `CREATE TABLE t (…)`) or a function call
-/// (`FROM generate_series(…)`, which is not a table).
-fn read_table_list(sql: &str, i: &mut usize, trigger: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let paren_is_column_list =
-        trigger.eq_ignore_ascii_case("INTO") || trigger.eq_ignore_ascii_case("TABLE");
-    loop {
-        skip_space_and_comments(sql, i);
-        if *i >= sql.len() {
-            break;
-        }
-        let c = sql[*i..].chars().next().unwrap();
-        if c == '(' {
-            // Subquery: don't try to descend.
-            break;
-        }
-        if c == '`' || c == '"' || c == '[' || c.is_alphanumeric() || c == '_' {
-            let name = read_identifier(sql, i);
-            let upper = name.to_ascii_uppercase();
-            if matches!(
-                upper.as_str(),
-                "SELECT" | "LATERAL" | "ONLY" | "UNNEST" | "IF" | "NOT" | "EXISTS"
-            ) {
-                continue;
-            }
-            skip_space_and_comments(sql, i);
-            if *i < sql.len() && sql[*i..].starts_with('(') && !paren_is_column_list {
-                // Table-valued function: not a relation.
-                skip_balanced_parens(sql, i);
-                skip_space_and_comments(sql, i);
-                if *i < sql.len() && sql[*i..].starts_with(',') {
-                    *i += 1;
-                    continue;
-                }
-                break;
-            }
-            if !name.is_empty() {
-                out.push(name);
-            }
-            skip_table_alias(sql, i);
-            skip_space_and_comments(sql, i);
-            if *i < sql.len() && sql[*i..].starts_with(',') {
-                *i += 1;
-                continue;
-            }
-            break;
-        }
-        break;
-    }
-    out
-}
-
-/// Consume an optional `AS alias` or bare alias after a table name, leaving
-/// clause keywords (WHERE, JOIN, …) for the outer scanner.
-fn skip_table_alias(sql: &str, i: &mut usize) {
-    skip_space_and_comments(sql, i);
-    let save = *i;
-    let word = read_identifier(sql, i);
-    if word.eq_ignore_ascii_case("AS") {
-        skip_space_and_comments(sql, i);
-        let _ = read_identifier(sql, i);
-        return;
-    }
-    if word.is_empty() || is_clause_keyword(&word) {
-        *i = save;
-    }
-}
-
-fn is_clause_keyword(word: &str) -> bool {
+/// Keywords that can follow a table reference, so they are never an alias.
+pub(crate) fn is_clause_keyword(value: &str) -> bool {
     matches!(
-        word.to_ascii_uppercase().as_str(),
+        value.to_ascii_uppercase().as_str(),
         "WHERE"
             | "GROUP"
             | "ORDER"
+            | "HAVING"
             | "LIMIT"
             | "OFFSET"
-            | "HAVING"
             | "UNION"
             | "EXCEPT"
             | "INTERSECT"
+            | "RETURNING"
+            | "WINDOW"
+            | "FOR"
             | "ON"
             | "USING"
             | "JOIN"
+            | "STRAIGHT_JOIN"
             | "INNER"
             | "LEFT"
             | "RIGHT"
             | "FULL"
             | "CROSS"
             | "NATURAL"
-            | "STRAIGHT_JOIN"
+            | "OUTER"
             | "SET"
             | "VALUES"
-            | "RETURNING"
-            | "WINDOW"
-            | "FOR"
-            | "LOCK"
+            | "CONFLICT"
+            | "DO"
+            | "UPDATE"
+            | "DELETE"
+            | "INSERT"
             | "INTO"
-            | "PARTITION"
+            | "FROM"
             | "AS"
     )
-}
-
-fn skip_space_and_comments(sql: &str, i: &mut usize) {
-    loop {
-        while *i < sql.len() {
-            let c = sql[*i..].chars().next().unwrap();
-            if c.is_whitespace() {
-                *i += c.len_utf8();
-            } else {
-                break;
-            }
-        }
-        if sql[*i..].starts_with("--") {
-            if let Some(nl) = sql[*i..].find('\n') {
-                *i += nl + 1;
-            } else {
-                *i = sql.len();
-            }
-        } else if sql[*i..].starts_with("/*") {
-            if let Some(end) = sql[*i..].find("*/") {
-                *i += end + 2;
-            } else {
-                *i = sql.len();
-            }
-        } else {
-            break;
-        }
-    }
 }
 
 #[cfg(test)]
@@ -478,6 +346,8 @@ mod tests {
         let t = extract_tables("SELECT * FROM `Shop`.`Orders` JOIN Customers");
         assert!(t.contains(&"Shop.Orders".to_string()));
         assert!(t.contains(&"Customers".to_string()));
+        let t = extract_tables("SELECT * FROM \"Shop\".\"Orders\" o");
+        assert_eq!(t, vec!["Shop.Orders"]);
     }
 
     #[test]
@@ -489,9 +359,13 @@ mod tests {
             extract_tables("ALTER TABLE billing.invoices ADD COLUMN paid_at timestamp")
                 .contains(&"billing.invoices".to_string())
         );
-        assert!(
-            extract_tables("CREATE TEMPORARY TABLE IF NOT EXISTS cache (id int)")
-                .contains(&"cache".to_string())
+        assert_eq!(
+            extract_tables("CREATE TEMPORARY TABLE IF NOT EXISTS cache (id int)"),
+            vec!["cache"]
+        );
+        assert_eq!(
+            extract_tables("DROP TABLE IF EXISTS old_cache"),
+            vec!["old_cache"]
         );
     }
 
@@ -501,5 +375,37 @@ mod tests {
             "SELECT * FROM (SELECT * FROM inner_t) x WHERE note = 'from fake_table'",
         );
         assert!(!t.iter().any(|n| n == "fake_table"));
+        assert_eq!(t, vec!["inner_t"]);
+        assert_eq!(
+            extract_tables("SELECT $$ FROM inside_dollar $$ FROM t3 -- FROM c1"),
+            vec!["t3"]
+        );
+    }
+
+    #[test]
+    fn subqueries_in_table_position_contribute_their_tables() {
+        assert_eq!(
+            extract_tables(
+                "SELECT * FROM shop.orders AS o, LATERAL (SELECT * FROM shop.items i \
+                 WHERE i.order_id = o.id) x JOIN billing.invoices inv ON true"
+            ),
+            vec!["shop.orders", "shop.items", "billing.invoices"]
+        );
+        // A table after a derived table in a comma list is still found.
+        assert_eq!(
+            extract_tables("SELECT * FROM (SELECT 1 FROM a) d, b WHERE x IN (SELECT y FROM c)"),
+            vec!["a", "b", "c"]
+        );
+    }
+
+    #[test]
+    fn cte_names_cover_every_with_clause() {
+        assert_eq!(
+            extract_cte_names(
+                "WITH RECURSIVE a (n) AS (SELECT 1), b AS NOT MATERIALIZED (SELECT 2) \
+                 SELECT * FROM (WITH c AS (SELECT 3) SELECT * FROM c) s"
+            ),
+            vec!["a", "b", "c"]
+        );
     }
 }

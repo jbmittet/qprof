@@ -8,23 +8,14 @@
 //! band. Every associated step is listed separately.
 
 use crate::model::{PlanNode, PlanNodeKind, PlanReport};
-use crate::sql::extract_cte_names;
+pub use crate::sql::lexer::ByteSpan;
+use crate::sql::lexer::{Token, TokenKind, tokenize};
+pub use crate::sql::tables::TableRef;
+use crate::sql::tables::{cte_names, find_tables};
 use std::collections::{HashMap, HashSet};
 
 const MAX_SQL_BYTES: usize = 64 * 1024;
 const MAX_REGIONS: usize = 200;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ByteSpan {
-    pub start: usize,
-    pub end: usize,
-}
-
-impl ByteSpan {
-    fn overlaps(self, other: Self) -> bool {
-        self.start < other.end && other.start < self.end
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClauseKind {
@@ -56,17 +47,6 @@ pub enum RegionPriority {
     Clause = 1,
     JoinOn = 2,
     Table = 3,
-}
-
-#[derive(Debug, Clone)]
-pub struct TableRef {
-    pub span: ByteSpan,
-    pub qualified: String,
-    pub name: String,
-    pub alias: Option<String>,
-    pub alias_span: Option<ByteSpan>,
-    pub is_cte: bool,
-    pub is_derived: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -272,209 +252,6 @@ fn primary_clause_node<'a>(
         })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TokenKind {
-    Word,
-    QuotedIdent,
-    Symbol,
-}
-
-#[derive(Debug, Clone)]
-struct Token {
-    start: usize,
-    end: usize,
-    upper: Option<String>,
-    kind: TokenKind,
-    depth: usize,
-}
-
-impl Token {
-    fn value(&self, sql: &str) -> String {
-        match self.kind {
-            TokenKind::Word => sql[self.start..self.end].to_string(),
-            TokenKind::QuotedIdent => self.upper.clone().unwrap_or_default(),
-            TokenKind::Symbol => sql[self.start..self.end].to_string(),
-        }
-    }
-
-    fn is_word(&self, upper: &str) -> bool {
-        self.kind == TokenKind::Word && self.upper.as_deref() == Some(upper)
-    }
-
-    fn is_symbol(&self, sql: &str, symbol: char) -> bool {
-        self.kind == TokenKind::Symbol
-            && self.end == self.start + symbol.len_utf8()
-            && sql[self.start..self.end].starts_with(symbol)
-    }
-}
-
-fn tokenize(sql: &str) -> Vec<Token> {
-    let bytes = sql.as_bytes();
-    let mut tokens = Vec::new();
-    let mut depth = 0usize;
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        let byte = bytes[i];
-        if byte.is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        if byte == b'-' && bytes.get(i + 1) == Some(&b'-') {
-            i = sql[i..]
-                .find('\n')
-                .map_or(bytes.len(), |offset| i + offset + 1);
-            continue;
-        }
-        if byte == b'#' {
-            i = sql[i..]
-                .find('\n')
-                .map_or(bytes.len(), |offset| i + offset + 1);
-            continue;
-        }
-        if byte == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i = sql[i + 2..]
-                .find("*/")
-                .map_or(bytes.len(), |offset| i + 2 + offset + 2);
-            continue;
-        }
-        if byte == b'\'' {
-            i = skip_single_quote(sql, i);
-            continue;
-        }
-        if byte == b'$'
-            && let Some(end) = skip_dollar_quote(sql, i)
-        {
-            i = end;
-            continue;
-        }
-        if byte == b'`' || byte == b'[' || byte == b'"' {
-            let (end, value) = read_quoted_identifier(sql, i);
-            tokens.push(Token {
-                start: i,
-                end,
-                upper: Some(value),
-                kind: TokenKind::QuotedIdent,
-                depth,
-            });
-            i = end;
-            continue;
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        if ch.is_alphabetic() || ch == '_' {
-            let start = i;
-            i += ch.len_utf8();
-            while i < bytes.len() {
-                let c = sql[i..].chars().next().unwrap();
-                if c.is_alphanumeric() || c == '_' || c == '$' {
-                    i += c.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            tokens.push(Token {
-                start,
-                end: i,
-                upper: Some(sql[start..i].to_ascii_uppercase()),
-                kind: TokenKind::Word,
-                depth,
-            });
-            continue;
-        }
-        if byte == b'(' {
-            tokens.push(Token {
-                start: i,
-                end: i + 1,
-                upper: None,
-                kind: TokenKind::Symbol,
-                depth,
-            });
-            depth += 1;
-            i += 1;
-            continue;
-        }
-        if byte == b')' {
-            depth = depth.saturating_sub(1);
-            tokens.push(Token {
-                start: i,
-                end: i + 1,
-                upper: None,
-                kind: TokenKind::Symbol,
-                depth,
-            });
-            i += 1;
-            continue;
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        tokens.push(Token {
-            start: i,
-            end: i + ch.len_utf8(),
-            upper: None,
-            kind: TokenKind::Symbol,
-            depth,
-        });
-        i += ch.len_utf8();
-    }
-    tokens
-}
-
-fn skip_single_quote(sql: &str, start: usize) -> usize {
-    let bytes = sql.as_bytes();
-    let mut i = start + 1;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            i = (i + 2).min(bytes.len());
-        } else if bytes[i] == b'\'' {
-            if bytes.get(i + 1) == Some(&b'\'') {
-                i += 2;
-            } else {
-                return i + 1;
-            }
-        } else {
-            i += 1;
-        }
-    }
-    bytes.len()
-}
-
-fn skip_dollar_quote(sql: &str, start: usize) -> Option<usize> {
-    let bytes = sql.as_bytes();
-    let mut i = start + 1;
-    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-        i += 1;
-    }
-    if bytes.get(i) != Some(&b'$') {
-        return None;
-    }
-    let delimiter = &sql[start..=i];
-    sql[i + 1..]
-        .find(delimiter)
-        .map(|offset| i + 1 + offset + delimiter.len())
-}
-
-fn read_quoted_identifier(sql: &str, start: usize) -> (usize, String) {
-    let bytes = sql.as_bytes();
-    let open = bytes[start];
-    let close = if open == b'[' { b']' } else { open };
-    let mut i = start + 1;
-    let mut value = String::new();
-    while i < bytes.len() {
-        if bytes[i] == close {
-            if bytes.get(i + 1) == Some(&close) {
-                value.push(close as char);
-                i += 2;
-            } else {
-                return (i + 1, value);
-            }
-        } else {
-            let ch = sql[i..].chars().next().unwrap();
-            value.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    (bytes.len(), value)
-}
-
 pub fn scan_query(sql: &str) -> QueryScan {
     let mut result = QueryScan::default();
     if sql.len() > MAX_SQL_BYTES {
@@ -485,36 +262,8 @@ pub fn scan_query(sql: &str) -> QueryScan {
     }
 
     let tokens = tokenize(sql);
-    let cte_names: HashSet<String> = extract_cte_names(sql).into_iter().collect();
-    let mut i = 0usize;
-    while i < tokens.len() {
-        let token = &tokens[i];
-        if token.kind == TokenKind::Word {
-            match token.upper.as_deref().unwrap_or("") {
-                "FROM" | "JOIN" | "STRAIGHT_JOIN" => {
-                    i = scan_table_list(sql, &tokens, i + 1, &cte_names, &mut result.tables);
-                    continue;
-                }
-                "UPDATE" => {
-                    i = scan_table_list(sql, &tokens, i + 1, &cte_names, &mut result.tables);
-                    continue;
-                }
-                "INTO" | "TABLE" => {
-                    i = scan_table_list_with(
-                        sql,
-                        &tokens,
-                        i + 1,
-                        &cte_names,
-                        &mut result.tables,
-                        true,
-                    );
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        i += 1;
-    }
+    let ctes = cte_names(sql, &tokens);
+    result.tables = find_tables(sql, &tokens, &ctes);
 
     result.clauses = scan_clauses(sql, &tokens);
     if result.tables.len() + result.clauses.len() > MAX_REGIONS {
@@ -524,205 +273,6 @@ pub fn scan_query(sql: &str) -> QueryScan {
         };
     }
     result
-}
-
-fn scan_table_list(
-    sql: &str,
-    tokens: &[Token],
-    start: usize,
-    cte_names: &HashSet<String>,
-    tables: &mut Vec<TableRef>,
-) -> usize {
-    scan_table_list_with(sql, tokens, start, cte_names, tables, false)
-}
-
-fn scan_table_list_with(
-    sql: &str,
-    tokens: &[Token],
-    start: usize,
-    cte_names: &HashSet<String>,
-    tables: &mut Vec<TableRef>,
-    paren_is_column_list: bool,
-) -> usize {
-    let mut i = start;
-    loop {
-        while i < tokens.len()
-            && tokens[i].kind == TokenKind::Word
-            && matches!(tokens[i].upper.as_deref(), Some("LATERAL" | "ONLY"))
-        {
-            i += 1;
-        }
-        if i >= tokens.len() {
-            return i;
-        }
-
-        if tokens[i].kind == TokenKind::Symbol && tokens[i].is_symbol(sql, '(') {
-            i = skip_balanced(sql, tokens, i);
-            let (next, _, _) = read_alias(sql, tokens, i);
-            i = next;
-            if i < tokens.len() && tokens[i].is_symbol(sql, ',') {
-                i += 1;
-                continue;
-            }
-            return i;
-        }
-
-        let Some((qualified, span, next)) = read_qualified(sql, tokens, i) else {
-            return i;
-        };
-        i = next;
-
-        let mut derived = false;
-        if !paren_is_column_list && i < tokens.len() && tokens[i].is_symbol(sql, '(') {
-            derived = true;
-            i = skip_balanced(sql, tokens, i);
-        }
-        let (next, alias, alias_span) = read_alias(sql, tokens, i);
-        i = next;
-
-        let name = qualified
-            .rsplit('.')
-            .next()
-            .unwrap_or(&qualified)
-            .to_ascii_lowercase();
-        let is_cte = cte_names.contains(&name);
-        if !derived && !is_noise_table(&name) {
-            tables.push(TableRef {
-                span,
-                qualified,
-                name,
-                alias,
-                alias_span,
-                is_cte,
-                is_derived: false,
-            });
-        }
-
-        if i < tokens.len() && tokens[i].is_symbol(sql, ',') {
-            i += 1;
-            continue;
-        }
-        return i;
-    }
-}
-
-fn skip_balanced(sql: &str, tokens: &[Token], open_index: usize) -> usize {
-    let depth = tokens[open_index].depth;
-    let mut i = open_index + 1;
-    while i < tokens.len() {
-        if tokens[i].kind == TokenKind::Symbol
-            && tokens[i].is_symbol(sql, ')')
-            && tokens[i].depth == depth
-        {
-            return i + 1;
-        }
-        i += 1;
-    }
-    i
-}
-
-fn read_qualified(sql: &str, tokens: &[Token], start: usize) -> Option<(String, ByteSpan, usize)> {
-    let first = tokens.get(start)?;
-    if !matches!(first.kind, TokenKind::Word | TokenKind::QuotedIdent) {
-        return None;
-    }
-    let mut parts = vec![first.value(sql)];
-    let mut span = ByteSpan {
-        start: first.start,
-        end: first.end,
-    };
-    let mut i = start + 1;
-    while i + 1 < tokens.len()
-        && tokens[i].is_symbol(sql, '.')
-        && matches!(tokens[i + 1].kind, TokenKind::Word | TokenKind::QuotedIdent)
-    {
-        parts.push(tokens[i + 1].value(sql));
-        span.end = tokens[i + 1].end;
-        i += 2;
-    }
-    Some((parts.join("."), span, i))
-}
-
-fn read_alias(
-    sql: &str,
-    tokens: &[Token],
-    start: usize,
-) -> (usize, Option<String>, Option<ByteSpan>) {
-    let mut i = start;
-    if i < tokens.len() && tokens[i].is_word("AS") {
-        i += 1;
-    }
-    let Some(token) = tokens.get(i) else {
-        return (i, None, None);
-    };
-    if !matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdent) {
-        return (i, None, None);
-    }
-    let value = token.value(sql);
-    if token.kind == TokenKind::Word && is_clause_keyword(&value) {
-        return (i, None, None);
-    }
-    let span = ByteSpan {
-        start: token.start,
-        end: token.end,
-    };
-    (i + 1, Some(value), Some(span))
-}
-
-fn is_noise_table(name: &str) -> bool {
-    matches!(
-        name,
-        "select"
-            | "dual"
-            | "lateral"
-            | "only"
-            | "unnest"
-            | "values"
-            | "generate_series"
-            | "json_table"
-            | "jsonb_to_record"
-            | "json_to_record"
-            | "rows"
-    )
-}
-
-fn is_clause_keyword(value: &str) -> bool {
-    matches!(
-        value.to_ascii_uppercase().as_str(),
-        "WHERE"
-            | "GROUP"
-            | "ORDER"
-            | "HAVING"
-            | "LIMIT"
-            | "OFFSET"
-            | "UNION"
-            | "EXCEPT"
-            | "INTERSECT"
-            | "RETURNING"
-            | "WINDOW"
-            | "FOR"
-            | "ON"
-            | "USING"
-            | "JOIN"
-            | "STRAIGHT_JOIN"
-            | "INNER"
-            | "LEFT"
-            | "RIGHT"
-            | "FULL"
-            | "CROSS"
-            | "NATURAL"
-            | "OUTER"
-            | "SET"
-            | "VALUES"
-            | "CONFLICT"
-            | "DO"
-            | "UPDATE"
-            | "DELETE"
-            | "INSERT"
-            | "INTO"
-            | "FROM"
-            | "AS"
-    )
 }
 
 fn scan_clauses(sql: &str, tokens: &[Token]) -> Vec<ClauseRange> {
@@ -896,7 +446,7 @@ pub fn attribute_query(sql: &str, report: &PlanReport) -> Option<Attribution> {
                     match match_table_ref(&scan.tables, relation, node.alias.as_deref()) {
                         TableMatch::Unique(index) => {
                             let table = &scan.tables[index];
-                            if table.is_cte || table.is_derived {
+                            if table.is_cte {
                                 continue;
                             }
                             table_aggregates

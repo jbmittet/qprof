@@ -2,10 +2,11 @@
 //! word scanning, placeholder replacement, EXPLAIN-safety normalization and
 //! heuristic table extraction. Nothing here talks to a database.
 
-mod tables;
+pub(crate) mod lexer;
+pub(crate) mod tables;
 
-pub(crate) use tables::extract_cte_names;
-pub use tables::extract_tables;
+pub use lexer::ByteSpan;
+pub use tables::{TableRef, extract_tables};
 
 use crate::model::Engine;
 use anyhow::{Result, bail};
@@ -166,42 +167,23 @@ pub(crate) struct Word {
     pub(crate) end: usize,
 }
 
+/// Unquoted words outside strings, comments and quoted identifiers.
 pub(crate) fn word_spans(sql: &str) -> Vec<Word> {
-    let mask = code_mask(sql);
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < sql.len() {
-        if !mask[i] {
-            i += 1;
-            continue;
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        if ch.is_alphabetic() || ch == '_' {
-            let start = i;
-            let mut end = i;
-            while end < sql.len() && mask[end] {
-                let c = sql[end..].chars().next().unwrap();
-                if c.is_alphanumeric() || c == '_' || c == '$' {
-                    end += c.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            out.push(Word {
-                upper: sql[start..end].to_ascii_uppercase(),
-                start,
-                end,
-            });
-            i = end;
-        } else {
-            i += ch.len_utf8();
-        }
-    }
-    out
+    lexer::tokenize(sql)
+        .into_iter()
+        .filter(|token| token.kind == lexer::TokenKind::Word)
+        .map(|token| Word {
+            upper: token.upper.unwrap_or_default(),
+            start: token.start,
+            end: token.end,
+        })
+        .collect()
 }
 
+/// Per byte: `true` for code, `false` inside strings, comments and quoted
+/// identifiers.
 pub(crate) fn code_mask(sql: &str) -> Vec<bool> {
-    code_mask_with(sql, true)
+    mask_from(sql, lexer::lex(sql, true).not_code)
 }
 
 /// Conservative mask for the semicolon safety check: backslash never escapes
@@ -209,89 +191,15 @@ pub(crate) fn code_mask(sql: &str) -> Vec<bool> {
 /// miss a semicolon that could separate a second statement under either
 /// `NO_BACKSLASH_ESCAPES` or standard MySQL/PostgreSQL string rules.
 fn code_mask_conservative(sql: &str) -> Vec<bool> {
-    code_mask_with(sql, false)
+    mask_from(sql, lexer::lex(sql, false).not_code)
 }
 
-fn code_mask_with(sql: &str, backslash_escapes: bool) -> Vec<bool> {
-    let bytes = sql.as_bytes();
-    let mut mask = vec![true; bytes.len()];
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i..].starts_with(b"--") {
-            let end = sql[i..].find('\n').map(|p| i + p).unwrap_or(bytes.len());
-            mask[i..end].fill(false);
-            i = end;
-        } else if bytes[i..].starts_with(b"/*") {
-            let end = sql[i + 2..]
-                .find("*/")
-                .map(|p| i + 2 + p + 2)
-                .unwrap_or(bytes.len());
-            mask[i..end].fill(false);
-            i = end;
-        } else if bytes[i] == b'\'' || bytes[i] == b'"' {
-            let quote = bytes[i];
-            let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if backslash_escapes && bytes[i] == b'\\' {
-                    i = (i + 2).min(bytes.len());
-                } else if bytes[i] == quote {
-                    if i + 1 < bytes.len() && bytes[i + 1] == quote {
-                        i += 2;
-                    } else {
-                        i += 1;
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            mask[start..i].fill(false);
-        } else if bytes[i] == b'`' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'`' {
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'`' {
-                        i += 2;
-                    } else {
-                        i += 1;
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            mask[start..i].fill(false);
-        } else if bytes[i] == b'$' {
-            if let Some(end) = dollar_quote_end(sql, i) {
-                mask[i..end].fill(false);
-                i = end;
-            } else {
-                i += 1;
-            }
-        } else {
-            i += 1;
-        }
+fn mask_from(sql: &str, not_code: Vec<lexer::ByteSpan>) -> Vec<bool> {
+    let mut mask = vec![true; sql.len()];
+    for span in not_code {
+        mask[span.start..span.end].fill(false);
     }
     mask
-}
-
-fn dollar_quote_end(sql: &str, i: usize) -> Option<usize> {
-    let bytes = sql.as_bytes();
-    let mut j = i + 1;
-    while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
-        j += 1;
-    }
-    if j >= bytes.len() || bytes[j] != b'$' {
-        return None;
-    }
-    let tag = &sql[i + 1..j];
-    let open_end = j + 1;
-    let needle = format!("${tag}$");
-    sql[open_end..]
-        .find(&needle)
-        .map(|p| open_end + p + needle.len())
 }
 
 fn has_semicolon_outside_quotes(sql: &str) -> bool {
