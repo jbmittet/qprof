@@ -3,6 +3,7 @@
 use super::*;
 use crate::detail::{self, Doc};
 use crate::tab::Tab;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use db_tools_core::model::{Engine, QueryRow, TableSchema};
 use db_tools_db::worker::{DbPayload, DbRequest};
 
@@ -236,6 +237,160 @@ impl App {
         }) = target
         {
             *doc = rebuilt;
+        }
+    }
+
+    /// Keys in a detail or EXPLAIN popup.
+    pub(super) fn detail_popup_key(
+        &mut self,
+        key: KeyEvent,
+        doc: Doc,
+        mut scroll: u16,
+        plan_query: Option<Box<QueryRow>>,
+    ) -> Option<Popup> {
+        {
+            // Esc/Enter/q in the EXPLAIN popup goes back to the query
+            // detail. Closing the detail itself discards the plan cache.
+            if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
+                if let Some(back) = self.detail_back.take() {
+                    if let Some(cache) = self.explain_cache.as_mut() {
+                        cache.plan_scroll = scroll;
+                    }
+                    self.popup = Some(*back);
+                    return None;
+                }
+                self.explain_cache = None;
+                self.pending.explain = None;
+                return None;
+            }
+
+            if matches!(key.code, KeyCode::Char('x'))
+                && !key.modifiers.contains(KeyModifiers::CONTROL)
+            {
+                if self.detail_back.is_some() {
+                    self.set_status("Already showing the cached EXPLAIN plan; Esc goes back");
+                    return Some(Popup::Detail {
+                        doc,
+                        scroll,
+                        plan_query,
+                    });
+                }
+                if let Some(row) = plan_query.as_deref().cloned() {
+                    let original = Popup::Detail {
+                        doc,
+                        scroll,
+                        plan_query,
+                    };
+                    self.open_plan_from_detail(original, row);
+                    return None;
+                }
+                self.set_status("EXPLAIN is only available for query details");
+            }
+            // Do not cap against logical lines: long plan lines wrap, and
+            // the renderer clamps the offset to the wrapped height.
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => None,
+                KeyCode::Char('y') => {
+                    let label = if plan_query.is_some() {
+                        "query"
+                    } else if self.detail_back.is_some() {
+                        "plan text"
+                    } else {
+                        "detail text"
+                    };
+                    let text = plan_query
+                        .as_deref()
+                        .map(|row| row.query.clone())
+                        .unwrap_or_else(|| doc.text());
+                    self.copy_text(&text, label);
+                    Some(Popup::Detail {
+                        doc,
+                        scroll,
+                        plan_query,
+                    })
+                }
+                KeyCode::Char('Y') => {
+                    let label = if self.detail_back.is_some() {
+                        "plan text"
+                    } else {
+                        "detail text"
+                    };
+                    self.copy_text(&doc.text(), label);
+                    Some(Popup::Detail {
+                        doc,
+                        scroll,
+                        plan_query,
+                    })
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    scroll = scroll.saturating_add(1);
+                    Some(Popup::Detail {
+                        doc,
+                        scroll,
+                        plan_query,
+                    })
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    scroll = scroll.saturating_sub(1);
+                    Some(Popup::Detail {
+                        doc,
+                        scroll,
+                        plan_query,
+                    })
+                }
+                KeyCode::PageDown | KeyCode::Char(' ') => {
+                    scroll = scroll.saturating_add(15);
+                    Some(Popup::Detail {
+                        doc,
+                        scroll,
+                        plan_query,
+                    })
+                }
+                KeyCode::PageUp => {
+                    scroll = scroll.saturating_sub(15);
+                    Some(Popup::Detail {
+                        doc,
+                        scroll,
+                        plan_query,
+                    })
+                }
+                KeyCode::Home | KeyCode::Char('g') => Some(Popup::Detail {
+                    doc,
+                    scroll: 0,
+                    plan_query,
+                }),
+                KeyCode::End | KeyCode::Char('G') => Some(Popup::Detail {
+                    doc,
+                    scroll: u16::MAX,
+                    plan_query,
+                }),
+                // Settings shortcuts stay available while inspecting a
+                // detail or plan.
+                KeyCode::Char('A') => {
+                    self.toggle_auto_refresh();
+                    Some(Popup::Detail {
+                        doc,
+                        scroll,
+                        plan_query,
+                    })
+                }
+                KeyCode::Char('W') => {
+                    if self.save_settings() {
+                        Some(Popup::Detail {
+                            doc,
+                            scroll,
+                            plan_query,
+                        })
+                    } else {
+                        None
+                    }
+                }
+                _ => Some(Popup::Detail {
+                    doc,
+                    scroll,
+                    plan_query,
+                }),
+            }
         }
     }
 }

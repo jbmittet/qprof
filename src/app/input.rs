@@ -1,7 +1,5 @@
 //! Keyboard and mouse handling: the main screen, each popup, and clipboard copy.
 
-use super::columns::default_sort_desc;
-use super::settings::parse_refresh_interval;
 use super::views::suggest_export_path;
 use super::*;
 use crate::clipboard;
@@ -348,39 +346,7 @@ impl App {
 
     pub(super) fn handle_popup_key(&mut self, popup: Popup, key: KeyEvent) -> Option<Popup> {
         match popup {
-            Popup::Help { mut scroll } => match key.code {
-                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('?') => None,
-                KeyCode::Down | KeyCode::Char('j') => {
-                    scroll = scroll.saturating_add(1);
-                    Some(Popup::Help { scroll })
-                }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    scroll = scroll.saturating_sub(1);
-                    Some(Popup::Help { scroll })
-                }
-                KeyCode::PageDown | KeyCode::Char(' ') => {
-                    scroll = scroll.saturating_add(15);
-                    Some(Popup::Help { scroll })
-                }
-                KeyCode::PageUp => {
-                    scroll = scroll.saturating_sub(15);
-                    Some(Popup::Help { scroll })
-                }
-                KeyCode::Home | KeyCode::Char('g') => Some(Popup::Help { scroll: 0 }),
-                // Settings shortcuts stay available in read-only popups.
-                KeyCode::Char('A') => {
-                    self.toggle_auto_refresh();
-                    Some(Popup::Help { scroll })
-                }
-                KeyCode::Char('W') => {
-                    if self.save_settings() {
-                        Some(Popup::Help { scroll })
-                    } else {
-                        None
-                    }
-                }
-                _ => Some(Popup::Help { scroll }),
-            },
+            Popup::Help { scroll } => self.help_popup_key(key, scroll),
             Popup::Error { title, body } => match key.code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => None,
                 KeyCode::Char('y') => {
@@ -401,241 +367,13 @@ impl App {
                 _ => Some(Popup::Error { title, body }),
             },
             Popup::Sort {
-                mut selected,
-                mut direction,
+                selected,
+                direction,
                 original,
-                mut columns,
-            } => match key.code {
-                KeyCode::Esc | KeyCode::Char('q') => {
-                    self.restore_sort(original);
-                    None
-                }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    selected = selected.saturating_sub(1);
-                    // Moving the highlight only picks the row to pin or hide;
-                    // the column chosen with `d` stays the sort column.
-                    direction = None;
-                    Some(Popup::Sort {
-                        selected,
-                        direction,
-                        original,
-                        columns,
-                    })
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    selected = (selected + 1).min(columns.len().saturating_sub(1));
-                    direction = None;
-                    Some(Popup::Sort {
-                        selected,
-                        direction,
-                        original,
-                        columns,
-                    })
-                }
-                KeyCode::Enter => {
-                    self.apply_sort_column(columns[selected], direction, true);
-                    None
-                }
-                KeyCode::Char(' ') => {
-                    let column = columns[selected];
-                    self.toggle_sticky(column);
-                    columns = self.sort_popup_columns();
-                    selected = columns
-                        .iter()
-                        .position(|candidate| *candidate == column)
-                        .unwrap_or(selected);
-                    Some(Popup::Sort {
-                        selected,
-                        direction,
-                        original,
-                        columns,
-                    })
-                }
-                KeyCode::Char('h') => {
-                    self.toggle_hide(columns[selected]);
-                    Some(Popup::Sort {
-                        selected,
-                        direction,
-                        original,
-                        columns,
-                    })
-                }
-                KeyCode::Char(digit @ '0'..='9') => {
-                    let column = columns[selected];
-                    self.set_column_weight(column, digit.to_digit(10).unwrap_or(0) as i32);
-                    columns = self.sort_popup_columns();
-                    selected = columns
-                        .iter()
-                        .position(|candidate| *candidate == column)
-                        .unwrap_or(selected);
-                    Some(Popup::Sort {
-                        selected,
-                        direction,
-                        original,
-                        columns,
-                    })
-                }
-                KeyCode::Char('+') | KeyCode::Char('=') => {
-                    let column = columns[selected];
-                    self.adjust_column_weight(column, 1);
-                    columns = self.sort_popup_columns();
-                    selected = columns
-                        .iter()
-                        .position(|candidate| *candidate == column)
-                        .unwrap_or(selected);
-                    Some(Popup::Sort {
-                        selected,
-                        direction,
-                        original,
-                        columns,
-                    })
-                }
-                KeyCode::Char('-') | KeyCode::Char('_') => {
-                    let column = columns[selected];
-                    self.adjust_column_weight(column, -1);
-                    columns = self.sort_popup_columns();
-                    selected = columns
-                        .iter()
-                        .position(|candidate| *candidate == column)
-                        .unwrap_or(selected);
-                    Some(Popup::Sort {
-                        selected,
-                        direction,
-                        original,
-                        columns,
-                    })
-                }
-                KeyCode::Char('H') => {
-                    self.toggle_all_hidden();
-                    Some(Popup::Sort {
-                        selected,
-                        direction,
-                        original,
-                        columns,
-                    })
-                }
-                KeyCode::Char('A') => {
-                    self.toggle_auto_refresh();
-                    Some(Popup::Sort {
-                        selected,
-                        direction,
-                        original,
-                        columns,
-                    })
-                }
-                KeyCode::Char('L') => {
-                    self.toggle_column_labels();
-                    Some(Popup::Sort {
-                        selected,
-                        direction,
-                        original,
-                        columns,
-                    })
-                }
-                KeyCode::Char('W') => {
-                    // Apply the highlighted column and pending direction first
-                    // so "save" cannot lose a pending sort choice, then persist
-                    // everything at once. Saving does not flip the active
-                    // column's direction when no pending direction was chosen.
-                    self.apply_sort_column(columns[selected], direction, false);
-                    self.save_settings();
-                    None
-                }
-                KeyCode::Char('d') => {
-                    let col = columns[selected];
-                    let current = direction.unwrap_or_else(|| {
-                        if col == self.sort.column {
-                            self.sort.desc
-                        } else {
-                            default_sort_desc(col)
-                        }
-                    });
-                    direction = Some(!current);
-                    // Live preview: reorder the table behind the popup so the
-                    // direction change is visible before Enter/W commits it.
-                    self.apply_sort_column(col, direction, true);
-                    columns = self.sort_popup_columns();
-                    selected = columns
-                        .iter()
-                        .position(|candidate| *candidate == col)
-                        .unwrap_or(selected);
-                    Some(Popup::Sort {
-                        selected,
-                        direction,
-                        original,
-                        columns,
-                    })
-                }
-                _ => Some(Popup::Sort {
-                    selected,
-                    direction,
-                    original,
-                    columns,
-                }),
-            },
-            Popup::Filter(mut form) => match key.code {
-                KeyCode::Esc => None,
-                KeyCode::Enter => {
-                    self.apply_filter(*form);
-                    None
-                }
-                KeyCode::Up | KeyCode::BackTab => {
-                    form.selected = form.selected.saturating_sub(1);
-                    form.error = None;
-                    Some(Popup::Filter(form))
-                }
-                KeyCode::Down | KeyCode::Tab => {
-                    form.selected = (form.selected + 1).min(FILTER_FIELDS.len() - 1);
-                    form.error = None;
-                    Some(Popup::Filter(form))
-                }
-                KeyCode::Char(' ') if FilterForm::is_toggle(form.selected) => {
-                    form.toggle(form.selected);
-                    Some(Popup::Filter(form))
-                }
-                KeyCode::Backspace => {
-                    if let Some(text) = form.text_mut(form.selected) {
-                        text.pop();
-                    }
-                    form.error = None;
-                    Some(Popup::Filter(form))
-                }
-                KeyCode::Char(c)
-                    if !key.modifiers.contains(KeyModifiers::CONTROL)
-                        && !FilterForm::is_toggle(form.selected) =>
-                {
-                    if let Some(text) = form.text_mut(form.selected) {
-                        text.push(c);
-                    }
-                    form.error = None;
-                    Some(Popup::Filter(form))
-                }
-                _ => Some(Popup::Filter(form)),
-            },
-            Popup::SaveView { mut name } => match key.code {
-                KeyCode::Esc => None,
-                KeyCode::Enter => {
-                    let name = name.trim().to_string();
-                    if name.is_empty() {
-                        self.set_error("A view name is required");
-                        Some(Popup::SaveView { name })
-                    } else if self.store.find_by_name(&name).ok().flatten().is_some() {
-                        Some(Popup::ConfirmOverwrite { name })
-                    } else {
-                        self.save_view(&name);
-                        None
-                    }
-                }
-                KeyCode::Backspace => {
-                    name.pop();
-                    Some(Popup::SaveView { name })
-                }
-                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    name.push(c);
-                    Some(Popup::SaveView { name })
-                }
-                _ => Some(Popup::SaveView { name }),
-            },
+                columns,
+            } => self.sort_popup_key(key, selected, direction, original, columns),
+            Popup::Filter(form) => self.filter_popup_key(key, form),
+            Popup::SaveView { name } => self.save_view_popup_key(key, name),
             Popup::ConfirmOverwrite { name } => match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                     self.save_view(&name);
@@ -669,238 +407,52 @@ impl App {
                 }
                 _ => Some(Popup::ConfirmResetSettings { path }),
             },
-            Popup::RefreshInterval {
-                mut value,
-                mut error,
-            } => match key.code {
-                KeyCode::Esc => {
-                    self.set_status("Refresh interval unchanged");
-                    None
-                }
-                KeyCode::Enter => match parse_refresh_interval(&value) {
-                    Ok(secs) => {
-                        self.set_refresh_interval(secs);
-                        None
-                    }
-                    Err(msg) => {
-                        error = Some(msg);
-                        Some(Popup::RefreshInterval { value, error })
-                    }
-                },
-                KeyCode::Char('W') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    match parse_refresh_interval(&value) {
-                        Ok(secs) => {
-                            self.set_refresh_interval(secs);
-                            self.save_settings();
-                            None
-                        }
-                        Err(msg) => {
-                            error = Some(msg);
-                            Some(Popup::RefreshInterval { value, error })
-                        }
-                    }
-                }
-                KeyCode::Backspace => {
-                    value.pop();
-                    error = None;
-                    Some(Popup::RefreshInterval { value, error })
-                }
-                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    value.clear();
-                    error = None;
-                    Some(Popup::RefreshInterval { value, error })
-                }
-                KeyCode::Char(c)
-                    if c.is_ascii_digit() && !key.modifiers.contains(KeyModifiers::CONTROL) =>
-                {
-                    value.push(c);
-                    error = None;
-                    Some(Popup::RefreshInterval { value, error })
-                }
-                _ => Some(Popup::RefreshInterval { value, error }),
-            },
-            Popup::Path { action, mut value } => match key.code {
-                KeyCode::Esc => None,
-                KeyCode::Enter => {
-                    let path = value.trim().to_string();
-                    if path.is_empty() {
-                        self.set_error("A file path is required");
-                        return Some(Popup::Path { action, value });
-                    }
-                    match action {
-                        PathAction::Import => self.import_views(&path),
-                        PathAction::ExportSelected => {
-                            if let Some(view) = self.views.get(self.v_selected).cloned() {
-                                self.export_views(&path, &[view]);
-                            } else {
-                                self.set_status("No saved view selected to export");
-                            }
-                        }
-                        PathAction::ExportAll => {
-                            let views = self.views.clone();
-                            self.export_views(&path, &views);
-                        }
-                    }
-                    None
-                }
-                KeyCode::Backspace => {
-                    value.pop();
-                    Some(Popup::Path { action, value })
-                }
-                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    value.push(c);
-                    Some(Popup::Path { action, value })
-                }
-                _ => Some(Popup::Path { action, value }),
-            },
+            Popup::RefreshInterval { value, error } => {
+                self.refresh_interval_popup_key(key, value, error)
+            }
+            Popup::Path { action, value } => self.path_popup_key(key, action, value),
             Popup::Detail {
                 doc,
-                mut scroll,
+                scroll,
                 plan_query,
-            } => {
-                // Esc/Enter/q in the EXPLAIN popup goes back to the query
-                // detail. Closing the detail itself discards the plan cache.
-                if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
-                    if let Some(back) = self.detail_back.take() {
-                        if let Some(cache) = self.explain_cache.as_mut() {
-                            cache.plan_scroll = scroll;
-                        }
-                        self.popup = Some(*back);
-                        return None;
-                    }
-                    self.explain_cache = None;
-                    self.pending.explain = None;
-                    return None;
-                }
+            } => self.detail_popup_key(key, doc, scroll, plan_query),
+        }
+    }
 
-                if matches!(key.code, KeyCode::Char('x'))
-                    && !key.modifiers.contains(KeyModifiers::CONTROL)
-                {
-                    if self.detail_back.is_some() {
-                        self.set_status("Already showing the cached EXPLAIN plan; Esc goes back");
-                        return Some(Popup::Detail {
-                            doc,
-                            scroll,
-                            plan_query,
-                        });
-                    }
-                    if let Some(row) = plan_query.as_deref().cloned() {
-                        let original = Popup::Detail {
-                            doc,
-                            scroll,
-                            plan_query,
-                        };
-                        self.open_plan_from_detail(original, row);
-                        return None;
-                    }
-                    self.set_status("EXPLAIN is only available for query details");
-                }
-                // Do not cap against logical lines: long plan lines wrap, and
-                // the renderer clamps the offset to the wrapped height.
-                match key.code {
-                    KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => None,
-                    KeyCode::Char('y') => {
-                        let label = if plan_query.is_some() {
-                            "query"
-                        } else if self.detail_back.is_some() {
-                            "plan text"
-                        } else {
-                            "detail text"
-                        };
-                        let text = plan_query
-                            .as_deref()
-                            .map(|row| row.query.clone())
-                            .unwrap_or_else(|| doc.text());
-                        self.copy_text(&text, label);
-                        Some(Popup::Detail {
-                            doc,
-                            scroll,
-                            plan_query,
-                        })
-                    }
-                    KeyCode::Char('Y') => {
-                        let label = if self.detail_back.is_some() {
-                            "plan text"
-                        } else {
-                            "detail text"
-                        };
-                        self.copy_text(&doc.text(), label);
-                        Some(Popup::Detail {
-                            doc,
-                            scroll,
-                            plan_query,
-                        })
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        scroll = scroll.saturating_add(1);
-                        Some(Popup::Detail {
-                            doc,
-                            scroll,
-                            plan_query,
-                        })
-                    }
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        scroll = scroll.saturating_sub(1);
-                        Some(Popup::Detail {
-                            doc,
-                            scroll,
-                            plan_query,
-                        })
-                    }
-                    KeyCode::PageDown | KeyCode::Char(' ') => {
-                        scroll = scroll.saturating_add(15);
-                        Some(Popup::Detail {
-                            doc,
-                            scroll,
-                            plan_query,
-                        })
-                    }
-                    KeyCode::PageUp => {
-                        scroll = scroll.saturating_sub(15);
-                        Some(Popup::Detail {
-                            doc,
-                            scroll,
-                            plan_query,
-                        })
-                    }
-                    KeyCode::Home | KeyCode::Char('g') => Some(Popup::Detail {
-                        doc,
-                        scroll: 0,
-                        plan_query,
-                    }),
-                    KeyCode::End | KeyCode::Char('G') => Some(Popup::Detail {
-                        doc,
-                        scroll: u16::MAX,
-                        plan_query,
-                    }),
-                    // Settings shortcuts stay available while inspecting a
-                    // detail or plan.
-                    KeyCode::Char('A') => {
-                        self.toggle_auto_refresh();
-                        Some(Popup::Detail {
-                            doc,
-                            scroll,
-                            plan_query,
-                        })
-                    }
-                    KeyCode::Char('W') => {
-                        if self.save_settings() {
-                            Some(Popup::Detail {
-                                doc,
-                                scroll,
-                                plan_query,
-                            })
-                        } else {
-                            None
-                        }
-                    }
-                    _ => Some(Popup::Detail {
-                        doc,
-                        scroll,
-                        plan_query,
-                    }),
+    /// Keys in the help popup.
+    pub(super) fn help_popup_key(&mut self, key: KeyEvent, mut scroll: u16) -> Option<Popup> {
+        match key.code {
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('?') => None,
+            KeyCode::Down | KeyCode::Char('j') => {
+                scroll = scroll.saturating_add(1);
+                Some(Popup::Help { scroll })
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                scroll = scroll.saturating_sub(1);
+                Some(Popup::Help { scroll })
+            }
+            KeyCode::PageDown | KeyCode::Char(' ') => {
+                scroll = scroll.saturating_add(15);
+                Some(Popup::Help { scroll })
+            }
+            KeyCode::PageUp => {
+                scroll = scroll.saturating_sub(15);
+                Some(Popup::Help { scroll })
+            }
+            KeyCode::Home | KeyCode::Char('g') => Some(Popup::Help { scroll: 0 }),
+            // Settings shortcuts stay available in read-only popups.
+            KeyCode::Char('A') => {
+                self.toggle_auto_refresh();
+                Some(Popup::Help { scroll })
+            }
+            KeyCode::Char('W') => {
+                if self.save_settings() {
+                    Some(Popup::Help { scroll })
+                } else {
+                    None
                 }
             }
+            _ => Some(Popup::Help { scroll }),
         }
     }
 }

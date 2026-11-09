@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::config::{self};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -80,6 +81,62 @@ impl App {
                 path.display()
             )),
             Err(e) => self.error_popup("Could not reset settings", &e),
+        }
+    }
+
+    /// Keys in the refresh-interval popup.
+    pub(super) fn refresh_interval_popup_key(
+        &mut self,
+        key: KeyEvent,
+        mut value: String,
+        mut error: Option<String>,
+    ) -> Option<Popup> {
+        match key.code {
+            KeyCode::Esc => {
+                self.set_status("Refresh interval unchanged");
+                None
+            }
+            KeyCode::Enter => match parse_refresh_interval(&value) {
+                Ok(secs) => {
+                    self.set_refresh_interval(secs);
+                    None
+                }
+                Err(msg) => {
+                    error = Some(msg);
+                    Some(Popup::RefreshInterval { value, error })
+                }
+            },
+            KeyCode::Char('W') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                match parse_refresh_interval(&value) {
+                    Ok(secs) => {
+                        self.set_refresh_interval(secs);
+                        self.save_settings();
+                        None
+                    }
+                    Err(msg) => {
+                        error = Some(msg);
+                        Some(Popup::RefreshInterval { value, error })
+                    }
+                }
+            }
+            KeyCode::Backspace => {
+                value.pop();
+                error = None;
+                Some(Popup::RefreshInterval { value, error })
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                value.clear();
+                error = None;
+                Some(Popup::RefreshInterval { value, error })
+            }
+            KeyCode::Char(c)
+                if c.is_ascii_digit() && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                value.push(c);
+                error = None;
+                Some(Popup::RefreshInterval { value, error })
+            }
+            _ => Some(Popup::RefreshInterval { value, error }),
         }
     }
 }

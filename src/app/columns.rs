@@ -2,6 +2,7 @@
 //! display weights, labels, and the sort popup.
 
 use super::*;
+use crossterm::event::{KeyCode, KeyEvent};
 use db_tools_core::model::{
     SortColumn, SortSpec, hideable_columns, normalize_hidden, normalize_sticky, scroll_columns_for,
     sort_columns_for,
@@ -313,6 +314,185 @@ impl App {
             self.q_selected = 0;
             self.recompute();
             self.set_status(format!("Sort reverted to {}", self.sort.summary()));
+        }
+    }
+
+    /// Keys in the sort popup.
+    pub(super) fn sort_popup_key(
+        &mut self,
+        key: KeyEvent,
+        mut selected: usize,
+        mut direction: Option<bool>,
+        original: SortSpec,
+        mut columns: Vec<SortColumn>,
+    ) -> Option<Popup> {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.restore_sort(original);
+                None
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                selected = selected.saturating_sub(1);
+                // Moving the highlight only picks the row to pin or hide;
+                // the column chosen with `d` stays the sort column.
+                direction = None;
+                Some(Popup::Sort {
+                    selected,
+                    direction,
+                    original,
+                    columns,
+                })
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                selected = (selected + 1).min(columns.len().saturating_sub(1));
+                direction = None;
+                Some(Popup::Sort {
+                    selected,
+                    direction,
+                    original,
+                    columns,
+                })
+            }
+            KeyCode::Enter => {
+                self.apply_sort_column(columns[selected], direction, true);
+                None
+            }
+            KeyCode::Char(' ') => {
+                let column = columns[selected];
+                self.toggle_sticky(column);
+                columns = self.sort_popup_columns();
+                selected = columns
+                    .iter()
+                    .position(|candidate| *candidate == column)
+                    .unwrap_or(selected);
+                Some(Popup::Sort {
+                    selected,
+                    direction,
+                    original,
+                    columns,
+                })
+            }
+            KeyCode::Char('h') => {
+                self.toggle_hide(columns[selected]);
+                Some(Popup::Sort {
+                    selected,
+                    direction,
+                    original,
+                    columns,
+                })
+            }
+            KeyCode::Char(digit @ '0'..='9') => {
+                let column = columns[selected];
+                self.set_column_weight(column, digit.to_digit(10).unwrap_or(0) as i32);
+                columns = self.sort_popup_columns();
+                selected = columns
+                    .iter()
+                    .position(|candidate| *candidate == column)
+                    .unwrap_or(selected);
+                Some(Popup::Sort {
+                    selected,
+                    direction,
+                    original,
+                    columns,
+                })
+            }
+            KeyCode::Char('+') | KeyCode::Char('=') => {
+                let column = columns[selected];
+                self.adjust_column_weight(column, 1);
+                columns = self.sort_popup_columns();
+                selected = columns
+                    .iter()
+                    .position(|candidate| *candidate == column)
+                    .unwrap_or(selected);
+                Some(Popup::Sort {
+                    selected,
+                    direction,
+                    original,
+                    columns,
+                })
+            }
+            KeyCode::Char('-') | KeyCode::Char('_') => {
+                let column = columns[selected];
+                self.adjust_column_weight(column, -1);
+                columns = self.sort_popup_columns();
+                selected = columns
+                    .iter()
+                    .position(|candidate| *candidate == column)
+                    .unwrap_or(selected);
+                Some(Popup::Sort {
+                    selected,
+                    direction,
+                    original,
+                    columns,
+                })
+            }
+            KeyCode::Char('H') => {
+                self.toggle_all_hidden();
+                Some(Popup::Sort {
+                    selected,
+                    direction,
+                    original,
+                    columns,
+                })
+            }
+            KeyCode::Char('A') => {
+                self.toggle_auto_refresh();
+                Some(Popup::Sort {
+                    selected,
+                    direction,
+                    original,
+                    columns,
+                })
+            }
+            KeyCode::Char('L') => {
+                self.toggle_column_labels();
+                Some(Popup::Sort {
+                    selected,
+                    direction,
+                    original,
+                    columns,
+                })
+            }
+            KeyCode::Char('W') => {
+                // Apply the highlighted column and pending direction first
+                // so "save" cannot lose a pending sort choice, then persist
+                // everything at once. Saving does not flip the active
+                // column's direction when no pending direction was chosen.
+                self.apply_sort_column(columns[selected], direction, false);
+                self.save_settings();
+                None
+            }
+            KeyCode::Char('d') => {
+                let col = columns[selected];
+                let current = direction.unwrap_or_else(|| {
+                    if col == self.sort.column {
+                        self.sort.desc
+                    } else {
+                        default_sort_desc(col)
+                    }
+                });
+                direction = Some(!current);
+                // Live preview: reorder the table behind the popup so the
+                // direction change is visible before Enter/W commits it.
+                self.apply_sort_column(col, direction, true);
+                columns = self.sort_popup_columns();
+                selected = columns
+                    .iter()
+                    .position(|candidate| *candidate == col)
+                    .unwrap_or(selected);
+                Some(Popup::Sort {
+                    selected,
+                    direction,
+                    original,
+                    columns,
+                })
+            }
+            _ => Some(Popup::Sort {
+                selected,
+                direction,
+                original,
+                columns,
+            }),
         }
     }
 }

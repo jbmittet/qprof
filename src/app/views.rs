@@ -3,6 +3,7 @@
 use super::*;
 use crate::store::{export_to_file, import_from_file, import_views, make_view};
 use crate::tab::Tab;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use db_tools_core::model::{FilterSet, Metrics, SavedView, SortSpec};
 
 #[derive(Debug, Clone)]
@@ -322,6 +323,124 @@ impl App {
                 ));
             }
             Err(e) => self.error_popup("Import failed", &e),
+        }
+    }
+
+    /// Keys in the filter form.
+    pub(super) fn filter_popup_key(
+        &mut self,
+        key: KeyEvent,
+        mut form: Box<FilterForm>,
+    ) -> Option<Popup> {
+        match key.code {
+            KeyCode::Esc => None,
+            KeyCode::Enter => {
+                self.apply_filter(*form);
+                None
+            }
+            KeyCode::Up | KeyCode::BackTab => {
+                form.selected = form.selected.saturating_sub(1);
+                form.error = None;
+                Some(Popup::Filter(form))
+            }
+            KeyCode::Down | KeyCode::Tab => {
+                form.selected = (form.selected + 1).min(FILTER_FIELDS.len() - 1);
+                form.error = None;
+                Some(Popup::Filter(form))
+            }
+            KeyCode::Char(' ') if FilterForm::is_toggle(form.selected) => {
+                form.toggle(form.selected);
+                Some(Popup::Filter(form))
+            }
+            KeyCode::Backspace => {
+                if let Some(text) = form.text_mut(form.selected) {
+                    text.pop();
+                }
+                form.error = None;
+                Some(Popup::Filter(form))
+            }
+            KeyCode::Char(c)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !FilterForm::is_toggle(form.selected) =>
+            {
+                if let Some(text) = form.text_mut(form.selected) {
+                    text.push(c);
+                }
+                form.error = None;
+                Some(Popup::Filter(form))
+            }
+            _ => Some(Popup::Filter(form)),
+        }
+    }
+
+    /// Keys while naming a saved view.
+    pub(super) fn save_view_popup_key(&mut self, key: KeyEvent, mut name: String) -> Option<Popup> {
+        match key.code {
+            KeyCode::Esc => None,
+            KeyCode::Enter => {
+                let name = name.trim().to_string();
+                if name.is_empty() {
+                    self.set_error("A view name is required");
+                    Some(Popup::SaveView { name })
+                } else if self.store.find_by_name(&name).ok().flatten().is_some() {
+                    Some(Popup::ConfirmOverwrite { name })
+                } else {
+                    self.save_view(&name);
+                    None
+                }
+            }
+            KeyCode::Backspace => {
+                name.pop();
+                Some(Popup::SaveView { name })
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                name.push(c);
+                Some(Popup::SaveView { name })
+            }
+            _ => Some(Popup::SaveView { name }),
+        }
+    }
+
+    /// Keys while typing an export/import path.
+    pub(super) fn path_popup_key(
+        &mut self,
+        key: KeyEvent,
+        action: PathAction,
+        mut value: String,
+    ) -> Option<Popup> {
+        match key.code {
+            KeyCode::Esc => None,
+            KeyCode::Enter => {
+                let path = value.trim().to_string();
+                if path.is_empty() {
+                    self.set_error("A file path is required");
+                    return Some(Popup::Path { action, value });
+                }
+                match action {
+                    PathAction::Import => self.import_views(&path),
+                    PathAction::ExportSelected => {
+                        if let Some(view) = self.views.get(self.v_selected).cloned() {
+                            self.export_views(&path, &[view]);
+                        } else {
+                            self.set_status("No saved view selected to export");
+                        }
+                    }
+                    PathAction::ExportAll => {
+                        let views = self.views.clone();
+                        self.export_views(&path, &views);
+                    }
+                }
+                None
+            }
+            KeyCode::Backspace => {
+                value.pop();
+                Some(Popup::Path { action, value })
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                value.push(c);
+                Some(Popup::Path { action, value })
+            }
+            _ => Some(Popup::Path { action, value }),
         }
     }
 }
