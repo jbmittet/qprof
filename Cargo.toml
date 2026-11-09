@@ -14,6 +14,12 @@ chrono = { version = "0.4", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+# `cargo run` stays debuggable for workspace crates, but dependencies (ratatui,
+# crossterm, the drivers) are optimized: without this, scrolling in a dev build
+# used ~4-5x more CPU (e.g. 33% vs 7% on a 250x70 terminal).
+[profile.dev.package."*"]
+opt-level = 3
+
 [package]
 name = "db_tools"
 version.workspace = true
