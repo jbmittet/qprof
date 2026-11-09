@@ -21,15 +21,13 @@ descending = true
 # Column names in the table header and sort popup:
 # "full" = readable names, "compact" = abbreviated names that fit more columns.
 column_labels = "full"
-# Columns pinned left of the sliding column window. Query is always pinned.
-# One of: total_time, mean_time, max_time, calls, rows_examined, rows_returned,
-#         no_index_used, blocks_touched, cache_hit, user, schema, tables,
-#         query, last_seen, calls_per_sec, time_per_sec.
-#         Pins an engine cannot populate are ignored.
+# Columns pinned left of the sliding column window, in order. Same names as
+# sort_by except query, which is always the first column. Pins an engine cannot
+# populate are ignored.
 sticky_columns = ["calls", "total_time"]
-# Columns omitted from the table entirely. Same names as sort_by. Pinned
-# columns and the active sort column cannot be hidden. While any column is
-# hidden the table shows a red warning.
+# Columns omitted from the table entirely. Same names as sort_by except query,
+# which cannot be hidden. Pinned columns and the active sort column cannot be
+# hidden either. While any column is hidden the table shows a red warning.
 hidden_columns = []
 # Display-order weights. Higher moves a column further left; 0/missing keeps
 # its default position; negative moves it right. The sort column always stays
@@ -40,7 +38,8 @@ hidden_columns = []
 # schema = -5
 
 [fetch]
-# Maximum number of aggregates fetched per refresh.
+# Maximum number of aggregates fetched per refresh (at least 1). The top rows by
+# total time are fetched; filtering and sorting happen over them.
 max_rows = 5000
 
 [store]

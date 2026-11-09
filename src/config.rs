@@ -13,66 +13,10 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_CONFIG_FILE: &str = "db_tools.toml";
 pub const DEFAULT_REFRESH_SECS: u64 = 10;
 
-/// Template written by “flush settings”. Kept in code so resetting always
-/// restores the built-in defaults, even after the live file has been edited.
-pub const DEFAULT_CONFIG_TEMPLATE: &str = r#"# db_tools settings.
-#
-# Precedence: command-line flags > this file > built-in defaults.
-# The file is project-local and contains no connection credentials.
-# Connection URLs stay in --url / DATABASE_URL.
-
-[refresh]
-# Whether auto-refresh starts enabled.
-enabled = true
-# Seconds between refreshes. Must be at least 1; --refresh-secs 0 disables
-# auto-refresh for one run while keeping this interval for the A toggle.
-seconds = 10
-
-[queries]
-# Initial sort for the Queries view.
-# One of: total_time, mean_time, max_time, calls, rows_examined, rows_returned,
-#         no_index_used, blocks_touched, cache_hit, user, schema, tables,
-#         query, last_seen, calls_per_sec, time_per_sec
-sort_by = "total_time"
-descending = true
-# Column names in the table header and sort popup:
-# "full" = readable names, "compact" = abbreviated names that fit more columns.
-column_labels = "full"
-# Columns pinned left of the sliding column window. Query is always pinned.
-# One of: total_time, mean_time, max_time, calls, rows_examined, rows_returned,
-#         no_index_used, blocks_touched, cache_hit, user, schema, tables,
-#         query, last_seen, calls_per_sec, time_per_sec.
-#         Pins an engine cannot populate are ignored.
-sticky_columns = ["calls", "total_time"]
-# Columns omitted from the table entirely. Same names as sort_by. Pinned
-# columns and the active sort column cannot be hidden. While any column is
-# hidden the table shows a red warning.
-hidden_columns = []
-# Display-order weights. Higher moves a column further left; 0/missing keeps
-# its default position; negative moves it right. The sort column always stays
-# first, and Query cannot be weighted.
-# [queries.column_weights]
-# total_time = 10
-# calls = 1
-# schema = -5
-
-[fetch]
-# Maximum number of aggregates fetched per refresh.
-max_rows = 5000
-
-[store]
-# SQLite file holding saved views. Relative paths are relative to this file.
-path = "db_tools_views.sqlite3"
-
-[explain]
-# Where the colored query appears in the EXPLAIN popup:
-# "after" = below the execution plan (default), "first" = above the breakdown.
-query_position = "after"
-
-[startup]
-# Tab opened at startup: queries, sessions or views.
-tab = "queries"
-"#;
+/// Template written by “flush settings”: the shipped sample, embedded at build
+/// time so resetting always restores the built-in defaults, even after the
+/// live file has been edited.
+pub const DEFAULT_CONFIG_TEMPLATE: &str = include_str!("../db_tools.toml.sample");
 
 /// Settings file schema. Missing sections/keys fall back to these defaults.
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -622,16 +566,14 @@ mod tests {
     }
 
     #[test]
-    fn shipped_sample_is_valid_and_matches_the_default_template() {
-        let text = include_str!("../db_tools.toml.sample");
-        assert_eq!(text, DEFAULT_CONFIG_TEMPLATE);
-
-        let config: Config = toml::from_str(text).unwrap();
+    fn shipped_sample_is_valid_and_holds_the_defaults() {
+        let config: Config = toml::from_str(DEFAULT_CONFIG_TEMPLATE).unwrap();
         config.validate().unwrap();
         assert!(config.refresh.enabled);
         assert_eq!(config.refresh.seconds, DEFAULT_REFRESH_SECS);
         assert_eq!(config.queries.sort_by, SortColumn::TotalTime);
         assert!(config.queries.descending);
+        assert_eq!(config.queries.column_labels, ColumnLabels::default());
         assert_eq!(
             config.queries.sticky_columns,
             vec![SortColumn::Calls, SortColumn::TotalTime]
@@ -642,6 +584,47 @@ mod tests {
         assert_eq!(config.store.path, PathBuf::from(store::DEFAULT_STORE_FILE));
         assert_eq!(config.startup.tab, Tab::Queries);
         assert_eq!(config.explain.query_position, ExplainQueryPosition::After);
+    }
+
+    /// Every setting the code reads must be documented in the shipped sample,
+    /// either set or as a commented-out example, so a new key cannot be added
+    /// without telling users about it.
+    #[test]
+    fn shipped_sample_documents_every_setting() {
+        // Fill optional maps so every key is serialized.
+        let mut config = Config::default();
+        config.queries.column_weights.insert(SortColumn::Calls, 1);
+        let all: toml::Table = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+
+        let documented: Vec<&str> = DEFAULT_CONFIG_TEMPLATE
+            .lines()
+            .map(|line| line.trim_start_matches('#').trim())
+            .collect();
+        let mentions_key = |section: &str, key: &str| {
+            documented.iter().any(|line| {
+                line.starts_with(&format!("{key} =")) || *line == format!("[{section}.{key}]")
+            })
+        };
+        let mut missing = Vec::new();
+        for (section, keys) in &all {
+            if !documented.contains(&format!("[{section}]").as_str()) {
+                missing.push(format!("[{section}]"));
+            }
+            for key in keys
+                .as_table()
+                .expect("top-level entries are sections")
+                .keys()
+            {
+                if !mentions_key(section, key) {
+                    missing.push(format!("{section}.{key}"));
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "missing from db_tools.toml.sample: {missing:?}"
+        );
+        assert_eq!(all.len(), 6, "sections checked");
     }
 
     #[test]
