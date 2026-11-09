@@ -80,8 +80,9 @@ The tool only issues read-only statements (`SELECT`/catalog queries and plain
 changes configuration, or uses `EXPLAIN ANALYZE`/`ANALYZE`.
 
 **Time window:** `Calls` and `Total` are cumulative counters, not values for the
-refresh interval. See [What is measured](#what-is-measured) for the exact
-per-engine window and how to reset it.
+refresh interval. `Calls/s` and `Time/s` show recent activity instead, computed
+from the last two refreshes. See [What is measured](#what-is-measured) for the
+exact per-engine window and how rates are computed.
 
 ## Build and run
 
@@ -98,6 +99,8 @@ cargo build --release
 ./target/release/db_tools --demo
 ```
 
+The demo’s counters grow while it runs (some statements idle, one recently
+slowed down), so `Calls/s` and `Time/s` show activity from the second refresh.
 The demo’s normal plans contain several cost-bearing nodes (scans, joins,
 sorts, aggregates and limits), so the estimated-cost breakdown has multiple
 contributors. It also includes an intentionally huge query (second row when
@@ -160,7 +163,8 @@ seconds = 10          # must be > 0 even when enabled = false
 [queries]
 sort_by = "total_time" # total_time, mean_time, max_time, calls, rows_examined,
                        # rows_returned, no_index_used, blocks_touched,
-                       # cache_hit, user, schema, tables, query, last_seen
+                       # cache_hit, user, schema, tables, query, last_seen,
+                       # calls_per_sec, time_per_sec
 descending = true
 # Column names in the table header and sort popup: "full" (default) or
 # "compact" (abbreviated, so more columns fit).
@@ -469,7 +473,7 @@ There is **no fixed time window**. Both are cumulative counters:
   PostgreSQL 14+ exposes `stats_since`, but this tool does not display it.
 - **Mean time** is derived as `Total / Calls` over the same cumulative period.
 - `--refresh-secs` (and the TUI `I` delay) only re-reads the counters; it never
-  resets them and does not compute per-interval deltas.
+  resets them. Recent activity is shown separately as rates (below).
 - `Total` is the sum of execution durations across calls. With concurrent
   executions it can exceed wall-clock elapsed time; summing it across digests is
   not a measure of wall-clock time.
@@ -486,14 +490,38 @@ TRUNCATE TABLE performance_schema.events_statements_summary_by_digest;
 SELECT pg_stat_statements_reset();
 ```
 
-Then observe. A non-destructive snapshot-delta mode is not implemented.
+Then observe. Usually you do not need to: the rate columns below show recent
+activity without touching the server's statistics.
+
+### Recent activity: “Calls/s” and “Time/s”
+
+Each refresh is compared with the previous one, statement by statement, so you
+can see what is busy **now** rather than over the whole cumulative period:
+
+- **Calls/s**: calls since the previous refresh, divided by the elapsed time.
+- **Time/s**: execution time since the previous refresh, divided by the elapsed
+  time. `2.31 s` means the statement kept about 2.3 connections busy on
+  average; `4.00 ms` means it used 0.4% of one connection. Sort by it to find
+  what is loading the server right now.
+
+The divisor is the **real time between the two snapshots**, not the configured
+interval, so rates stay comparable after a manual refresh (`r`), a pause (popup
+open, auto-refresh off) or a change of interval with `I`. The header shows the
+window (`rates over last 10.2 s`) and the query detail shows the statement's
+rates. Statements are matched across refreshes by digest/query id, schema,
+database and user.
+
+A rate shows `—` when it cannot be computed: on the first snapshot (the header
+says `rates after next refresh`), for a statement that just entered the top
+`--max-rows`, and when a counter went down because statistics were reset on the
+server.
 
 ## Queries view layout
 
 The principal table shows a pinned **Query** column followed by a sliding
 window of metric columns:
 
-`Query │ Calls · Total time · Mean time · Rows examined · Schema / database · Table · Rows returned · User · Max time · No index used · Blocks touched · Cache hit % · Last seen`
+`Query │ Calls · Total time · Mean time · Rows examined · Schema / database · Table · Calls/s · Time/s · Rows returned · User · Max time · No index used · Blocks touched · Cache hit % · Last seen`
 
 - Columns are separated by a muted vertical rule with one blank cell on each
   side, and a muted horizontal rule closes the header row. The wider gap makes
@@ -506,7 +534,7 @@ window of metric columns:
   stay qualified, so cross-schema joins remain readable.
 - The window only renders the columns that fit. Press `←` / `→` to slide it;
   **Query** and any pinned columns never move. When something is off-screen the
-  title shows the position (`cols 3-9/11 ◀▶`) and the footer advertises
+  title shows the position (`cols 3-9/13 ◀▶`) and the footer advertises
   `←→ cols`. On a wide terminal everything fits, so those hints disappear and
   the keys have nothing to do.
 - **Sticky columns** are always visible while the rest slides. `Calls` and
@@ -658,7 +686,8 @@ Shift/Option+drag selection remains available. Paste behavior is unchanged.
 
 Available sort columns: `total_time`, `mean_time`, `max_time`, `calls`,
 `rows_examined`, `rows_returned`, `no_index_used`, `blocks_touched`,
-`cache_hit`, `user`, `schema`, `tables`, `query`, `last_seen`. The sort popup
+`cache_hit`, `user`, `schema`, `tables`, `query`, `last_seen`,
+`calls_per_sec`, `time_per_sec`. The sort popup
 offers only the columns the connected engine can populate; use `←` / `→` in the
 table to reach a column that is off-screen.
 
@@ -910,8 +939,9 @@ notes it in the status line. Views never contain credentials.
   sorting happen over that set. The Sessions tab is separately capped at 500
   rows, saved views are not capped, and the demo always returns its fixed
   21-row dataset without applying `--max-rows`.
-- **No delta mode.** Metrics are cumulative; there is no per-interval
-  computation.
+- **Rates need two snapshots.** `Calls/s` and `Time/s` are empty until the
+  second refresh, and they cover only the last interval; there is no longer
+  history of rates.
 - **Heuristic table extraction.** Very dynamic SQL (CTEs, function calls,
   unusual quoting) may not resolve every table for filtering or metadata.
 - **Diagnosis is heuristic.** Counter thresholds and SQL-pattern checks only

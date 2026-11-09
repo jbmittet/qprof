@@ -7,7 +7,7 @@ use crate::config::ExplainQueryPosition;
 use chrono::Local;
 use db_tools_core::attribution::{self, Segment};
 use db_tools_core::diagnose;
-use db_tools_core::fmt::{empty_dash, fmt_bytes, fmt_cost, fmt_int, fmt_ms, fmt_opt};
+use db_tools_core::fmt::{empty_dash, fmt_bytes, fmt_cost, fmt_int, fmt_ms, fmt_opt, fmt_rate};
 use db_tools_core::model::{Metrics, PlanReport, QueryRow, SavedView, SessionRow, TableSchema};
 use std::collections::HashMap;
 
@@ -117,6 +117,15 @@ pub fn query_detail(
         format!("Total time:    {}", fmt_ms(row.total_time_ms)),
         format!("Mean time:     {}", fmt_ms(row.mean_time_ms)),
     ]);
+    lines.push(match row.interval {
+        Some(interval) => format!(
+            "Recent rate:   {} calls/s · {} execution per s (over last {:.1} s)",
+            fmt_rate(interval.calls_per_sec()),
+            fmt_ms(interval.time_per_sec() * 1_000.0),
+            interval.elapsed.as_secs_f64()
+        ),
+        None => "Recent rate:   — (available after the next refresh)".to_string(),
+    });
     if show_pg {
         lines.push(format!(
             "Max time (PG):  {}",
@@ -630,6 +639,7 @@ mod tests {
             cache_hit_pct: Some(90.0),
             first_seen: None,
             last_seen: None,
+            interval: None,
         }
     }
 

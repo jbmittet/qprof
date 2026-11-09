@@ -362,6 +362,7 @@ mod tests {
             cache_hit_pct: None,
             first_seen: None,
             last_seen: None,
+            interval: None,
         }
     }
 

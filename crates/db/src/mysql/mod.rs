@@ -113,6 +113,7 @@ impl MySqlSource {
                 cache_hit_pct: None,
                 first_seen: as_timestamp(&v[10]),
                 last_seen: as_timestamp(&v[11]),
+                interval: None,
             });
         }
         Ok(out)

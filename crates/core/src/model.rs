@@ -1,3 +1,4 @@
+use crate::rates::Interval;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -137,6 +138,9 @@ pub struct QueryRow {
     pub cache_hit_pct: Option<f64>,
     pub first_seen: Option<DateTime<Utc>>,
     pub last_seen: Option<DateTime<Utc>>,
+    /// Growth since the previous refresh; set by `rates::attach_intervals`,
+    /// `None` until two snapshots exist.
+    pub interval: Option<Interval>,
 }
 
 impl QueryRow {
@@ -423,6 +427,10 @@ pub enum SortColumn {
     Tables,
     Query,
     LastSeen,
+    /// Calls per second since the previous refresh.
+    CallsPerSec,
+    /// Execution seconds per second since the previous refresh.
+    TimePerSec,
 }
 
 /// Per-column display weights. Higher values move a column further left;
@@ -439,6 +447,8 @@ pub const COLUMN_ORDER: &[SortColumn] = &[
     SortColumn::RowsExamined,
     SortColumn::Schema,
     SortColumn::Tables,
+    SortColumn::CallsPerSec,
+    SortColumn::TimePerSec,
     SortColumn::RowsReturned,
     SortColumn::User,
     SortColumn::MaxTime,
@@ -465,6 +475,8 @@ impl SortColumn {
             SortColumn::Tables => "Table",
             SortColumn::Query => "Query text",
             SortColumn::LastSeen => "Last seen",
+            SortColumn::CallsPerSec => "Calls/s",
+            SortColumn::TimePerSec => "Time/s",
         }
     }
 
@@ -485,6 +497,8 @@ impl SortColumn {
             SortColumn::Tables => "Table",
             SortColumn::Query => "Query",
             SortColumn::LastSeen => "Last seen",
+            SortColumn::CallsPerSec => "Calls/s",
+            SortColumn::TimePerSec => "Time/s",
         }
     }
 
@@ -507,6 +521,10 @@ impl SortColumn {
             SortColumn::Schema => Some("MySQL: SCHEMA_NAME · PostgreSQL: database name"),
             SortColumn::LastSeen => Some("MySQL: LAST_SEEN · PostgreSQL: n/a"),
             SortColumn::Tables => Some("From query text (same heuristic for both engines)"),
+            SortColumn::CallsPerSec => Some("Since the previous refresh, not cumulative"),
+            SortColumn::TimePerSec => {
+                Some("Execution s per s since the previous refresh (≈ busy connections)")
+            }
             _ => None,
         }
     }
@@ -957,6 +975,16 @@ pub fn sort_rows(rows: &mut [QueryRow], spec: SortSpec) {
             SortColumn::Tables => str_cmp(&a.table_list(), &b.table_list(), desc),
             SortColumn::Query => str_cmp(&a.query, &b.query, desc),
             SortColumn::LastSeen => opt_cmp(a.last_seen, b.last_seen, desc),
+            SortColumn::CallsPerSec => f64_cmp(
+                a.interval.map(|i| i.calls_per_sec()),
+                b.interval.map(|i| i.calls_per_sec()),
+                desc,
+            ),
+            SortColumn::TimePerSec => f64_cmp(
+                a.interval.map(|i| i.time_per_sec()),
+                b.interval.map(|i| i.time_per_sec()),
+                desc,
+            ),
         };
         // Stable secondary ordering so equally-ranked rows keep a sensible
         // order (highest total time first).
@@ -1002,6 +1030,7 @@ mod tests {
             cache_hit_pct: None,
             first_seen: None,
             last_seen: None,
+            interval: None,
         };
         assert!(f.matches(&row));
     }
@@ -1027,6 +1056,7 @@ mod tests {
             cache_hit_pct: None,
             first_seen: None,
             last_seen: None,
+            interval: None,
         };
         assert_eq!(row.table_summary(), "orders +1");
         row.tables = vec!["shop.orders".into(), "other.audit".into()];
@@ -1056,6 +1086,7 @@ mod tests {
             cache_hit_pct: None,
             first_seen: None,
             last_seen: None,
+            interval: None,
         };
         for desc in [true, false] {
             let mut rows = vec![mk(None), mk(Some(5)), mk(Some(9))];
@@ -1097,8 +1128,8 @@ mod tests {
         let mysql = sort_columns_for(Metrics::MYSQL, SortColumn::TotalTime, &[], &weights);
         let postgres = sort_columns_for(Metrics::POSTGRES, SortColumn::TotalTime, &[], &weights);
         let demo = sort_columns_for(Metrics::ALL, SortColumn::TotalTime, &[], &weights);
-        assert_eq!(mysql.len(), 12);
-        assert_eq!(postgres.len(), 11);
+        assert_eq!(mysql.len(), 14);
+        assert_eq!(postgres.len(), 13);
         assert_eq!(demo.len(), COLUMN_ORDER.len() + 1);
         assert_eq!(mysql[0], SortColumn::TotalTime);
         assert_eq!(mysql.last(), Some(&SortColumn::Query));
@@ -1181,6 +1212,8 @@ mod tests {
                 SortColumn::RowsExamined,
                 SortColumn::Schema,
                 SortColumn::Tables,
+                SortColumn::CallsPerSec,
+                SortColumn::TimePerSec,
                 SortColumn::RowsReturned,
                 SortColumn::User,
                 SortColumn::MaxTime,
@@ -1278,6 +1311,8 @@ mod tests {
                 SortColumn::TotalTime,
                 SortColumn::RowsExamined,
                 SortColumn::Tables,
+                SortColumn::CallsPerSec,
+                SortColumn::TimePerSec,
                 SortColumn::RowsReturned,
                 SortColumn::User,
                 SortColumn::MaxTime,

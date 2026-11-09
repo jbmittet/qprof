@@ -15,7 +15,7 @@ seconds = 10
 # Initial sort for the Queries view.
 # One of: total_time, mean_time, max_time, calls, rows_examined, rows_returned,
 #         no_index_used, blocks_touched, cache_hit, user, schema, tables,
-#         query, last_seen
+#         query, last_seen, calls_per_sec, time_per_sec
 sort_by = "total_time"
 descending = true
 # Column names in the table header and sort popup:
@@ -24,7 +24,8 @@ column_labels = "full"
 # Columns pinned left of the sliding column window. Query is always pinned.
 # One of: total_time, mean_time, max_time, calls, rows_examined, rows_returned,
 #         no_index_used, blocks_touched, cache_hit, user, schema, tables,
-#         query, last_seen. Pins an engine cannot populate are ignored.
+#         query, last_seen, calls_per_sec, time_per_sec.
+#         Pins an engine cannot populate are ignored.
 sticky_columns = ["calls", "total_time"]
 # Columns omitted from the table entirely. Same names as sort_by. Pinned
 # columns and the active sort column cannot be hidden. While any column is

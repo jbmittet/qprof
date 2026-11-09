@@ -111,6 +111,7 @@ impl PostgresSource {
                 cache_hit_pct,
                 first_seen: None,
                 last_seen: None,
+                interval: None,
             });
         }
         Ok(out)

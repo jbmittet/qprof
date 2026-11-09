@@ -11,6 +11,7 @@ use db_tools_core::model::{
     SortColumn, SortSpec, SourceProfile, TableSchema, hideable_columns, normalize_hidden,
     normalize_sticky, sanitize_weights, scroll_columns_for, sort_columns_for, sort_rows,
 };
+use db_tools_core::rates;
 use db_tools_db::worker::{DbHandle, DbPayload, DbRequest, DbResponse, RequestId};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -359,6 +360,11 @@ pub struct App {
     /// TOML file written by the TUI save/reset actions.
     pub config_path: PathBuf,
     last_refresh_ms: u128,
+    /// When the current query snapshot arrived.
+    snapshot_at: Option<Instant>,
+    /// Time covered by the rates in the current snapshot (`None` until the
+    /// second snapshot).
+    pub rate_window: Option<Duration>,
 }
 
 /// Numeric/temporal columns default to descending; text columns default to
@@ -444,6 +450,8 @@ impl App {
             explain_query_position: startup.explain_query_position,
             config_path: startup.config_path,
             last_refresh_ms: 0,
+            snapshot_at: None,
+            rate_window: None,
         };
         app.reload_views();
         app.refresh_queries();
@@ -539,8 +547,17 @@ impl App {
         if self.pending.queries == Some(id) {
             self.pending.queries = None;
             match result {
-                Ok(DbPayload::Queries(rows)) => {
+                Ok(DbPayload::Queries(mut rows)) => {
                     let n = rows.len();
+                    // Rates use the real time between snapshots, which differs
+                    // from the configured interval after `r` or a pause.
+                    let now = Instant::now();
+                    if let Some(previous_at) = self.snapshot_at {
+                        let window = now - previous_at;
+                        rates::attach_intervals(&self.rows_all, &mut rows, window);
+                        self.rate_window = Some(window);
+                    }
+                    self.snapshot_at = Some(now);
                     self.rows_all = rows;
                     self.recompute();
                     self.mark_refreshed(elapsed);

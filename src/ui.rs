@@ -2,7 +2,7 @@ use crate::app::{App, FILTER_FIELDS, FilterForm, PathAction, Popup};
 use crate::palette;
 use crate::tab::Tab;
 use chrono::{DateTime, Local, Utc};
-use db_tools_core::fmt::{fmt_compact, fmt_compact_opt, fmt_ms};
+use db_tools_core::fmt::{fmt_compact, fmt_compact_opt, fmt_ms, fmt_rate};
 use db_tools_core::model::{
     ColumnLabels, QueryRow, SortColumn, scroll_columns_for, sticky_columns_for,
 };
@@ -112,7 +112,13 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         format!("auto off ({}s)", app.refresh_secs)
     };
     let count = match app.tab {
-        Tab::Queries => format!("{} / {} rows", app.rows.len(), app.rows_all.len()),
+        Tab::Queries => {
+            let rates = match app.rate_window {
+                Some(window) => format!("rates over last {:.1} s", window.as_secs_f64()),
+                None => "rates after next refresh".to_string(),
+            };
+            format!("{} / {} rows · {rates}", app.rows.len(), app.rows_all.len())
+        }
         Tab::Sessions => format!("{} sessions", app.sessions.len()),
         Tab::Views => format!("{} views", app.views.len()),
     };
@@ -244,6 +250,18 @@ const TABLE_COLUMNS: &[ColumnSpec] = &[
         cell: tables_cell,
     },
     ColumnSpec {
+        column: SortColumn::CallsPerSec,
+        alignment: Alignment::Right,
+        content_width: 7,
+        cell: calls_per_sec_cell,
+    },
+    ColumnSpec {
+        column: SortColumn::TimePerSec,
+        alignment: Alignment::Right,
+        content_width: 8,
+        cell: time_per_sec_cell,
+    },
+    ColumnSpec {
         column: SortColumn::RowsReturned,
         alignment: Alignment::Right,
         content_width: 8,
@@ -344,6 +362,20 @@ fn max_time_cell(r: &QueryRow) -> Cell<'static> {
         r.max_time_ms.map(fmt_ms).unwrap_or_else(|| "—".to_string()),
     ))
     .style(na_style(r.max_time_ms.is_none()))
+}
+
+fn calls_per_sec_cell(r: &QueryRow) -> Cell<'static> {
+    let value = r.interval.map(|i| fmt_rate(i.calls_per_sec()));
+    Cell::from(right(value.clone().unwrap_or_else(|| "—".to_string())))
+        .style(na_style(value.is_none()))
+}
+
+/// Execution time per second of wall time, e.g. `2.31 s` (≈ 2.3 busy
+/// connections) or `4.00 ms`.
+fn time_per_sec_cell(r: &QueryRow) -> Cell<'static> {
+    let value = r.interval.map(|i| fmt_ms(i.time_per_sec() * 1_000.0));
+    Cell::from(right(value.clone().unwrap_or_else(|| "—".to_string())))
+        .style(na_style(value.is_none()))
 }
 
 fn no_index_cell(r: &QueryRow) -> Cell<'static> {
@@ -1743,7 +1775,10 @@ mod tests {
         assert!(screen.contains("Sessions"));
         assert!(screen.contains("Saved views"));
         assert!(screen.contains("Rows examined"));
-        assert!(screen.contains("Rows returned"));
+        assert!(screen.contains("Calls/s"));
+        assert!(screen.contains("Time/s"));
+        // The first snapshot has no rates yet; the header says when they come.
+        assert!(screen.contains("rates after next refresh"));
         // Table column shows the summary ("orders +1"), which stays inside the
         // column width even though the Query cell is clipped by the sliding
         // window.
@@ -1902,7 +1937,7 @@ mod tests {
 
         let full = render(&mut fx, 95, 30);
         assert!(full.contains("Rows examined"));
-        assert!(full.contains("cols 1-2/11 ▶"));
+        assert!(full.contains("cols 1-2/13 ▶"));
 
         fx.app.handle_key(key(KeyCode::Char('L')));
         assert_eq!(fx.app.column_labels, ColumnLabels::Compact);
@@ -1913,7 +1948,7 @@ mod tests {
         assert!(compact.contains("Rows exam"));
         assert!(!compact.contains("Rows examined"));
         // Compact names are narrower, so one more column fits.
-        assert!(compact.contains("cols 1-3/11 ▶"));
+        assert!(compact.contains("cols 1-3/13 ▶"));
 
         fx.app.handle_key(key(KeyCode::Char('W')));
         let saved = config::load(Some(&fx.config_path))
@@ -2944,13 +2979,13 @@ mod tests {
         ] {
             assert!(!narrow.contains(hidden), "95 cols must not show {hidden}");
         }
-        assert!(narrow.contains("cols 1-2/11 ▶"));
+        assert!(narrow.contains("cols 1-2/13 ▶"));
 
         let wide = render(&mut fx, 115, 30);
         for header in ["Schema / database", "Rows examined"] {
             assert!(wide.contains(header), "115 cols must show {header}");
         }
-        assert!(wide.contains("cols 1-3/11 ▶"));
+        assert!(wide.contains("cols 1-3/13 ▶"));
         assert!(!wide.contains("Table"), "Table is still off-screen at 115");
         assert!(
             !wide.contains("Rows returned"),
@@ -2958,7 +2993,7 @@ mod tests {
         );
 
         let wider = render(&mut fx, 160, 30);
-        for header in ["Rows returned", "User", "Max time"] {
+        for header in ["Table", "Calls/s", "Time/s"] {
             assert!(wider.contains(header), "160 cols must show {header}");
         }
         for hidden in [
@@ -2969,7 +3004,7 @@ mod tests {
         ] {
             assert!(!wider.contains(hidden), "160 cols must not show {hidden}");
         }
-        assert!(wider.contains("cols 1-7/11 ▶"));
+        assert!(wider.contains("cols 1-7/13 ▶"));
     }
 
     #[test]
@@ -2981,8 +3016,8 @@ mod tests {
             fx.app.handle_key(key(KeyCode::Right));
         }
         let end = render(&mut fx, 95, 30);
-        assert_eq!(fx.app.q_col_offset, 8, "offset clamps to the last window");
-        assert!(end.contains("cols 9-11/11 ◀"));
+        assert_eq!(fx.app.q_col_offset, 10, "offset clamps to the last window");
+        assert!(end.contains("cols 11-13/13 ◀"));
         assert!(end.contains("←→ cols"));
         for shown in ["Blocks touched", "Cache hit %", "Last seen"] {
             assert!(end.contains(shown), "the right edge must show {shown}");
@@ -2997,14 +3032,14 @@ mod tests {
         }
         let start = render(&mut fx, 95, 30);
         assert_eq!(fx.app.q_col_offset, 0);
-        assert!(start.contains("cols 1-2/11 ▶"));
+        assert!(start.contains("cols 1-2/13 ▶"));
 
         // Widening the terminal makes everything fit, so the offset snaps back.
         for _ in 0..10 {
             fx.app.handle_key(key(KeyCode::Right));
         }
         let _ = render(&mut fx, 95, 30);
-        let resized = render(&mut fx, 230, 30);
+        let resized = render(&mut fx, 260, 30);
         assert_eq!(fx.app.q_col_offset, 0);
         assert!(!resized.contains('◀'));
         assert!(!resized.contains('▶'));
@@ -3022,7 +3057,7 @@ mod tests {
             &[],
             &fx.app.column_weights,
         );
-        assert_eq!(scroll.len(), 11);
+        assert_eq!(scroll.len(), 13);
         let labels = fx.app.column_labels;
         let sort = fx.app.sort.column;
         let offset_at = |width: u16| {
@@ -3034,11 +3069,10 @@ mod tests {
                 sort,
             )
         };
-        assert_eq!(offset_at(95), 8);
-        assert_eq!(offset_at(140), 5);
-        assert_eq!(offset_at(160), 4);
-        assert_eq!(offset_at(200), 2);
-        assert_eq!(offset_at(230), 0);
+        assert_eq!(
+            [95, 140, 160, 200, 230, 260].map(offset_at),
+            [10, 7, 6, 3, 1, 0]
+        );
     }
 
     #[test]
@@ -3098,7 +3132,7 @@ mod tests {
     #[test]
     fn header_alignment_matches_column_values() {
         let mut fx = fixture();
-        let screen = render(&mut fx, 160, 30);
+        let screen = render(&mut fx, 200, 30);
         let header = screen
             .lines()
             .find(|line| {
@@ -3110,15 +3144,18 @@ mod tests {
             .find(|line| line.contains("SELECT o.id"))
             .expect("first data row");
 
+        // Screen columns, not byte offsets: cells such as `—` are multi-byte.
+        let col = |line: &str, needle: &str| line[..line.find(needle).unwrap()].chars().count();
+
         // Numeric columns right-align the header with the value underneath.
-        let header_end = header.find("Calls").unwrap() + "Calls".len();
-        let value_end = row.find("18.4K").unwrap() + "18.4K".len();
+        let header_end = col(header, "Calls") + "Calls".len();
+        let value_end = col(row, "18.4K") + "18.4K".len();
         assert_eq!(header_end, value_end, "Calls header must hug its value");
 
         // Text columns left-align the header with the value underneath.
         assert_eq!(
-            header.find("User").unwrap(),
-            row.find("app_rw").unwrap(),
+            col(header, "User"),
+            col(row, "app_rw"),
             "User header must start where its value starts"
         );
     }
@@ -3203,7 +3240,7 @@ mod tests {
     #[test]
     fn engine_specific_columns_are_hidden() {
         let mut mysql = fixture_engine(SourceProfile::server(Engine::MySql));
-        let table = render(&mut mysql, 200, 30);
+        let table = render(&mut mysql, 240, 30);
         for header in ["Rows examined", "No index used", "Last seen"] {
             assert!(table.contains(header), "MySQL table must show {header}");
         }
@@ -3314,12 +3351,12 @@ mod tests {
         // Mass hide also leaves the sort column visible.
         fx.app.handle_key(key(KeyCode::Char('H')));
         assert!(!fx.app.hidden_columns.contains(&SortColumn::TotalTime));
-        assert_eq!(fx.app.hidden_columns.len(), 11);
+        assert_eq!(fx.app.hidden_columns.len(), 13);
         fx.app.handle_key(key(KeyCode::Esc));
 
         let screen = render(&mut fx, 140, 30);
         assert!(header_has(&screen, "Total"));
-        assert!(screen.contains("⚠ 11 hidden"));
+        assert!(screen.contains("⚠ 13 hidden"));
     }
 
     #[test]
@@ -3538,7 +3575,7 @@ mod tests {
             &fx.app.sticky_columns,
             &fx.app.column_weights,
         );
-        assert_eq!(hideable.len(), 11);
+        assert_eq!(hideable.len(), 13);
         assert!(!hideable.contains(&SortColumn::Calls));
         assert!(!hideable.contains(&SortColumn::TotalTime));
 
@@ -3547,7 +3584,7 @@ mod tests {
         // Nothing hidden: H hides every hideable column.
         fx.app.handle_key(key(KeyCode::Char('H')));
         assert_eq!(fx.app.hidden_columns, hideable);
-        assert!(fx.app.status.contains("Hid all 11"));
+        assert!(fx.app.status.contains("Hid all 13"));
 
         // Everything hideable is hidden: H shows them all again.
         fx.app.handle_key(key(KeyCode::Char('H')));
@@ -3954,5 +3991,57 @@ mod tests {
         fx.view = ViewState::default();
         render(&mut fx, 140, 16);
         assert!(fx.view.q_table.offset() <= offset_at_end);
+    }
+
+    // ------------------------------------------------------------ rates
+
+    #[test]
+    fn rates_appear_after_the_second_refresh() {
+        let mut fx = fixture();
+        assert!(fx.app.rows.iter().all(|row| row.interval.is_none()));
+        assert_eq!(fx.app.rate_window, None);
+
+        // Demo counters grow with wall time; leave a measurable window.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        fx.app.handle_key(key(KeyCode::Char('r')));
+        let window = fx.app.rate_window.expect("second snapshot sets the window");
+        assert!(window >= std::time::Duration::from_millis(300));
+        assert!(fx.app.rows.iter().all(|row| row.interval.is_some()));
+        assert!(
+            fx.app
+                .rows
+                .iter()
+                .any(|row| row.interval.unwrap().calls_per_sec() > 0.0)
+        );
+
+        let screen = render(&mut fx, 200, 30);
+        assert!(
+            screen.contains("rates over last"),
+            "header shows the window"
+        );
+
+        // Sorting by Time/s puts the busiest statement first.
+        fx.app.sort = SortSpec {
+            column: SortColumn::TimePerSec,
+            desc: true,
+        };
+        fx.app.recompute();
+        let busiest = |row: &QueryRow| row.interval.unwrap().time_per_sec();
+        assert!(
+            fx.app
+                .rows
+                .windows(2)
+                .all(|w| busiest(&w[0]) >= busiest(&w[1]))
+        );
+
+        fx.app.handle_key(key(KeyCode::Enter));
+        let Some(Popup::Detail { doc, .. }) = &fx.app.popup else {
+            panic!("query detail expected");
+        };
+        assert!(
+            doc.plain_lines()
+                .iter()
+                .any(|line| line.starts_with("Recent rate:") && line.contains("calls/s"))
+        );
     }
 }

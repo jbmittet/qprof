@@ -91,6 +91,21 @@ pub fn fmt_ms(ms: f64) -> String {
     }
 }
 
+/// Events per second, compact: `0`, `0.42`, `12.3`, `450`, `1.2K`.
+pub fn fmt_rate(per_sec: f64) -> String {
+    if !per_sec.is_finite() || per_sec <= 0.0 {
+        "0".into()
+    } else if per_sec >= 1_000.0 {
+        fmt_compact(per_sec.round() as u64)
+    } else if per_sec >= 100.0 {
+        format!("{per_sec:.0}")
+    } else if per_sec >= 10.0 {
+        format!("{per_sec:.1}")
+    } else {
+        format!("{per_sec:.2}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,5 +124,10 @@ mod tests {
         assert_eq!(fmt_bytes(2_048), "2.0 KB");
         assert_eq!(fmt_bytes(5 * 1024 * 1024), "5.0 MB");
         assert_eq!(fmt_bytes(1_500 * 1024 * 1024 * 1024), "1.46 TB");
+        assert_eq!(fmt_rate(0.0), "0");
+        assert_eq!(fmt_rate(0.4249), "0.42");
+        assert_eq!(fmt_rate(12.34), "12.3");
+        assert_eq!(fmt_rate(450.4), "450");
+        assert_eq!(fmt_rate(18_422.0), "18.4K");
     }
 }

@@ -13,16 +13,46 @@ use serde_json::{Value, json};
 /// Synthetic source used by `--demo` (and by the tests) so the TUI can be
 /// exercised without a live database. It deliberately mixes MySQL-only and
 /// PostgreSQL-only metrics to show how unavailable values are rendered.
-#[derive(Default)]
 pub struct DemoSource {
     tick: u64,
+    /// Counters grow with wall time since this instant, so rates (which use
+    /// the real time between refreshes) are stable whatever the interval.
+    started: std::time::Instant,
 }
 
 impl DemoSource {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            tick: 0,
+            started: std::time::Instant::now(),
+        }
     }
 }
+
+impl Default for DemoSource {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Current activity per demo statement, cycled by index: (calls per second,
+/// slowdown of each new call relative to its historical mean). The mix
+/// includes idle statements and one that got slower "just now", so sorting
+/// by Time/s differs visibly from sorting by Total time.
+const DEMO_ACTIVITY: &[(f64, f64)] = &[
+    (4.0, 1.0),
+    (0.0, 1.0),
+    (25.0, 1.0),
+    (0.5, 1.0),
+    (60.0, 1.0),
+    (8.0, 6.0),
+    (0.0, 1.0),
+    (1.5, 1.0),
+];
+
+/// Upper bound on any demo statement's current load (execution s per s), so
+/// growth does not reshuffle the Total time order within a typical session.
+const MAX_DEMO_LOAD: f64 = 0.25;
 
 struct DemoStat {
     query: &'static str,
@@ -305,12 +335,18 @@ impl QuerySource for DemoSource {
     fn fetch_queries(&mut self) -> Result<Vec<QueryRow>> {
         self.tick = self.tick.wrapping_add(1);
         let now = Utc::now();
+        let running_secs = self.started.elapsed().as_secs_f64();
         let mut rows: Vec<QueryRow> = DEMO_QUERIES
             .iter()
             .enumerate()
             .map(|(i, q)| {
-                let jitter = 1.0 + (self.tick as f64 * 0.013) * ((i % 5) as f64 - 2.0) * 0.01;
-                let total = q.total_ms * jitter;
+                let (per_sec, slowdown) = DEMO_ACTIVITY[i % DEMO_ACTIVITY.len()];
+                let historical_mean = q.total_ms / q.calls.max(1) as f64;
+                let call_secs = historical_mean * slowdown / 1_000.0;
+                let per_sec = per_sec.min(MAX_DEMO_LOAD / call_secs.max(f64::EPSILON));
+                let new_calls = (per_sec * running_secs) as u64;
+                let calls = q.calls + new_calls;
+                let total = q.total_ms + new_calls as f64 * historical_mean * slowdown;
                 QueryRow {
                     digest: q.digest.to_string(),
                     query: q.query.to_string(),
@@ -326,9 +362,9 @@ impl QuerySource for DemoSource {
                     },
                     user: Some(q.user.to_string()),
                     tables: extract_tables(q.query),
-                    calls: q.calls,
+                    calls,
                     total_time_ms: total,
-                    mean_time_ms: total / q.calls.max(1) as f64,
+                    mean_time_ms: total / calls.max(1) as f64,
                     max_time_ms: q.max_ms,
                     rows_examined: q.rows_examined,
                     rows_sent: q.rows_sent,
@@ -348,6 +384,7 @@ impl QuerySource for DemoSource {
                     },
                     first_seen: Some(now - Duration::days(7)),
                     last_seen: Some(now - Duration::seconds((i as i64) * 37)),
+                    interval: None,
                 }
             })
             .collect();
@@ -917,6 +954,7 @@ fn long_demo_row(now: chrono::DateTime<Utc>, tick: u64) -> QueryRow {
         cache_hit_pct: Some(96.5),
         first_seen: Some(now - Duration::days(30)),
         last_seen: Some(now - Duration::seconds(12)),
+        interval: None,
     }
 }
 
@@ -1738,5 +1776,19 @@ mod tests {
             "plain equality predicates must not produce a function warning: {:?}",
             report.warnings
         );
+    }
+
+    #[test]
+    fn demo_counters_never_decrease_and_some_grow() {
+        let mut source = DemoSource::new();
+        let first = source.fetch_queries().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let second = source.fetch_queries().unwrap();
+        assert_eq!(first.len(), second.len());
+        for (a, b) in first.iter().zip(&second) {
+            assert_eq!(a.digest, b.digest);
+            assert!(b.calls >= a.calls && b.total_time_ms >= a.total_time_ms);
+        }
+        assert!(second.iter().zip(&first).any(|(b, a)| b.calls > a.calls));
     }
 }
