@@ -8,7 +8,7 @@ use chrono::Local;
 use db_tools_core::attribution::{self, Segment};
 use db_tools_core::diagnose;
 use db_tools_core::fmt::{empty_dash, fmt_bytes, fmt_cost, fmt_int, fmt_ms, fmt_opt};
-use db_tools_core::model::{Engine, PlanReport, QueryRow, SavedView, SessionRow, TableSchema};
+use db_tools_core::model::{Metrics, PlanReport, QueryRow, SavedView, SessionRow, TableSchema};
 use std::collections::HashMap;
 
 /// A titled, scrollable text document. Each line is a sequence of segments;
@@ -71,23 +71,23 @@ pub fn query_detail(
     row: &QueryRow,
     schemas: &[TableSchema],
     schema_note: Option<&str>,
-    engine: Engine,
+    metrics: Metrics,
 ) -> Doc {
     // Engine-specific sections: MySQL-only lines when connected to MySQL,
     // PostgreSQL-only lines when connected to PostgreSQL, both for demo data.
-    let show_mysql = !matches!(engine, Engine::Postgres);
-    let show_pg = !matches!(engine, Engine::MySql);
+    let show_mysql = metrics.mysql();
+    let show_pg = metrics.postgres();
 
-    let schema_line = match engine {
-        Engine::Postgres => format!(
+    let schema_line = match (show_mysql, show_pg) {
+        (false, _) => format!(
             "Database:      {}",
             row.database
                 .clone()
                 .or_else(|| row.schema.clone())
                 .unwrap_or_else(|| "—".into())
         ),
-        Engine::MySql => format!("Schema:        {}", row.display_schema()),
-        Engine::Demo => format!("Schema/DB:     {}", row.display_schema()),
+        (true, false) => format!("Schema:        {}", row.display_schema()),
+        (true, true) => format!("Schema/DB:     {}", row.display_schema()),
     };
     let mut lines = vec![
         format!("Digest:        {}", empty_dash(&row.digest)),
@@ -165,7 +165,7 @@ pub fn query_detail(
         ));
     }
 
-    let findings = diagnose::diagnose(row, engine);
+    let findings = diagnose::diagnose(row, metrics);
     lines.push(String::new());
     lines.push("Diagnosis (cumulative counters + SQL heuristics):".to_string());
     if findings.is_empty() {
@@ -646,9 +646,9 @@ mod tests {
         row: &QueryRow,
         schemas: &[TableSchema],
         schema_note: Option<&str>,
-        engine: Engine,
+        metrics: Metrics,
     ) -> (String, Vec<String>) {
-        let doc = query_detail(row, schemas, schema_note, engine);
+        let doc = query_detail(row, schemas, schema_note, metrics);
         (doc.title.clone(), doc.plain_lines())
     }
 
@@ -780,7 +780,7 @@ mod tests {
     fn detail_metrics_follow_the_connected_engine() {
         let row = metric_row();
 
-        let (_, mysql) = query_detail_lines(&row, &[], None, Engine::MySql);
+        let (_, mysql) = query_detail_lines(&row, &[], None, Metrics::MYSQL);
         assert!(has(&mysql, "Schema:"));
         assert!(has(&mysql, "Rows examined (MySQL):"));
         assert!(has(&mysql, "No index used (MySQL):"));
@@ -793,7 +793,7 @@ mod tests {
         assert!(!has(&mysql, "Blocks touched"));
         assert!(!has(&mysql, "Cache hit"));
 
-        let (_, pg) = query_detail_lines(&row, &[], None, Engine::Postgres);
+        let (_, pg) = query_detail_lines(&row, &[], None, Metrics::POSTGRES);
         assert!(has(&pg, "Database:"));
         assert!(has(&pg, "User:"));
         assert!(has(&pg, "Max time (PG):"));
@@ -806,7 +806,7 @@ mod tests {
         assert!(!has(&pg, "First seen"));
         assert!(!has(&pg, "Last seen"));
 
-        let (_, demo) = query_detail_lines(&row, &[], None, Engine::Demo);
+        let (_, demo) = query_detail_lines(&row, &[], None, Metrics::ALL);
         assert!(has(&demo, "Rows examined (MySQL):"));
         assert!(has(&demo, "Max time (PG):"));
         assert!(has(&demo, "User:"));

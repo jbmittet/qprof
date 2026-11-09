@@ -4,7 +4,7 @@
 //! text / already-fetched counters, so it is fully unit-testable.
 
 use crate::fmt::{fmt_int, fmt_ms};
-use crate::model::{Engine, QueryRow};
+use crate::model::{Metrics, QueryRow};
 use crate::sql::{
     FUNCTION_NAMES, code_mask, contains_word, first_keyword, function_wraps_column,
     operator_outside_strings, read_word, word_spans,
@@ -14,9 +14,9 @@ use std::collections::HashSet;
 const MAX_FINDINGS: usize = 12;
 
 /// Human-readable diagnosis lines for the detail popup.
-pub fn diagnose(row: &QueryRow, engine: Engine) -> Vec<String> {
-    let mut findings = counter_findings(row, engine);
-    findings.extend(sql_findings(&row.query, engine));
+pub fn diagnose(row: &QueryRow, metrics: Metrics) -> Vec<String> {
+    let mut findings = counter_findings(row, metrics);
+    findings.extend(sql_findings(&row.query));
 
     let mut seen = HashSet::new();
     findings.retain(|f| seen.insert(f.clone()));
@@ -30,14 +30,15 @@ pub fn diagnose(row: &QueryRow, engine: Engine) -> Vec<String> {
 
 // -------------------------------------------------------------------- counters
 
-pub fn counter_findings(row: &QueryRow, engine: Engine) -> Vec<String> {
+/// Findings from the counters the source reports (`metrics`).
+pub fn counter_findings(row: &QueryRow, metrics: Metrics) -> Vec<String> {
     let mut out = Vec::new();
     if row.calls == 0 {
         return out;
     }
     let calls = row.calls as f64;
-    let mysql = matches!(engine, Engine::MySql | Engine::Demo);
-    let pg = matches!(engine, Engine::Postgres | Engine::Demo);
+    let mysql = metrics.mysql();
+    let pg = metrics.postgres();
 
     if mysql {
         if let Some(no_index) = row.no_index_used
@@ -145,7 +146,7 @@ pub fn counter_findings(row: &QueryRow, engine: Engine) -> Vec<String> {
 
 // ------------------------------------------------------------------ SQL patterns
 
-pub fn sql_findings(sql: &str, _engine: Engine) -> Vec<String> {
+pub fn sql_findings(sql: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut functions: Vec<String> = Vec::new();
     let mut leading_wildcard = false;
@@ -368,7 +369,6 @@ mod tests {
     fn detects_function_and_or_in_predicates() {
         let findings = sql_findings(
             "SELECT * FROM orders WHERE DATE(created_at) = '2026-01-01' OR status = ?",
-            Engine::MySql,
         );
         assert!(findings.iter().any(|f| f.contains("DATE()")));
         assert!(findings.iter().any(|f| f.contains("OR")));
@@ -377,48 +377,42 @@ mod tests {
 
     #[test]
     fn ignores_functions_in_select_list_and_literals() {
-        let findings = sql_findings("SELECT LOWER(name) FROM users WHERE id = ?", Engine::MySql);
+        let findings = sql_findings("SELECT LOWER(name) FROM users WHERE id = ?");
         assert!(!findings.iter().any(|f| f.contains("LOWER")));
 
-        let findings = sql_findings(
-            "SELECT * FROM users WHERE LOWER('X') = ? AND created_at > NOW()",
-            Engine::MySql,
-        );
+        let findings =
+            sql_findings("SELECT * FROM users WHERE LOWER('X') = ? AND created_at > NOW()");
         assert!(!findings.iter().any(|f| f.contains("LOWER")));
     }
 
     #[test]
     fn plain_equality_predicates_have_no_function_finding() {
-        let findings = sql_findings(
-            "SELECT * FROM payments.charges WHERE customer_id = ? AND created_at > ?",
-            Engine::MySql,
-        );
+        let findings =
+            sql_findings("SELECT * FROM payments.charges WHERE customer_id = ? AND created_at > ?");
         assert!(!findings.iter().any(|f| f.contains("function")));
     }
 
     #[test]
     fn detects_extract_on_column() {
-        let findings = sql_findings(
-            "SELECT 1 FROM events WHERE EXTRACT(YEAR FROM occurred_at) = 2026",
-            Engine::Postgres,
-        );
+        let findings =
+            sql_findings("SELECT 1 FROM events WHERE EXTRACT(YEAR FROM occurred_at) = 2026");
         assert!(findings.iter().any(|f| f.contains("EXTRACT()")));
     }
 
     #[test]
     fn leading_wildcard_and_params() {
         assert!(
-            sql_findings("SELECT id FROM t WHERE name LIKE '%bob'", Engine::MySql)
+            sql_findings("SELECT id FROM t WHERE name LIKE '%bob'")
                 .iter()
                 .any(|f| f.contains("leading-wildcard"))
         );
         assert!(
-            !sql_findings("SELECT id FROM t WHERE name LIKE 'bob%'", Engine::MySql)
+            !sql_findings("SELECT id FROM t WHERE name LIKE 'bob%'")
                 .iter()
                 .any(|f| f.contains("leading-wildcard"))
         );
         assert!(
-            !sql_findings("SELECT id FROM t WHERE name LIKE ?", Engine::MySql)
+            !sql_findings("SELECT id FROM t WHERE name LIKE ?")
                 .iter()
                 .any(|f| f.contains("leading-wildcard"))
         );
@@ -426,10 +420,7 @@ mod tests {
 
     #[test]
     fn keywords_in_strings_are_ignored() {
-        let findings = sql_findings(
-            "SELECT id FROM t WHERE note = 'OR LOWER(x)' AND id = 1",
-            Engine::MySql,
-        );
+        let findings = sql_findings("SELECT id FROM t WHERE note = 'OR LOWER(x)' AND id = 1");
         assert!(!findings.iter().any(|f| f.contains("OR")));
         assert!(!findings.iter().any(|f| f.contains("LOWER")));
     }
@@ -441,14 +432,14 @@ mod tests {
         r.rows_examined = Some(5_000_000);
         r.rows_sent = Some(100);
         r.tmp_disk_tables = Some(5);
-        let mysql = counter_findings(&r, Engine::MySql);
+        let mysql = counter_findings(&r, Metrics::MYSQL);
         assert!(mysql.iter().any(|f| f.contains("no index")));
         assert!(mysql.iter().any(|f| f.contains("rows examined")));
-        assert!(counter_findings(&r, Engine::Postgres).is_empty());
+        assert!(counter_findings(&r, Metrics::POSTGRES).is_empty());
 
         r.cache_hit_pct = Some(80.0);
         r.blocks_touched = Some(2_000_000);
-        let pg = counter_findings(&r, Engine::Postgres);
+        let pg = counter_findings(&r, Metrics::POSTGRES);
         assert!(pg.iter().any(|f| f.contains("cache hit")));
         assert!(pg.iter().any(|f| f.contains("blocks")));
     }

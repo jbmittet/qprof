@@ -3,15 +3,13 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-/// Which database produced a set of metrics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// A database server's SQL dialect and catalogs. Which counters are
+/// available is a separate question, answered by [`Metrics`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Engine {
-    #[serde(alias = "mysql")]
     MySql,
-    #[serde(alias = "postgres", alias = "postgresql")]
     Postgres,
-    Demo,
 }
 
 impl Engine {
@@ -19,7 +17,6 @@ impl Engine {
         match self {
             Engine::MySql => "MySQL",
             Engine::Postgres => "PostgreSQL",
-            Engine::Demo => "Demo",
         }
     }
 
@@ -27,7 +24,6 @@ impl Engine {
         match self {
             Engine::MySql => "mysql",
             Engine::Postgres => "postgres",
-            Engine::Demo => "demo",
         }
     }
 
@@ -35,9 +31,83 @@ impl Engine {
         match s.to_ascii_lowercase().as_str() {
             "mysql" | "mariadb" => Some(Engine::MySql),
             "postgres" | "postgresql" | "pg" => Some(Engine::Postgres),
-            "demo" => Some(Engine::Demo),
             _ => None,
         }
+    }
+}
+
+impl<'de> Deserialize<'de> for Engine {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let id = String::deserialize(deserializer)?;
+        Engine::from_id(&id)
+            .ok_or_else(|| serde::de::Error::custom(format!("unknown engine {id:?}")))
+    }
+}
+
+/// The families of per-statement counters a source reports. MySQL and
+/// PostgreSQL expose different counters; the synthetic demo reports both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Metrics {
+    mysql: bool,
+    postgres: bool,
+}
+
+impl Metrics {
+    pub const MYSQL: Metrics = Metrics {
+        mysql: true,
+        postgres: false,
+    };
+    pub const POSTGRES: Metrics = Metrics {
+        mysql: false,
+        postgres: true,
+    };
+    pub const ALL: Metrics = Metrics {
+        mysql: true,
+        postgres: true,
+    };
+
+    pub fn of(engine: Engine) -> Metrics {
+        match engine {
+            Engine::MySql => Metrics::MYSQL,
+            Engine::Postgres => Metrics::POSTGRES,
+        }
+    }
+
+    /// MySQL `performance_schema` counters (rows examined, no-index use, …).
+    pub fn mysql(self) -> bool {
+        self.mysql
+    }
+
+    /// PostgreSQL `pg_stat_statements` counters (blocks, cache hits, …).
+    pub fn postgres(self) -> bool {
+        self.postgres
+    }
+}
+
+/// What the TUI is connected to: a real server's dialect, if any, and the
+/// counters its source reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceProfile {
+    /// `None` for the synthetic demo dataset, which has no SQL dialect.
+    pub engine: Option<Engine>,
+    pub metrics: Metrics,
+}
+
+impl SourceProfile {
+    pub const DEMO: SourceProfile = SourceProfile {
+        engine: None,
+        metrics: Metrics::ALL,
+    };
+
+    pub fn server(engine: Engine) -> SourceProfile {
+        SourceProfile {
+            engine: Some(engine),
+            metrics: Metrics::of(engine),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        self.engine.map_or("Demo", Engine::label)
     }
 }
 
@@ -445,14 +515,14 @@ impl SortColumn {
     /// Columns with no source are hidden from the table window and the sort
     /// popup instead of showing an always-empty column. `User` and `MaxTime`
     /// stay available on MySQL (they render `—`), matching the previous UI.
-    pub fn available_for(self, engine: Engine) -> bool {
-        match engine {
-            Engine::MySql => !matches!(self, SortColumn::BlocksTouched | SortColumn::CacheHit),
-            Engine::Postgres => !matches!(
-                self,
-                SortColumn::RowsExamined | SortColumn::NoIndexUsed | SortColumn::LastSeen
-            ),
-            Engine::Demo => true,
+    /// Whether a source reporting `metrics` can populate this column.
+    pub fn available_for(self, metrics: Metrics) -> bool {
+        match self {
+            SortColumn::BlocksTouched | SortColumn::CacheHit => metrics.postgres(),
+            SortColumn::RowsExamined | SortColumn::NoIndexUsed | SortColumn::LastSeen => {
+                metrics.mysql()
+            }
+            _ => true,
         }
     }
 }
@@ -497,13 +567,13 @@ pub fn sanitize_weights(weights: &ColumnWeights) -> ColumnWeights {
 /// it is the sort column): it is always the leading table column and cannot be
 /// moved or weighted.
 pub fn sort_columns_for(
-    engine: Engine,
+    metrics: Metrics,
     sort: SortColumn,
     sticky: &[SortColumn],
     weights: &ColumnWeights,
 ) -> Vec<SortColumn> {
     let mut columns = Vec::with_capacity(COLUMN_ORDER.len() + 1);
-    if sort.available_for(engine) {
+    if sort.available_for(metrics) {
         columns.push(sort);
     }
     let sticky = sanitize_sticky(sticky, weights);
@@ -511,10 +581,10 @@ pub fn sort_columns_for(
         sticky
             .iter()
             .copied()
-            .filter(|column| *column != sort && column.available_for(engine)),
+            .filter(|column| *column != sort && column.available_for(metrics)),
     );
     columns.extend(ordered_columns(weights).into_iter().filter(|column| {
-        *column != sort && !sticky.contains(column) && column.available_for(engine)
+        *column != sort && !sticky.contains(column) && column.available_for(metrics)
     }));
     if sort != SortColumn::Query {
         columns.push(SortColumn::Query);
@@ -533,13 +603,13 @@ pub fn sanitize_sticky(sticky: &[SortColumn], weights: &ColumnWeights) -> Vec<So
 /// Sticky columns that are also meaningful for the connected engine. Pins for
 /// the other engine stay in the settings file but are ignored for this session.
 pub fn normalize_sticky(
-    engine: Engine,
+    metrics: Metrics,
     sticky: &[SortColumn],
     weights: &ColumnWeights,
 ) -> Vec<SortColumn> {
     sanitize_sticky(sticky, weights)
         .into_iter()
-        .filter(|column| column.available_for(engine))
+        .filter(|column| column.available_for(metrics))
         .collect()
 }
 
@@ -550,11 +620,11 @@ pub fn sanitize_hidden(hidden: &[SortColumn], weights: &ColumnWeights) -> Vec<So
 
 /// Hidden columns that the connected engine could otherwise populate.
 pub fn normalize_hidden(
-    engine: Engine,
+    metrics: Metrics,
     hidden: &[SortColumn],
     weights: &ColumnWeights,
 ) -> Vec<SortColumn> {
-    normalize_sticky(engine, hidden, weights)
+    normalize_sticky(metrics, hidden, weights)
 }
 
 /// Columns pinned after `Query`, with the active sort column first. The sort
@@ -562,13 +632,13 @@ pub fn normalize_hidden(
 /// follow in weighted order. Sorting by `Query` needs no extra pin (Query is
 /// already the leading column).
 pub fn sticky_columns_for(
-    engine: Engine,
+    metrics: Metrics,
     sort: SortColumn,
     sticky: &[SortColumn],
     weights: &ColumnWeights,
 ) -> Vec<SortColumn> {
-    let mut sticky = normalize_sticky(engine, sticky, weights);
-    if sort == SortColumn::Query || !sort.available_for(engine) {
+    let mut sticky = normalize_sticky(metrics, sticky, weights);
+    if sort == SortColumn::Query || !sort.available_for(metrics) {
         return sticky;
     }
     sticky.retain(|column| *column != sort);
@@ -579,28 +649,28 @@ pub fn sticky_columns_for(
 /// Columns that can be hidden: engine-relevant, not pinned and not the active
 /// sort column.
 pub fn hideable_columns(
-    engine: Engine,
+    metrics: Metrics,
     sort: SortColumn,
     sticky: &[SortColumn],
     weights: &ColumnWeights,
 ) -> Vec<SortColumn> {
-    scroll_columns_for(engine, sort, sticky, &[], weights)
+    scroll_columns_for(metrics, sort, sticky, &[], weights)
 }
 
 /// Columns that slide with `←`/`→`: non-Query columns in weighted order minus
 /// pinned, sort and hidden columns.
 pub fn scroll_columns_for(
-    engine: Engine,
+    metrics: Metrics,
     sort: SortColumn,
     sticky: &[SortColumn],
     hidden: &[SortColumn],
     weights: &ColumnWeights,
 ) -> Vec<SortColumn> {
-    let sticky = sticky_columns_for(engine, sort, sticky, weights);
+    let sticky = sticky_columns_for(metrics, sort, sticky, weights);
     ordered_columns(weights)
         .into_iter()
         .filter(|column| {
-            column.available_for(engine) && !sticky.contains(column) && !hidden.contains(column)
+            column.available_for(metrics) && !sticky.contains(column) && !hidden.contains(column)
         })
         .collect()
 }
@@ -806,7 +876,11 @@ pub struct SavedView {
     #[serde(default)]
     pub description: String,
     /// `None` means the view is valid for every engine.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "view_engine"
+    )]
     pub engine: Option<Engine>,
     #[serde(default)]
     pub filters: FilterSet,
@@ -816,6 +890,20 @@ pub struct SavedView {
     pub created_at: String,
     #[serde(default)]
     pub updated_at: String,
+}
+
+/// A saved view's engine. `"demo"` (written by older versions, when the demo
+/// counted as an engine) means "any engine".
+fn view_engine<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Engine>, D::Error> {
+    match Option::<String>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(id) if id.eq_ignore_ascii_case("demo") => Ok(None),
+        Some(id) => Engine::from_id(&id)
+            .map(Some)
+            .ok_or_else(|| serde::de::Error::custom(format!("unknown engine {id:?}"))),
+    }
 }
 
 fn opt_cmp<T: Ord>(a: Option<T>, b: Option<T>, desc: bool) -> Ordering {
@@ -984,31 +1072,31 @@ mod tests {
 
     #[test]
     fn availability_is_engine_specific() {
-        assert!(SortColumn::RowsExamined.available_for(Engine::MySql));
-        assert!(SortColumn::NoIndexUsed.available_for(Engine::MySql));
-        assert!(SortColumn::LastSeen.available_for(Engine::MySql));
-        assert!(SortColumn::User.available_for(Engine::MySql));
-        assert!(SortColumn::MaxTime.available_for(Engine::MySql));
-        assert!(!SortColumn::BlocksTouched.available_for(Engine::MySql));
-        assert!(!SortColumn::CacheHit.available_for(Engine::MySql));
+        assert!(SortColumn::RowsExamined.available_for(Metrics::MYSQL));
+        assert!(SortColumn::NoIndexUsed.available_for(Metrics::MYSQL));
+        assert!(SortColumn::LastSeen.available_for(Metrics::MYSQL));
+        assert!(SortColumn::User.available_for(Metrics::MYSQL));
+        assert!(SortColumn::MaxTime.available_for(Metrics::MYSQL));
+        assert!(!SortColumn::BlocksTouched.available_for(Metrics::MYSQL));
+        assert!(!SortColumn::CacheHit.available_for(Metrics::MYSQL));
 
-        assert!(SortColumn::BlocksTouched.available_for(Engine::Postgres));
-        assert!(SortColumn::CacheHit.available_for(Engine::Postgres));
-        assert!(SortColumn::User.available_for(Engine::Postgres));
-        assert!(!SortColumn::RowsExamined.available_for(Engine::Postgres));
-        assert!(!SortColumn::NoIndexUsed.available_for(Engine::Postgres));
-        assert!(!SortColumn::LastSeen.available_for(Engine::Postgres));
+        assert!(SortColumn::BlocksTouched.available_for(Metrics::POSTGRES));
+        assert!(SortColumn::CacheHit.available_for(Metrics::POSTGRES));
+        assert!(SortColumn::User.available_for(Metrics::POSTGRES));
+        assert!(!SortColumn::RowsExamined.available_for(Metrics::POSTGRES));
+        assert!(!SortColumn::NoIndexUsed.available_for(Metrics::POSTGRES));
+        assert!(!SortColumn::LastSeen.available_for(Metrics::POSTGRES));
 
-        assert!(COLUMN_ORDER.iter().all(|c| c.available_for(Engine::Demo)));
-        assert!(SortColumn::Query.available_for(Engine::Demo));
+        assert!(COLUMN_ORDER.iter().all(|c| c.available_for(Metrics::ALL)));
+        assert!(SortColumn::Query.available_for(Metrics::ALL));
     }
 
     #[test]
     fn sort_columns_put_the_sort_key_first_and_query_last() {
         let weights = ColumnWeights::new();
-        let mysql = sort_columns_for(Engine::MySql, SortColumn::TotalTime, &[], &weights);
-        let postgres = sort_columns_for(Engine::Postgres, SortColumn::TotalTime, &[], &weights);
-        let demo = sort_columns_for(Engine::Demo, SortColumn::TotalTime, &[], &weights);
+        let mysql = sort_columns_for(Metrics::MYSQL, SortColumn::TotalTime, &[], &weights);
+        let postgres = sort_columns_for(Metrics::POSTGRES, SortColumn::TotalTime, &[], &weights);
+        let demo = sort_columns_for(Metrics::ALL, SortColumn::TotalTime, &[], &weights);
         assert_eq!(mysql.len(), 12);
         assert_eq!(postgres.len(), 11);
         assert_eq!(demo.len(), COLUMN_ORDER.len() + 1);
@@ -1021,7 +1109,7 @@ mod tests {
         assert_eq!(demo, expected);
 
         // Sorting by Query moves it to the front instead of the back.
-        let by_query = sort_columns_for(Engine::Demo, SortColumn::Query, &[], &weights);
+        let by_query = sort_columns_for(Metrics::ALL, SortColumn::Query, &[], &weights);
         assert_eq!(by_query.first(), Some(&SortColumn::Query));
         assert_eq!(by_query.len(), COLUMN_ORDER.len() + 1);
     }
@@ -1034,7 +1122,7 @@ mod tests {
             (SortColumn::Tables, 2),
         ]);
         let sticky = [SortColumn::Tables, SortColumn::Calls];
-        let columns = sort_columns_for(Engine::Demo, SortColumn::MeanTime, &sticky, &weights);
+        let columns = sort_columns_for(Metrics::ALL, SortColumn::MeanTime, &sticky, &weights);
 
         assert_eq!(columns[0], SortColumn::MeanTime);
         // Sticky group keeps weighted order: Tables (2) before Calls (1).
@@ -1051,7 +1139,7 @@ mod tests {
         );
 
         // A sticky sort key is not repeated in the sticky group.
-        let by_tables = sort_columns_for(Engine::Demo, SortColumn::Tables, &sticky, &weights);
+        let by_tables = sort_columns_for(Metrics::ALL, SortColumn::Tables, &sticky, &weights);
         assert_eq!(by_tables[0], SortColumn::Tables);
         assert_eq!(by_tables[1], SortColumn::Calls);
     }
@@ -1061,9 +1149,9 @@ mod tests {
         let sticky = [SortColumn::Calls, SortColumn::TotalTime];
         let sort = SortColumn::TotalTime;
         let weights = ColumnWeights::new();
-        let mysql = scroll_columns_for(Engine::MySql, sort, &sticky, &[], &weights);
-        let postgres = scroll_columns_for(Engine::Postgres, sort, &sticky, &[], &weights);
-        let demo = scroll_columns_for(Engine::Demo, sort, &sticky, &[], &weights);
+        let mysql = scroll_columns_for(Metrics::MYSQL, sort, &sticky, &[], &weights);
+        let postgres = scroll_columns_for(Metrics::POSTGRES, sort, &sticky, &[], &weights);
+        let demo = scroll_columns_for(Metrics::ALL, sort, &sticky, &[], &weights);
         assert_eq!(mysql.len(), COLUMN_ORDER.len() - 4);
         assert_eq!(postgres.len(), COLUMN_ORDER.len() - 5);
         assert_eq!(demo.len(), COLUMN_ORDER.len() - 2);
@@ -1077,17 +1165,17 @@ mod tests {
         // Hidden columns leave the window entirely. Pinned columns stay
         // visible even when a config also lists them as hidden.
         let hidden = [SortColumn::LastSeen, SortColumn::Calls];
-        let with_hidden = scroll_columns_for(Engine::Demo, sort, &sticky, &hidden, &weights);
+        let with_hidden = scroll_columns_for(Metrics::ALL, sort, &sticky, &hidden, &weights);
         assert!(!with_hidden.contains(&SortColumn::LastSeen));
         assert!(!with_hidden.contains(&SortColumn::Calls));
         assert_eq!(with_hidden.len(), COLUMN_ORDER.len() - 3);
         assert_eq!(
-            normalize_sticky(Engine::Demo, &sticky, &weights),
+            normalize_sticky(Metrics::ALL, &sticky, &weights),
             vec![SortColumn::Calls, SortColumn::TotalTime]
         );
         // Only unpinned columns can be hidden.
         assert_eq!(
-            hideable_columns(Engine::Demo, sort, &sticky, &weights),
+            hideable_columns(Metrics::ALL, sort, &sticky, &weights),
             vec![
                 SortColumn::MeanTime,
                 SortColumn::RowsExamined,
@@ -1111,13 +1199,13 @@ mod tests {
 
         // Sorting by a column that is already pinned moves it to the front.
         assert_eq!(
-            sticky_columns_for(Engine::Demo, SortColumn::TotalTime, &sticky, &weights),
+            sticky_columns_for(Metrics::ALL, SortColumn::TotalTime, &sticky, &weights),
             vec![SortColumn::TotalTime, SortColumn::Calls]
         );
 
         // Sorting by an unpinned column pins it first without touching config.
         assert_eq!(
-            sticky_columns_for(Engine::Demo, SortColumn::MeanTime, &sticky, &weights),
+            sticky_columns_for(Metrics::ALL, SortColumn::MeanTime, &sticky, &weights),
             vec![
                 SortColumn::MeanTime,
                 SortColumn::Calls,
@@ -1127,16 +1215,16 @@ mod tests {
 
         // Query is already the leading column, so nothing extra is pinned.
         assert_eq!(
-            sticky_columns_for(Engine::Demo, SortColumn::Query, &sticky, &weights),
+            sticky_columns_for(Metrics::ALL, SortColumn::Query, &sticky, &weights),
             vec![SortColumn::Calls, SortColumn::TotalTime]
         );
 
         // The sort column is never hideable and never duplicated in the window.
         assert!(
-            !hideable_columns(Engine::Demo, SortColumn::MeanTime, &sticky, &weights)
+            !hideable_columns(Metrics::ALL, SortColumn::MeanTime, &sticky, &weights)
                 .contains(&SortColumn::MeanTime)
         );
-        let scroll = scroll_columns_for(Engine::Demo, SortColumn::MeanTime, &sticky, &[], &weights);
+        let scroll = scroll_columns_for(Metrics::ALL, SortColumn::MeanTime, &sticky, &[], &weights);
         assert!(!scroll.contains(&SortColumn::MeanTime));
         assert_eq!(scroll.len(), COLUMN_ORDER.len() - 3);
     }
@@ -1151,11 +1239,11 @@ mod tests {
         ];
         let weights = ColumnWeights::new();
         assert_eq!(
-            normalize_sticky(Engine::MySql, &sticky, &weights),
+            normalize_sticky(Metrics::MYSQL, &sticky, &weights),
             vec![SortColumn::Calls]
         );
         assert_eq!(
-            normalize_sticky(Engine::Postgres, &sticky, &weights),
+            normalize_sticky(Metrics::POSTGRES, &sticky, &weights),
             vec![SortColumn::Calls, SortColumn::BlocksTouched]
         );
         // Ordering follows COLUMN_ORDER rather than insertion order.
@@ -1226,17 +1314,48 @@ mod tests {
 
         // Pinned columns follow weights, but the sort column still leads.
         assert_eq!(
-            sticky_columns_for(Engine::Demo, SortColumn::Query, &sticky, &weights),
+            sticky_columns_for(Metrics::ALL, SortColumn::Query, &sticky, &weights),
             vec![SortColumn::TotalTime, SortColumn::Calls]
         );
         assert_eq!(
-            sticky_columns_for(Engine::Demo, SortColumn::Calls, &sticky, &weights),
+            sticky_columns_for(Metrics::ALL, SortColumn::Calls, &sticky, &weights),
             vec![SortColumn::Calls, SortColumn::TotalTime]
         );
 
         // The sliding window starts with the highest-weight unpinned column;
         // weights cannot lift an unpinned column above a pinned one.
-        let scroll = scroll_columns_for(Engine::Demo, SortColumn::Calls, &sticky, &[], &weights);
+        let scroll = scroll_columns_for(Metrics::ALL, SortColumn::Calls, &sticky, &[], &weights);
         assert_eq!(scroll[0], SortColumn::Schema);
+    }
+
+    #[test]
+    fn source_profiles_pair_engines_with_their_metrics() {
+        assert_eq!(SourceProfile::server(Engine::MySql).metrics, Metrics::MYSQL);
+        assert_eq!(
+            SourceProfile::server(Engine::Postgres).label(),
+            "PostgreSQL"
+        );
+        assert_eq!(SourceProfile::DEMO.engine, None);
+        assert_eq!(SourceProfile::DEMO.label(), "Demo");
+        assert!(SortColumn::CacheHit.available_for(SourceProfile::DEMO.metrics));
+        assert!(!SortColumn::CacheHit.available_for(Metrics::MYSQL));
+        assert!(!SortColumn::RowsExamined.available_for(Metrics::POSTGRES));
+        assert_eq!(Engine::from_id("demo"), None);
+    }
+
+    #[test]
+    fn saved_views_tagged_demo_load_as_any_engine() {
+        let view: SavedView = serde_json::from_str(r#"{"name":"v","engine":"demo"}"#).unwrap();
+        assert_eq!(view.engine, None);
+        let view: SavedView =
+            serde_json::from_str(r#"{"name":"v","engine":"postgresql"}"#).unwrap();
+        assert_eq!(view.engine, Some(Engine::Postgres));
+        assert!(serde_json::from_str::<SavedView>(r#"{"name":"v","engine":"oracle"}"#).is_err());
+        let json = serde_json::to_string(&SavedView {
+            engine: Some(Engine::MySql),
+            ..serde_json::from_str(r#"{"name":"v"}"#).unwrap()
+        })
+        .unwrap();
+        assert!(json.contains(r#""engine":"mysql""#), "{json}");
     }
 }

@@ -480,7 +480,9 @@ impl QuerySource for DemoSource {
     }
 
     fn explain_query(&mut self, row: &QueryRow) -> Result<PlanReport> {
-        normalize_for_explain(&row.query, Engine::Demo)?;
+        // The demo has no dialect: accept what either server would plan.
+        normalize_for_explain(&row.query, Engine::MySql)
+            .or_else(|_| normalize_for_explain(&row.query, Engine::Postgres))?;
         if row.query.contains("warehouse.fact_sales") {
             return long_demo_plan(row);
         }

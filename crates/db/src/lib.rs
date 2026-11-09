@@ -46,35 +46,34 @@ pub trait QuerySource: Send {
     fn explain_query(&mut self, row: &QueryRow) -> Result<PlanReport>;
 }
 
-pub fn connect(
-    url: &str,
-    engine_hint: Option<Engine>,
-    max_rows: usize,
-) -> Result<Box<dyn QuerySource>> {
-    let engine = match engine_hint {
-        Some(e) => e,
-        None => detect_engine(url)?,
-    };
+/// Connect to a MySQL or PostgreSQL server. The synthetic demo source is
+/// not a server: build it with [`demo::DemoSource::new`].
+pub fn connect(url: &str, engine: Engine, max_rows: usize) -> Result<Box<dyn QuerySource>> {
     match engine {
         Engine::MySql => Ok(Box::new(mysql::MySqlSource::connect(url, max_rows)?)),
         Engine::Postgres => Ok(Box::new(postgres::PostgresSource::connect(url, max_rows)?)),
-        Engine::Demo => Ok(Box::new(demo::DemoSource::new())),
     }
 }
 
+/// The server engine named by a connection URL's scheme.
 pub fn detect_engine(url: &str) -> Result<Engine> {
     let lower = url.to_ascii_lowercase();
     if lower.starts_with("mysql://") || lower.starts_with("mariadb://") {
         Ok(Engine::MySql)
     } else if lower.starts_with("postgres://") || lower.starts_with("postgresql://") {
         Ok(Engine::Postgres)
-    } else if lower == "demo" || lower.starts_with("demo://") {
-        Ok(Engine::Demo)
     } else {
         bail!(
-            "cannot detect database engine from URL; use mysql://… or postgres://…, or pass --engine"
+            "cannot detect database engine from URL; use mysql://… or postgres://…, \
+             pass --engine, or use --demo"
         )
     }
+}
+
+/// Whether a "URL" asks for the synthetic demo dataset (`demo` or `demo://…`).
+pub fn is_demo_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower == "demo" || lower.starts_with("demo://")
 }
 
 /// Query parameters whose values are secrets (PostgreSQL accepts both).

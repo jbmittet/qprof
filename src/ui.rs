@@ -77,10 +77,10 @@ pub fn draw(f: &mut Frame, app: &App, view: &mut ViewState) -> Clamped {
 }
 
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
-    let engine_color = match app.engine {
-        db_tools_core::model::Engine::MySql => Color::Yellow,
-        db_tools_core::model::Engine::Postgres => Color::Blue,
-        db_tools_core::model::Engine::Demo => Color::Magenta,
+    let engine_color = match app.profile.engine {
+        Some(db_tools_core::model::Engine::MySql) => Color::Yellow,
+        Some(db_tools_core::model::Engine::Postgres) => Color::Blue,
+        None => Color::Magenta,
     };
     let mut tabs = Vec::new();
     for (i, (tab, label)) in [
@@ -130,7 +130,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
             Span::styled(" — query performance", Style::default().fg(MUTED)),
             Span::raw("   "),
             Span::styled(
-                format!(" {} ", app.engine.label()),
+                format!(" {} ", app.profile.label()),
                 Style::default()
                     .fg(Color::Black)
                     .bg(engine_color)
@@ -489,13 +489,13 @@ fn draw_queries(f: &mut Frame, app: &App, state: &mut TableState, area: Rect) ->
     // `d` selects the column and its direction immediately, so the pinned area
     // follows the active sort column.
     let sticky = sticky_columns_for(
-        app.engine,
+        app.profile.metrics,
         sort.column,
         &app.sticky_columns,
         &app.column_weights,
     );
     let scroll = scroll_columns_for(
-        app.engine,
+        app.profile.metrics,
         sort.column,
         &sticky,
         &hidden,
@@ -874,13 +874,13 @@ fn column_window_overflows(app: &App, width: u16) -> bool {
         return false;
     }
     let sticky = sticky_columns_for(
-        app.engine,
+        app.profile.metrics,
         app.sort.column,
         &app.sticky_columns,
         &app.column_weights,
     );
     let scroll = scroll_columns_for(
-        app.engine,
+        app.profile.metrics,
         app.sort.column,
         &sticky,
         &app.hidden_columns,
@@ -1575,7 +1575,8 @@ mod tests {
     use crate::store::Store;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
     use db_tools_core::model::{
-        COLUMN_ORDER, ColumnLabels, ColumnWeights, Engine, SortColumn, SortSpec, hideable_columns,
+        COLUMN_ORDER, ColumnLabels, ColumnWeights, Engine, Metrics, SortColumn, SortSpec,
+        SourceProfile, hideable_columns,
     };
     use db_tools_db::demo::DemoSource;
     use db_tools_db::worker::DbHandle;
@@ -1654,12 +1655,12 @@ mod tests {
     }
 
     fn fixture() -> Fixture {
-        fixture_engine(Engine::Demo)
+        fixture_engine(SourceProfile::DEMO)
     }
 
-    fn fixture_engine(engine: Engine) -> Fixture {
+    fn fixture_engine(profile: SourceProfile) -> Fixture {
         fixture_startup(
-            engine,
+            profile,
             StartupSettings {
                 auto_refresh: false,
                 ..Default::default()
@@ -1667,15 +1668,15 @@ mod tests {
         )
     }
 
-    fn fixture_startup(engine: Engine, startup: StartupSettings) -> Fixture {
+    fn fixture_startup(profile: SourceProfile, startup: StartupSettings) -> Fixture {
         fixture_with(
             DbHandle::inline(Box::new(DemoSource::new())),
-            engine,
+            profile,
             startup,
         )
     }
 
-    fn fixture_with(db: DbHandle, engine: Engine, startup: StartupSettings) -> Fixture {
+    fn fixture_with(db: DbHandle, profile: SourceProfile, startup: StartupSettings) -> Fixture {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let store_path = std::env::temp_dir().join(format!(
@@ -1691,7 +1692,7 @@ mod tests {
         let store = Store::open(&store_path).unwrap();
         let mut startup = startup;
         startup.config_path = config_path.clone();
-        let app = App::new(db, store, engine, "synthetic demo dataset".into(), startup);
+        let app = App::new(db, store, profile, "synthetic demo dataset".into(), startup);
         Fixture {
             app,
             view: ViewState::default(),
@@ -1823,7 +1824,7 @@ mod tests {
     #[test]
     fn sort_popup_d_previews_and_enter_keeps_the_direction() {
         let mut fx = fixture_startup(
-            Engine::Demo,
+            SourceProfile::DEMO,
             StartupSettings {
                 sort: SortSpec {
                     column: SortColumn::MeanTime,
@@ -1866,7 +1867,7 @@ mod tests {
     #[test]
     fn sort_popup_esc_reverts_the_live_preview() {
         let mut fx = fixture_startup(
-            Engine::Demo,
+            SourceProfile::DEMO,
             StartupSettings {
                 sort: SortSpec {
                     column: SortColumn::MeanTime,
@@ -1931,7 +1932,7 @@ mod tests {
     #[test]
     fn sort_popup_w_saves_the_pending_direction_to_toml() {
         let mut fx = fixture_startup(
-            Engine::Demo,
+            SourceProfile::DEMO,
             StartupSettings {
                 sort: SortSpec {
                     column: SortColumn::MeanTime,
@@ -1956,7 +1957,7 @@ mod tests {
     #[test]
     fn sort_popup_w_does_not_flip_the_current_direction_without_d() {
         let mut fx = fixture_startup(
-            Engine::Demo,
+            SourceProfile::DEMO,
             StartupSettings {
                 sort: SortSpec {
                     column: SortColumn::MeanTime,
@@ -2053,7 +2054,7 @@ mod tests {
     #[test]
     fn explain_query_can_be_positioned_first() {
         let mut fx = fixture_startup(
-            Engine::Demo,
+            SourceProfile::DEMO,
             StartupSettings {
                 auto_refresh: false,
                 explain_query_position: crate::config::ExplainQueryPosition::First,
@@ -2430,7 +2431,7 @@ mod tests {
     #[test]
     fn startup_settings_apply_tab_sort_and_refresh() {
         let fx = fixture_startup(
-            Engine::Demo,
+            SourceProfile::DEMO,
             StartupSettings {
                 tab: Tab::Sessions,
                 sort: SortSpec {
@@ -2453,7 +2454,7 @@ mod tests {
     #[test]
     fn tui_can_save_and_reset_settings() {
         let mut fx = fixture_startup(
-            Engine::Demo,
+            SourceProfile::DEMO,
             StartupSettings {
                 tab: Tab::Sessions,
                 sort: SortSpec {
@@ -2519,7 +2520,7 @@ mod tests {
     #[test]
     fn saving_after_several_changes_keeps_all_of_them() {
         let mut fx = fixture_startup(
-            Engine::Demo,
+            SourceProfile::DEMO,
             StartupSettings {
                 auto_refresh: false,
                 refresh_secs: 5,
@@ -2554,7 +2555,7 @@ mod tests {
     #[test]
     fn sort_popup_keeps_global_settings_shortcuts() {
         let mut fx = fixture_startup(
-            Engine::Demo,
+            SourceProfile::DEMO,
             StartupSettings {
                 auto_refresh: false,
                 refresh_secs: 5,
@@ -2586,7 +2587,7 @@ mod tests {
     #[test]
     fn settings_shortcuts_work_in_read_only_popups() {
         let mut fx = fixture_startup(
-            Engine::Demo,
+            SourceProfile::DEMO,
             StartupSettings {
                 auto_refresh: false,
                 refresh_secs: 5,
@@ -2612,7 +2613,7 @@ mod tests {
     #[test]
     fn refresh_interval_can_be_changed_and_saved() {
         let mut fx = fixture_startup(
-            Engine::Demo,
+            SourceProfile::DEMO,
             StartupSettings {
                 auto_refresh: true,
                 refresh_secs: 10,
@@ -2651,7 +2652,7 @@ mod tests {
     #[test]
     fn refresh_interval_rejects_zero_and_empty_values() {
         let mut fx = fixture_startup(
-            Engine::Demo,
+            SourceProfile::DEMO,
             StartupSettings {
                 auto_refresh: false,
                 refresh_secs: 9,
@@ -2692,7 +2693,7 @@ mod tests {
     #[test]
     fn refresh_interval_w_applies_and_saves() {
         let mut fx = fixture_startup(
-            Engine::Demo,
+            SourceProfile::DEMO,
             StartupSettings {
                 auto_refresh: true,
                 refresh_secs: 10,
@@ -2717,7 +2718,7 @@ mod tests {
     #[test]
     fn refresh_interval_does_not_enable_auto_refresh() {
         let mut fx = fixture_startup(
-            Engine::Demo,
+            SourceProfile::DEMO,
             StartupSettings {
                 auto_refresh: false,
                 refresh_secs: 5,
@@ -2774,7 +2775,7 @@ mod tests {
     #[test]
     fn zero_interval_cannot_cause_a_busy_refresh_loop() {
         let mut fx = fixture_startup(
-            Engine::Demo,
+            SourceProfile::DEMO,
             StartupSettings {
                 auto_refresh: true,
                 refresh_secs: 0,
@@ -2794,7 +2795,7 @@ mod tests {
 
     #[test]
     fn detail_hides_foreign_engine_metrics() {
-        let mut mysql = fixture_engine(Engine::MySql);
+        let mut mysql = fixture_engine(SourceProfile::server(Engine::MySql));
         mysql.app.handle_key(key(KeyCode::Enter));
         let screen = render(&mut mysql, 140, 40);
         assert!(screen.contains("Rows examined (MySQL):"));
@@ -2803,7 +2804,7 @@ mod tests {
         assert!(!screen.contains("Max time (PG):"));
         assert!(!screen.contains("User:"));
 
-        let mut pg = fixture_engine(Engine::Postgres);
+        let mut pg = fixture_engine(SourceProfile::server(Engine::Postgres));
         pg.app.handle_key(key(KeyCode::Enter));
         let screen = render(&mut pg, 140, 40);
         assert!(screen.contains("Database:"));
@@ -3015,7 +3016,7 @@ mod tests {
         // Pure geometry checks.
         let sticky = fx.app.sticky_columns.clone();
         let scroll = scroll_columns_for(
-            Engine::Demo,
+            Metrics::ALL,
             fx.app.sort.column,
             &sticky,
             &[],
@@ -3201,7 +3202,7 @@ mod tests {
 
     #[test]
     fn engine_specific_columns_are_hidden() {
-        let mut mysql = fixture_engine(Engine::MySql);
+        let mut mysql = fixture_engine(SourceProfile::server(Engine::MySql));
         let table = render(&mut mysql, 200, 30);
         for header in ["Rows examined", "No index used", "Last seen"] {
             assert!(table.contains(header), "MySQL table must show {header}");
@@ -3217,7 +3218,7 @@ mod tests {
         assert!(!popup.contains("Blocks touched"));
         assert!(!popup.contains("Cache hit %"));
 
-        let mut postgres = fixture_engine(Engine::Postgres);
+        let mut postgres = fixture_engine(SourceProfile::server(Engine::Postgres));
         let table = render(&mut postgres, 200, 30);
         for header in ["Blocks touched", "Cache hit %"] {
             assert!(
@@ -3243,7 +3244,7 @@ mod tests {
     #[test]
     fn unavailable_configured_sort_falls_back() {
         let fx = fixture_startup(
-            Engine::MySql,
+            SourceProfile::server(Engine::MySql),
             StartupSettings {
                 sort: SortSpec {
                     column: SortColumn::BlocksTouched,
@@ -3456,7 +3457,7 @@ mod tests {
     #[test]
     fn hidden_columns_load_from_startup_settings() {
         let mut fx = fixture_startup(
-            Engine::Demo,
+            SourceProfile::DEMO,
             StartupSettings {
                 hidden_columns: vec![SortColumn::MaxTime, SortColumn::LastSeen],
                 ..Default::default()
@@ -3497,7 +3498,7 @@ mod tests {
     #[test]
     fn pinned_columns_ignore_hidden_entries_from_settings() {
         let mut fx = fixture_startup(
-            Engine::Demo,
+            SourceProfile::DEMO,
             StartupSettings {
                 hidden_columns: vec![SortColumn::Calls, SortColumn::MaxTime],
                 ..Default::default()
@@ -3532,7 +3533,7 @@ mod tests {
     fn capital_h_hides_all_and_shows_all() {
         let mut fx = fixture();
         let hideable = hideable_columns(
-            Engine::Demo,
+            Metrics::ALL,
             fx.app.sort.column,
             &fx.app.sticky_columns,
             &fx.app.column_weights,
@@ -3684,7 +3685,7 @@ mod tests {
     #[test]
     fn startup_weights_order_the_table_and_sort_key_wins() {
         let mut fx = fixture_startup(
-            Engine::Demo,
+            SourceProfile::DEMO,
             StartupSettings {
                 sort: SortSpec {
                     column: SortColumn::TotalTime,
@@ -3708,7 +3709,7 @@ mod tests {
     #[test]
     fn pinned_columns_follow_weights() {
         let mut fx = fixture_startup(
-            Engine::Demo,
+            SourceProfile::DEMO,
             StartupSettings {
                 sort: SortSpec {
                     column: SortColumn::Query,
@@ -3728,7 +3729,7 @@ mod tests {
 
     #[test]
     fn weights_are_saved_by_w_even_when_unavailable() {
-        let mut fx = fixture_engine(Engine::MySql);
+        let mut fx = fixture_engine(SourceProfile::server(Engine::MySql));
         // Blocks touched is not available on MySQL, but its weight must survive.
         fx.app.column_weights.insert(SortColumn::BlocksTouched, 7);
         fx.app.handle_key(key(KeyCode::Char('s')));
@@ -3799,7 +3800,7 @@ mod tests {
         };
         fixture_with(
             DbHandle::spawn(Box::new(source)).unwrap(),
-            Engine::Demo,
+            SourceProfile::DEMO,
             StartupSettings {
                 auto_refresh: false,
                 ..Default::default()

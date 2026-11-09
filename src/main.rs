@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use app::App;
 use clap::{Parser, Subcommand};
 use crossterm::event::{self, Event};
-use db_tools_core::model::Engine;
+use db_tools_core::model::{Engine, SourceProfile};
 use db_tools_db as db;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -129,19 +129,17 @@ fn main() -> Result<()> {
         return run_views(&store, cmd);
     }
 
-    let engine_hint = match cli.engine.as_deref() {
-        Some(s) => Some(
-            Engine::from_id(s)
-                .with_context(|| format!("unknown engine {s:?}; use mysql, postgres or demo"))?,
-        ),
-        None => None,
-    };
-
-    let demo_mode = cli.demo || engine_hint == Some(Engine::Demo);
-    let (url, engine, connection_label) = if demo_mode {
+    // `--demo`, `--engine demo` and a `demo` URL select the synthetic dataset,
+    // which is not a server engine.
+    let engine_arg = cli.engine.as_deref();
+    let demo_mode = cli.demo
+        || engine_arg.is_some_and(|e| e.eq_ignore_ascii_case("demo"))
+        || (engine_arg.is_none() && cli.url.as_deref().is_some_and(db::is_demo_url));
+    let (source, profile, connection_label) = if demo_mode {
+        let source: Box<dyn db::QuerySource> = Box::new(db::demo::DemoSource::new());
         (
-            "demo".to_string(),
-            Engine::Demo,
+            source,
+            SourceProfile::DEMO,
             "synthetic demo dataset".to_string(),
         )
     } else {
@@ -149,21 +147,17 @@ fn main() -> Result<()> {
             "a connection URL is required (or pass --demo)\n\
                       Example: db_tools --url postgres://user:pass@host:5432/db",
         )?;
-        let engine = match engine_hint {
-            Some(e) => e,
+        let engine = match engine_arg {
+            Some(s) => Engine::from_id(s)
+                .with_context(|| format!("unknown engine {s:?}; use mysql, postgres or demo"))?,
             None => db::detect_engine(&url)?,
         };
-        let label = if engine == Engine::Demo {
-            "synthetic demo dataset".to_string()
-        } else {
-            db::redact_url(&url)
-        };
-        (url, engine, label)
+        // Connect up front so connection errors abort before the TUI starts.
+        let source = db::connect(&url, engine, settings.max_rows)?;
+        (source, SourceProfile::server(engine), db::redact_url(&url))
     };
 
-    // Connect up front so connection errors abort before the TUI starts; all
-    // later database work runs on the worker thread.
-    let source = db::connect(&url, Some(engine), settings.max_rows)?;
+    // All later database work runs on the worker thread.
     let db = db::worker::DbHandle::spawn(source)?;
     let startup = app::StartupSettings {
         tab: settings.startup_tab,
@@ -178,7 +172,7 @@ fn main() -> Result<()> {
         explain_query_position: settings.explain_query_position,
         config_path,
     };
-    let mut app = App::new(db, store, engine, connection_label, startup);
+    let mut app = App::new(db, store, profile, connection_label, startup);
 
     let mut terminal = ratatui::init();
     // Enable wheel events. The ratatui panic hook restores the screen; wrap it

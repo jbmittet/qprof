@@ -7,9 +7,9 @@ use crate::ui::Clamped;
 use chrono::{DateTime, Local};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use db_tools_core::model::{
-    ColumnLabels, ColumnWeights, Engine, FilterSet, QueryRow, SavedView, SessionRow, SortColumn,
-    SortSpec, TableSchema, hideable_columns, normalize_hidden, normalize_sticky, sanitize_weights,
-    scroll_columns_for, sort_columns_for, sort_rows,
+    ColumnLabels, ColumnWeights, Engine, FilterSet, Metrics, QueryRow, SavedView, SessionRow,
+    SortColumn, SortSpec, SourceProfile, TableSchema, hideable_columns, normalize_hidden,
+    normalize_sticky, sanitize_weights, scroll_columns_for, sort_columns_for, sort_rows,
 };
 use db_tools_db::worker::{DbHandle, DbPayload, DbRequest, DbResponse, RequestId};
 use std::collections::HashMap;
@@ -315,7 +315,8 @@ pub struct App {
     /// whether the detail that asked for them is still the one on screen.
     detail_seq: u64,
     pub store: Store,
-    pub engine: Engine,
+    /// What we are connected to: dialect (if a server) and reported counters.
+    pub profile: SourceProfile,
     pub connection: String,
     pub tab: Tab,
     pub rows_all: Vec<QueryRow>,
@@ -373,7 +374,7 @@ impl App {
     pub fn new(
         db: DbHandle,
         store: Store,
-        engine: Engine,
+        profile: SourceProfile,
         connection: String,
         startup: StartupSettings,
     ) -> Self {
@@ -381,24 +382,26 @@ impl App {
         // populate; sort by the default rather than by a column that is always
         // empty, and tell the user why.
         let unavailable_sort =
-            (!startup.sort.column.available_for(engine)).then_some(startup.sort.column);
+            (!startup.sort.column.available_for(profile.metrics)).then_some(startup.sort.column);
         let sort = if unavailable_sort.is_some() {
             SortSpec::default()
         } else {
             startup.sort
         };
         let column_weights = sanitize_weights(&startup.column_weights);
-        let sticky_columns = normalize_sticky(engine, &startup.sticky_columns, &column_weights);
+        let sticky_columns =
+            normalize_sticky(profile.metrics, &startup.sticky_columns, &column_weights);
         // Pinned columns can never be hidden, even if the file lists both.
-        let hidden_columns = normalize_hidden(engine, &startup.hidden_columns, &column_weights)
-            .into_iter()
-            .filter(|column| !sticky_columns.contains(column) && *column != sort.column)
-            .collect();
+        let hidden_columns =
+            normalize_hidden(profile.metrics, &startup.hidden_columns, &column_weights)
+                .into_iter()
+                .filter(|column| !sticky_columns.contains(column) && *column != sort.column)
+                .collect();
         let deferred_status = unavailable_sort.map(|column| {
             format!(
                 "{} is not available for {}; using {}",
                 column.label(),
-                engine.label(),
+                profile.label(),
                 sort.summary()
             )
         });
@@ -408,7 +411,7 @@ impl App {
             deferred_status,
             detail_seq: 0,
             store,
-            engine,
+            profile,
             connection,
             tab: startup.tab,
             rows_all: Vec::new(),
@@ -672,7 +675,7 @@ impl App {
     /// in `draw_queries`, which knows the terminal area.
     fn move_column_window(&mut self, delta: isize) {
         let columns = scroll_columns_for(
-            self.engine,
+            self.profile.metrics,
             self.sort.column,
             &self.sticky_columns,
             &self.hidden_columns,
@@ -695,11 +698,11 @@ impl App {
             self.set_status("Query is always pinned");
             return;
         }
-        if !col.available_for(self.engine) {
+        if !col.available_for(self.profile.metrics) {
             self.set_status(format!(
                 "{} is not available for {}",
                 col.label(),
-                self.engine.label()
+                self.profile.label()
             ));
             return;
         }
@@ -709,12 +712,15 @@ impl App {
             self.set_status(format!("Unpinned {} — press W to save", col.label()));
         } else {
             self.sticky_columns.push(col);
-            self.sticky_columns =
-                normalize_sticky(self.engine, &self.sticky_columns, &self.column_weights);
+            self.sticky_columns = normalize_sticky(
+                self.profile.metrics,
+                &self.sticky_columns,
+                &self.column_weights,
+            );
             self.set_status(format!("Pinned {} — press W to save", col.label()));
         }
         let len = scroll_columns_for(
-            self.engine,
+            self.profile.metrics,
             self.sort.column,
             &self.sticky_columns,
             &self.hidden_columns,
@@ -745,11 +751,11 @@ impl App {
             ));
             return;
         }
-        if !col.available_for(self.engine) {
+        if !col.available_for(self.profile.metrics) {
             self.set_status(format!(
                 "{} is not available for {}",
                 col.label(),
-                self.engine.label()
+                self.profile.label()
             ));
             return;
         }
@@ -758,12 +764,15 @@ impl App {
             self.set_status(format!("Unhid {} — press W to save", col.label()));
         } else {
             self.hidden_columns.push(col);
-            self.hidden_columns =
-                normalize_hidden(self.engine, &self.hidden_columns, &self.column_weights);
+            self.hidden_columns = normalize_hidden(
+                self.profile.metrics,
+                &self.hidden_columns,
+                &self.column_weights,
+            );
             self.set_status(format!("Hid {} — press W to save", col.label()));
         }
         let len = scroll_columns_for(
-            self.engine,
+            self.profile.metrics,
             self.sort.column,
             &self.sticky_columns,
             &self.hidden_columns,
@@ -777,7 +786,7 @@ impl App {
     /// every one is already hidden.
     fn toggle_all_hidden(&mut self) {
         let hideable = hideable_columns(
-            self.engine,
+            self.profile.metrics,
             self.sort.column,
             &self.sticky_columns,
             &self.column_weights,
@@ -800,7 +809,7 @@ impl App {
             ));
         }
         let len = scroll_columns_for(
-            self.engine,
+            self.profile.metrics,
             self.sort.column,
             &self.sticky_columns,
             &self.hidden_columns,
@@ -876,7 +885,7 @@ impl App {
     /// Keep the sliding-column offset valid after weights change the window.
     fn clamp_column_offset(&mut self) {
         let len = scroll_columns_for(
-            self.engine,
+            self.profile.metrics,
             self.sort.column,
             &self.sticky_columns,
             &self.hidden_columns,
@@ -890,7 +899,7 @@ impl App {
 
     fn sort_popup_columns(&self) -> Vec<SortColumn> {
         sort_columns_for(
-            self.engine,
+            self.profile.metrics,
             self.sort.column,
             &self.sticky_columns,
             &self.column_weights,
@@ -924,10 +933,10 @@ impl App {
                 self.q_selected = 0;
                 self.recompute();
                 let mut note = String::new();
-                if self.engine == Engine::MySql && !self.filter.user.trim().is_empty() {
+                if self.profile.metrics == Metrics::MYSQL && !self.filter.user.trim().is_empty() {
                     note = " — MySQL digest metrics have no user dimension; see the Sessions tab"
                         .to_string();
-                } else if self.engine == Engine::Postgres
+                } else if self.profile.metrics == Metrics::POSTGRES
                     && (self.filter.min_rows_examined.is_some() || self.filter.only_no_index)
                 {
                     note = " — PostgreSQL does not track rows examined or index usage per query"
@@ -953,11 +962,7 @@ impl App {
         let view = make_view(
             name,
             "",
-            if self.engine == Engine::Demo {
-                None
-            } else {
-                Some(self.engine)
-            },
+            self.profile.engine,
             self.filter.clone(),
             self.sort,
         );
@@ -981,7 +986,7 @@ impl App {
         self.filter = view.filters.clone();
         let mut sort = view.sort;
         let mut sort_note = String::new();
-        if !sort.column.available_for(self.engine) {
+        if !sort.column.available_for(self.profile.metrics) {
             sort_note = format!(
                 " ({} not available; using {})",
                 sort.column.label(),
@@ -996,7 +1001,7 @@ impl App {
         self.recompute();
         self.tab = Tab::Queries;
         let engine_note = match view.engine {
-            Some(e) if e != self.engine => {
+            Some(e) if Some(e) != self.profile.engine => {
                 format!(" (saved for {})", e.label())
             }
             _ => String::new(),
@@ -1071,7 +1076,8 @@ impl App {
         let detail: Option<(Doc, Option<Box<QueryRow>>)> = match self.tab {
             Tab::Queries => self.rows.get(self.q_selected).cloned().map(|row| {
                 let (schemas, note) = self.table_schemas_for(&row);
-                let doc = detail::query_detail(&row, &schemas, note.as_deref(), self.engine);
+                let doc =
+                    detail::query_detail(&row, &schemas, note.as_deref(), self.profile.metrics);
                 (doc, Some(Box::new(row)))
             }),
             Tab::Sessions => self
@@ -1396,10 +1402,11 @@ impl App {
     /// the worker; `finish_schemas` refreshes the open detail when they
     /// arrive. Only the first few tables are inspected to bound latency.
     fn table_schemas_for(&mut self, row: &QueryRow) -> (Vec<TableSchema>, Option<String>) {
-        let default_schema = match self.engine {
+        let default_schema = if self.profile.engine == Some(Engine::Postgres) {
             // PostgreSQL resolves unqualified names through search_path.
-            Engine::Postgres => None,
-            _ => row.schema.clone().or_else(|| row.database.clone()),
+            None
+        } else {
+            row.schema.clone().or_else(|| row.database.clone())
         };
         let limited: Vec<String> = row.tables.iter().take(MAX_DETAIL_TABLES).cloned().collect();
         let missing: Vec<String> = limited
@@ -1477,7 +1484,12 @@ impl App {
             .cloned()
             .collect();
         let schemas = self.cached_schemas(&limited, &request.default_schema);
-        let rebuilt = detail::query_detail(&request.row, &schemas, note.as_deref(), self.engine);
+        let rebuilt = detail::query_detail(
+            &request.row,
+            &schemas,
+            note.as_deref(),
+            self.profile.metrics,
+        );
         let target = match self.detail_back.as_deref_mut() {
             Some(back) => Some(back),
             None => self.popup.as_mut(),

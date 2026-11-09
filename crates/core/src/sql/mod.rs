@@ -86,9 +86,6 @@ pub fn normalize_for_explain(sql: &str, engine: Engine) -> Result<String> {
     let allowed: &[&str] = match engine {
         Engine::MySql => &["SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "REPLACE"],
         Engine::Postgres => &["SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "MERGE"],
-        Engine::Demo => &[
-            "SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "REPLACE", "MERGE",
-        ],
     };
     if !allowed.contains(&keyword.as_str()) {
         bail!(
