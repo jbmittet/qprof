@@ -4,8 +4,8 @@
 use super::*;
 use crossterm::event::{KeyCode, KeyEvent};
 use db_tools_core::model::{
-    SortColumn, SortSpec, hideable_columns, normalize_hidden, normalize_sticky, scroll_columns_for,
-    sort_columns_for,
+    ColumnLabels, ColumnWeights, Metrics, SortColumn, SortSpec, hideable_columns, normalize_hidden,
+    normalize_sticky, sanitize_weights, scroll_columns_for, sort_columns_for,
 };
 
 /// Numeric/temporal columns default to descending; text columns default to
@@ -17,238 +17,283 @@ pub(super) fn default_sort_desc(column: SortColumn) -> bool {
     )
 }
 
-impl App {
-    /// Slide the scrollable column window. The exact width-based clamp happens
-    /// in `draw_queries`, which knows the terminal area.
-    pub(super) fn move_column_window(&mut self, delta: isize) {
-        let columns = scroll_columns_for(
-            self.profile.metrics,
-            self.sort.column,
-            &self.sticky_columns,
-            &self.hidden_columns,
-            &self.column_weights,
-        );
-        let Some(max) = columns.len().checked_sub(1) else {
+/// How the Queries table lays out its metric columns: label style, pinned
+/// ("sticky") and hidden columns, display weights, and the sliding window
+/// offset. Every operation takes the source's `metrics` and the current sort
+/// column and returns the status message to show.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColumnLayout {
+    /// Compact or full column names in the table header and sort popup.
+    pub labels: ColumnLabels,
+    /// Columns pinned left of the sliding window, in display order.
+    pub sticky: Vec<SortColumn>,
+    /// Columns omitted from the table. Pinned columns are never hidden.
+    pub hidden: Vec<SortColumn>,
+    /// Display-order weights; higher moves a column further left.
+    pub weights: ColumnWeights,
+    /// First scrollable column shown; clamped against the table width each draw.
+    pub offset: usize,
+}
+
+impl ColumnLayout {
+    /// The layout from settings, cleaned up for this source: unknown or
+    /// unavailable columns dropped, pinned columns and the sort column never
+    /// hidden.
+    pub fn new(
+        labels: ColumnLabels,
+        sticky: &[SortColumn],
+        hidden: &[SortColumn],
+        weights: &ColumnWeights,
+        metrics: Metrics,
+        sort: SortColumn,
+    ) -> Self {
+        let weights = sanitize_weights(weights);
+        let sticky = normalize_sticky(metrics, sticky, &weights);
+        let hidden = normalize_hidden(metrics, hidden, &weights)
+            .into_iter()
+            .filter(|column| !sticky.contains(column) && *column != sort)
+            .collect();
+        Self {
+            labels,
+            sticky,
+            hidden,
+            weights,
+            offset: 0,
+        }
+    }
+
+    /// Columns in the sliding window, in display order.
+    pub fn scroll_columns(&self, metrics: Metrics, sort: SortColumn) -> Vec<SortColumn> {
+        scroll_columns_for(metrics, sort, &self.sticky, &self.hidden, &self.weights)
+    }
+
+    /// Columns offered by the sort popup, sort key first.
+    pub fn sort_popup_columns(&self, metrics: Metrics, sort: SortColumn) -> Vec<SortColumn> {
+        sort_columns_for(metrics, sort, &self.sticky, &self.weights)
+    }
+
+    /// The sort column is always visible.
+    pub fn show(&mut self, column: SortColumn) {
+        self.hidden.retain(|c| *c != column);
+    }
+
+    /// Keep the window offset valid after the set of columns changed.
+    pub fn clamp_offset(&mut self, metrics: Metrics, sort: SortColumn) {
+        let len = self.scroll_columns(metrics, sort).len();
+        self.offset = self.offset.min(len.saturating_sub(1));
+    }
+
+    /// Slide the window. The exact width-based clamp happens when drawing,
+    /// which knows the terminal width.
+    pub fn slide(&mut self, delta: isize, metrics: Metrics, sort: SortColumn) {
+        let Some(max) = self.scroll_columns(metrics, sort).len().checked_sub(1) else {
             return;
         };
-        self.q_col_offset = if delta < 0 {
-            self.q_col_offset.saturating_sub(delta.unsigned_abs())
+        self.offset = if delta < 0 {
+            self.offset.saturating_sub(delta.unsigned_abs())
         } else {
-            self.q_col_offset.saturating_add(delta as usize).min(max)
+            self.offset.saturating_add(delta as usize).min(max)
         };
     }
 
-    /// Pin or unpin a column in the sort popup. Pinning a hidden column also
-    /// shows it again. Pins are session state until `W` saves them.
-    pub(super) fn toggle_sticky(&mut self, col: SortColumn) {
+    /// Pin or unpin a column. Pinning a hidden column also shows it again.
+    pub fn toggle_sticky(
+        &mut self,
+        col: SortColumn,
+        metrics: Metrics,
+        sort: SortColumn,
+        source: &str,
+    ) -> String {
         if col == SortColumn::Query {
-            self.set_status("Query is always pinned");
-            return;
+            return "Query is always pinned".into();
         }
-        if !col.available_for(self.profile.metrics) {
-            self.set_status(format!(
-                "{} is not available for {}",
-                col.label(),
-                self.profile.label()
-            ));
-            return;
+        if !col.available_for(metrics) {
+            return format!("{} is not available for {source}", col.label());
         }
-        self.hidden_columns.retain(|c| *c != col);
-        if let Some(pos) = self.sticky_columns.iter().position(|c| *c == col) {
-            self.sticky_columns.remove(pos);
-            self.set_status(format!("Unpinned {} — press W to save", col.label()));
+        self.hidden.retain(|c| *c != col);
+        let message = if let Some(pos) = self.sticky.iter().position(|c| *c == col) {
+            self.sticky.remove(pos);
+            format!("Unpinned {} — press W to save", col.label())
         } else {
-            self.sticky_columns.push(col);
-            self.sticky_columns = normalize_sticky(
-                self.profile.metrics,
-                &self.sticky_columns,
-                &self.column_weights,
-            );
-            self.set_status(format!("Pinned {} — press W to save", col.label()));
-        }
-        let len = scroll_columns_for(
-            self.profile.metrics,
-            self.sort.column,
-            &self.sticky_columns,
-            &self.hidden_columns,
-            &self.column_weights,
-        )
-        .len();
-        self.q_col_offset = self.q_col_offset.min(len.saturating_sub(1));
+            self.sticky.push(col);
+            self.sticky = normalize_sticky(metrics, &self.sticky, &self.weights);
+            format!("Pinned {} — press W to save", col.label())
+        };
+        self.clamp_offset(metrics, sort);
+        message
     }
 
-    /// Hide or show a column in the sort popup. Pinned columns always stay
-    /// visible, and the table title warns in red while anything is hidden.
-    pub(super) fn toggle_hide(&mut self, col: SortColumn) {
+    /// Hide or show a column. The sort column and pinned columns stay visible.
+    pub fn toggle_hidden(
+        &mut self,
+        col: SortColumn,
+        metrics: Metrics,
+        sort: SortColumn,
+        source: &str,
+    ) -> String {
         if col == SortColumn::Query {
-            self.set_status("Query cannot be hidden");
-            return;
+            return "Query cannot be hidden".into();
         }
-        if col == self.sort.column {
-            self.set_status(format!(
+        if col == sort {
+            return format!(
                 "{} is the sort column; sort by another column before hiding it",
                 col.label()
-            ));
-            return;
+            );
         }
-        if self.sticky_columns.contains(&col) {
-            self.set_status(format!(
+        if self.sticky.contains(&col) {
+            return format!(
                 "{} is pinned; unpin it (Space) before hiding it",
                 col.label()
-            ));
-            return;
-        }
-        if !col.available_for(self.profile.metrics) {
-            self.set_status(format!(
-                "{} is not available for {}",
-                col.label(),
-                self.profile.label()
-            ));
-            return;
-        }
-        if let Some(pos) = self.hidden_columns.iter().position(|c| *c == col) {
-            self.hidden_columns.remove(pos);
-            self.set_status(format!("Unhid {} — press W to save", col.label()));
-        } else {
-            self.hidden_columns.push(col);
-            self.hidden_columns = normalize_hidden(
-                self.profile.metrics,
-                &self.hidden_columns,
-                &self.column_weights,
             );
-            self.set_status(format!("Hid {} — press W to save", col.label()));
         }
-        let len = scroll_columns_for(
-            self.profile.metrics,
-            self.sort.column,
-            &self.sticky_columns,
-            &self.hidden_columns,
-            &self.column_weights,
-        )
-        .len();
-        self.q_col_offset = self.q_col_offset.min(len.saturating_sub(1));
+        if !col.available_for(metrics) {
+            return format!("{} is not available for {source}", col.label());
+        }
+        let message = if let Some(pos) = self.hidden.iter().position(|c| *c == col) {
+            self.hidden.remove(pos);
+            format!("Unhid {} — press W to save", col.label())
+        } else {
+            self.hidden.push(col);
+            self.hidden = normalize_hidden(metrics, &self.hidden, &self.weights);
+            format!("Hid {} — press W to save", col.label())
+        };
+        self.clamp_offset(metrics, sort);
+        message
     }
 
-    /// Capital `H`: hide every hideable column, or show them all again when
-    /// every one is already hidden.
-    pub(super) fn toggle_all_hidden(&mut self) {
-        let hideable = hideable_columns(
-            self.profile.metrics,
-            self.sort.column,
-            &self.sticky_columns,
-            &self.column_weights,
-        );
+    /// Hide every hideable column, or show them all when all are hidden.
+    pub fn toggle_all_hidden(&mut self, metrics: Metrics, sort: SortColumn) -> String {
+        let hideable = hideable_columns(metrics, sort, &self.sticky, &self.weights);
         if hideable.is_empty() {
-            self.set_status("No columns can be hidden");
-            return;
+            return "No columns can be hidden".into();
         }
-        if hideable.iter().all(|col| self.hidden_columns.contains(col)) {
-            self.hidden_columns.clear();
-            self.set_status(format!(
-                "Unhid all {} columns — press W to save",
-                hideable.len()
-            ));
+        let message = if hideable.iter().all(|col| self.hidden.contains(col)) {
+            self.hidden.clear();
+            format!("Unhid all {} columns — press W to save", hideable.len())
         } else {
-            self.hidden_columns = hideable;
-            self.set_status(format!(
-                "Hid all {} columns — press W to save",
-                self.hidden_columns.len()
-            ));
-        }
-        let len = scroll_columns_for(
-            self.profile.metrics,
-            self.sort.column,
-            &self.sticky_columns,
-            &self.hidden_columns,
-            &self.column_weights,
-        )
-        .len();
-        self.q_col_offset = self.q_col_offset.min(len.saturating_sub(1));
+            self.hidden = hideable;
+            format!("Hid all {} columns — press W to save", self.hidden.len())
+        };
+        self.clamp_offset(metrics, sort);
+        message
     }
 
-    /// Raise or lower a column's display weight. Zero removes the entry, so the
-    /// column falls back to its default position.
+    /// Raise or lower a column's weight by `delta`.
+    pub fn adjust_weight(
+        &mut self,
+        col: SortColumn,
+        delta: i32,
+        metrics: Metrics,
+        sort: SortColumn,
+    ) -> String {
+        let current = self.weights.get(&col).copied().unwrap_or(0);
+        self.set_weight_with(col, current.saturating_add(delta), metrics, sort, "")
+    }
+
+    /// Set a column's weight directly (digit keys). Zero restores the default
+    /// position.
+    pub fn set_weight(
+        &mut self,
+        col: SortColumn,
+        weight: i32,
+        metrics: Metrics,
+        sort: SortColumn,
+    ) -> String {
+        self.set_weight_with(col, weight, metrics, sort, " set to")
+    }
+
+    fn set_weight_with(
+        &mut self,
+        col: SortColumn,
+        weight: i32,
+        metrics: Metrics,
+        sort: SortColumn,
+        verb: &str,
+    ) -> String {
+        if col == SortColumn::Query {
+            return "Query is always first; its weight cannot be changed".into();
+        }
+        let message = if weight == 0 {
+            self.weights.remove(&col);
+            format!("{} weight reset to 0 — press W to save", col.label())
+        } else {
+            self.weights.insert(col, weight);
+            let note = if col == sort {
+                " (sort column stays first)"
+            } else {
+                ""
+            };
+            let value = if verb.is_empty() {
+                format!("{weight:+}")
+            } else {
+                weight.to_string()
+            };
+            format!(
+                "{} weight{verb} {value}{note} — press W to save",
+                col.label()
+            )
+        };
+        self.clamp_offset(metrics, sort);
+        message
+    }
+
+    /// Switch between compact and full column names.
+    pub fn toggle_labels(&mut self) -> String {
+        self.labels = self.labels.toggled();
+        format!("Column labels: {} — press W to save", self.labels.name())
+    }
+}
+
+impl App {
+    pub(super) fn move_column_window(&mut self, delta: isize) {
+        self.columns
+            .slide(delta, self.profile.metrics, self.sort.column);
+    }
+
+    pub(super) fn toggle_sticky(&mut self, col: SortColumn) {
+        let message = self.columns.toggle_sticky(
+            col,
+            self.profile.metrics,
+            self.sort.column,
+            self.profile.label(),
+        );
+        self.set_status(message);
+    }
+
+    pub(super) fn toggle_hide(&mut self, col: SortColumn) {
+        let message = self.columns.toggle_hidden(
+            col,
+            self.profile.metrics,
+            self.sort.column,
+            self.profile.label(),
+        );
+        self.set_status(message);
+    }
+
+    pub(super) fn toggle_all_hidden(&mut self) {
+        let message = self
+            .columns
+            .toggle_all_hidden(self.profile.metrics, self.sort.column);
+        self.set_status(message);
+    }
+
     pub(super) fn adjust_column_weight(&mut self, col: SortColumn, delta: i32) {
-        if col == SortColumn::Query {
-            self.set_status("Query is always first; its weight cannot be changed");
-            return;
-        }
-        let current = self.column_weights.get(&col).copied().unwrap_or(0);
-        let next = current.saturating_add(delta);
-        if next == 0 {
-            self.column_weights.remove(&col);
-            self.set_status(format!(
-                "{} weight reset to 0 — press W to save",
-                col.label()
-            ));
-        } else {
-            self.column_weights.insert(col, next);
-            let note = if col == self.sort.column {
-                " (sort column stays first)"
-            } else {
-                ""
-            };
-            self.set_status(format!(
-                "{} weight {:+}{} — press W to save",
-                col.label(),
-                next,
-                note
-            ));
-        }
-        self.clamp_column_offset();
+        let message =
+            self.columns
+                .adjust_weight(col, delta, self.profile.metrics, self.sort.column);
+        self.set_status(message);
     }
 
-    /// Set a column's display weight directly from a digit key. Zero removes
-    /// the entry and restores the default position; negative weights remain
-    /// available through `-`.
     pub(super) fn set_column_weight(&mut self, col: SortColumn, weight: i32) {
-        if col == SortColumn::Query {
-            self.set_status("Query is always first; its weight cannot be changed");
-            return;
-        }
-        if weight == 0 {
-            self.column_weights.remove(&col);
-            self.set_status(format!(
-                "{} weight reset to 0 — press W to save",
-                col.label()
-            ));
-        } else {
-            self.column_weights.insert(col, weight);
-            let note = if col == self.sort.column {
-                " (sort column stays first)"
-            } else {
-                ""
-            };
-            self.set_status(format!(
-                "{} weight set to {}{} — press W to save",
-                col.label(),
-                weight,
-                note
-            ));
-        }
-        self.clamp_column_offset();
-    }
-
-    /// Keep the sliding-column offset valid after weights change the window.
-    pub(super) fn clamp_column_offset(&mut self) {
-        let len = scroll_columns_for(
-            self.profile.metrics,
-            self.sort.column,
-            &self.sticky_columns,
-            &self.hidden_columns,
-            &self.column_weights,
-        )
-        .len();
-        self.q_col_offset = self.q_col_offset.min(len.saturating_sub(1));
+        let message = self
+            .columns
+            .set_weight(col, weight, self.profile.metrics, self.sort.column);
+        self.set_status(message);
     }
 
     pub(super) fn sort_popup_columns(&self) -> Vec<SortColumn> {
-        sort_columns_for(
-            self.profile.metrics,
-            self.sort.column,
-            &self.sticky_columns,
-            &self.column_weights,
-        )
+        self.columns
+            .sort_popup_columns(self.profile.metrics, self.sort.column)
     }
 
     pub(super) fn open_sort(&mut self) {
@@ -265,14 +310,9 @@ impl App {
         });
     }
 
-    /// Switch the table header and sort popup between compact and full
-    /// column names. Persisted by the next settings save.
     pub(super) fn toggle_column_labels(&mut self) {
-        self.column_labels = self.column_labels.toggled();
-        self.set_status(format!(
-            "Column labels: {} — press W to save",
-            self.column_labels.name()
-        ));
+        let message = self.columns.toggle_labels();
+        self.set_status(message);
     }
 
     /// Apply the column highlighted in the sort popup. `direction` is the
@@ -300,7 +340,7 @@ impl App {
                 self.sort.desc = default_sort_desc(col);
             }
         }
-        self.hidden_columns.retain(|c| *c != self.sort.column);
+        self.columns.show(self.sort.column);
         self.q_selected = 0;
         self.recompute();
         self.set_status(format!("Sorted by {}", self.sort.summary()));
@@ -310,7 +350,7 @@ impl App {
     pub(super) fn restore_sort(&mut self, original: SortSpec) {
         if self.sort.column != original.column || self.sort.desc != original.desc {
             self.sort = original;
-            self.hidden_columns.retain(|c| *c != self.sort.column);
+            self.columns.show(self.sort.column);
             self.q_selected = 0;
             self.recompute();
             self.set_status(format!("Sort reverted to {}", self.sort.summary()));
@@ -494,5 +534,134 @@ impl App {
                 columns,
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SORT: SortColumn = SortColumn::TotalTime;
+
+    fn layout(metrics: Metrics) -> ColumnLayout {
+        ColumnLayout::new(
+            ColumnLabels::Full,
+            &[SortColumn::Calls, SortColumn::TotalTime],
+            &[],
+            &ColumnWeights::new(),
+            metrics,
+            SORT,
+        )
+    }
+
+    #[test]
+    fn settings_are_cleaned_up_for_the_source() {
+        let layout = ColumnLayout::new(
+            ColumnLabels::Compact,
+            &[SortColumn::CacheHit, SortColumn::Calls],
+            &[SortColumn::Calls, SORT, SortColumn::User],
+            &ColumnWeights::from([(SortColumn::User, 0), (SortColumn::Schema, 3)]),
+            Metrics::MYSQL,
+            SORT,
+        );
+        // CacheHit is PostgreSQL-only; pinned and sort columns are never hidden.
+        assert_eq!(layout.sticky, vec![SortColumn::Calls]);
+        assert_eq!(layout.hidden, vec![SortColumn::User]);
+        assert_eq!(
+            layout.weights,
+            ColumnWeights::from([(SortColumn::Schema, 3)])
+        );
+        assert_eq!(layout.labels, ColumnLabels::Compact);
+    }
+
+    #[test]
+    fn pinning_unhides_and_refuses_query_and_unavailable_columns() {
+        let mut layout = layout(Metrics::MYSQL);
+        layout.hidden.push(SortColumn::User);
+        let message = layout.toggle_sticky(SortColumn::User, Metrics::MYSQL, SORT, "MySQL");
+        assert_eq!(message, "Pinned User — press W to save");
+        assert!(layout.sticky.contains(&SortColumn::User));
+        assert!(!layout.hidden.contains(&SortColumn::User));
+
+        let before = layout.clone();
+        assert_eq!(
+            layout.toggle_sticky(SortColumn::Query, Metrics::MYSQL, SORT, "MySQL"),
+            "Query is always pinned"
+        );
+        assert_eq!(
+            layout.toggle_sticky(SortColumn::CacheHit, Metrics::MYSQL, SORT, "MySQL"),
+            "Cache hit % is not available for MySQL"
+        );
+        assert_eq!(layout, before, "refused changes leave the layout alone");
+    }
+
+    #[test]
+    fn hiding_protects_the_sort_and_pinned_columns_and_clamps_the_window() {
+        let mut layout = layout(Metrics::ALL);
+        assert!(
+            layout
+                .toggle_hidden(SORT, Metrics::ALL, SORT, "Demo")
+                .contains("sort column")
+        );
+        assert!(
+            layout
+                .toggle_hidden(SortColumn::Calls, Metrics::ALL, SORT, "Demo")
+                .contains("is pinned")
+        );
+
+        layout.offset = 100;
+        layout.clamp_offset(Metrics::ALL, SORT);
+        let last = layout.offset;
+        assert_eq!(last + 1, layout.scroll_columns(Metrics::ALL, SORT).len());
+        layout.toggle_hidden(SortColumn::User, Metrics::ALL, SORT, "Demo");
+        assert_eq!(layout.offset, last - 1, "one fewer column, offset follows");
+
+        let message = layout.toggle_all_hidden(Metrics::ALL, SORT);
+        assert!(message.starts_with("Hid all"), "{message}");
+        assert!(layout.scroll_columns(Metrics::ALL, SORT).is_empty());
+        assert_eq!(layout.offset, 0);
+        assert!(
+            layout
+                .toggle_all_hidden(Metrics::ALL, SORT)
+                .starts_with("Unhid all")
+        );
+        assert!(layout.hidden.is_empty());
+    }
+
+    #[test]
+    fn weights_are_set_adjusted_and_removed_at_zero() {
+        let mut layout = layout(Metrics::ALL);
+        assert_eq!(
+            layout.set_weight(SortColumn::User, 3, Metrics::ALL, SORT),
+            "User weight set to 3 — press W to save"
+        );
+        assert_eq!(
+            layout.adjust_weight(SortColumn::User, -3, Metrics::ALL, SORT),
+            "User weight reset to 0 — press W to save"
+        );
+        assert!(layout.weights.is_empty());
+        assert_eq!(
+            layout.adjust_weight(SORT, 2, Metrics::ALL, SORT),
+            "Total time weight +2 (sort column stays first) — press W to save"
+        );
+        assert!(
+            layout
+                .set_weight(SortColumn::Query, 1, Metrics::ALL, SORT)
+                .contains("cannot be changed")
+        );
+    }
+
+    #[test]
+    fn the_window_slides_within_bounds() {
+        let mut layout = layout(Metrics::POSTGRES);
+        let max = layout.scroll_columns(Metrics::POSTGRES, SORT).len() - 1;
+        layout.slide(-5, Metrics::POSTGRES, SORT);
+        assert_eq!(layout.offset, 0);
+        layout.slide(1_000, Metrics::POSTGRES, SORT);
+        assert_eq!(layout.offset, max);
+        assert_eq!(
+            layout.toggle_labels(),
+            "Column labels: compact — press W to save"
+        );
     }
 }

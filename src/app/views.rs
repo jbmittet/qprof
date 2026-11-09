@@ -255,7 +255,7 @@ impl App {
         }
         self.sort = sort;
         // The sort column is always shown as the first pinned column.
-        self.hidden_columns.retain(|c| *c != self.sort.column);
+        self.columns.show(self.sort.column);
         self.q_selected = 0;
         self.recompute();
         self.tab = Tab::Queries;

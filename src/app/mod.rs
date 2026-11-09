@@ -6,7 +6,7 @@ use crate::ui::Clamped;
 use chrono::{DateTime, Local};
 use db_tools_core::model::{
     ColumnLabels, ColumnWeights, FilterSet, QueryRow, SavedView, SessionRow, SortColumn, SortSpec,
-    SourceProfile, TableSchema, normalize_hidden, normalize_sticky, sanitize_weights, sort_rows,
+    SourceProfile, TableSchema, sort_rows,
 };
 use db_tools_core::rates;
 use db_tools_db::worker::{DbHandle, DbPayload, DbRequest, DbResponse, RequestId};
@@ -20,6 +20,7 @@ mod input;
 mod settings;
 mod views;
 
+pub use columns::ColumnLayout;
 pub use views::{FILTER_FIELDS, FilterForm};
 
 /// Startup values resolved from the settings file and CLI overrides.
@@ -173,16 +174,8 @@ pub struct App {
     pub views: Vec<SavedView>,
     pub filter: FilterSet,
     pub sort: SortSpec,
-    /// Compact or full column names in the table header and sort popup.
-    pub column_labels: ColumnLabels,
-    /// Columns pinned left of the sliding column window, in display order.
-    pub sticky_columns: Vec<SortColumn>,
-    /// Columns omitted from the table. Hidden takes precedence over pinned.
-    pub hidden_columns: Vec<SortColumn>,
-    /// Display-order weights; higher moves a column further left.
-    pub column_weights: ColumnWeights,
-    /// First scrollable column shown; clamped against the table width each draw.
-    pub q_col_offset: usize,
+    /// Label style, pinned/hidden columns, weights and window offset.
+    pub columns: ColumnLayout,
     pub q_selected: usize,
     pub s_selected: usize,
     pub v_selected: usize,
@@ -232,15 +225,14 @@ impl App {
         } else {
             startup.sort
         };
-        let column_weights = sanitize_weights(&startup.column_weights);
-        let sticky_columns =
-            normalize_sticky(profile.metrics, &startup.sticky_columns, &column_weights);
-        // Pinned columns can never be hidden, even if the file lists both.
-        let hidden_columns =
-            normalize_hidden(profile.metrics, &startup.hidden_columns, &column_weights)
-                .into_iter()
-                .filter(|column| !sticky_columns.contains(column) && *column != sort.column)
-                .collect();
+        let columns = ColumnLayout::new(
+            startup.column_labels,
+            &startup.sticky_columns,
+            &startup.hidden_columns,
+            &startup.column_weights,
+            profile.metrics,
+            sort.column,
+        );
         let deferred_status = unavailable_sort.map(|column| {
             format!(
                 "{} is not available for {}; using {}",
@@ -264,11 +256,7 @@ impl App {
             views: Vec::new(),
             filter: FilterSet::default(),
             sort,
-            column_labels: startup.column_labels,
-            sticky_columns,
-            hidden_columns,
-            column_weights,
-            q_col_offset: 0,
+            columns,
             q_selected: 0,
             s_selected: 0,
             v_selected: 0,
@@ -433,7 +421,7 @@ impl App {
     /// Adopt values the renderer fitted to the screen (see `ui::Clamped`).
     pub fn apply_clamped(&mut self, clamped: Clamped) {
         if let Some(offset) = clamped.q_col_offset {
-            self.q_col_offset = offset;
+            self.columns.offset = offset;
         }
         if let (Some(value), Some(Popup::Detail { scroll, .. })) =
             (clamped.detail_scroll, self.popup.as_mut())

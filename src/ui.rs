@@ -517,28 +517,28 @@ fn draw_queries(f: &mut Frame, app: &App, state: &mut TableState, area: Rect) ->
         Cell::from(Line::from(format!("{label}{arrow}")).alignment(alignment)).style(style)
     };
 
-    let hidden = app.hidden_columns.clone();
+    let hidden = app.columns.hidden.clone();
     // `d` selects the column and its direction immediately, so the pinned area
     // follows the active sort column.
     let sticky = sticky_columns_for(
         app.profile.metrics,
         sort.column,
-        &app.sticky_columns,
-        &app.column_weights,
+        &app.columns.sticky,
+        &app.columns.weights,
     );
     let scroll = scroll_columns_for(
         app.profile.metrics,
         sort.column,
         &sticky,
         &hidden,
-        &app.column_weights,
+        &app.columns.weights,
     );
-    let labels = app.column_labels;
+    let labels = app.columns.labels;
     let inner = area.width.saturating_sub(TABLE_CHROME);
     let query_width = stable_query_width(inner, &sticky, &scroll, labels, sort.column);
     let (start, end) = visible_scroll_window(
         &scroll,
-        app.q_col_offset,
+        app.columns.offset,
         scroll_budget(inner, &sticky, labels, sort.column),
         labels,
         sort.column,
@@ -908,24 +908,24 @@ fn column_window_overflows(app: &App, width: u16) -> bool {
     let sticky = sticky_columns_for(
         app.profile.metrics,
         app.sort.column,
-        &app.sticky_columns,
-        &app.column_weights,
+        &app.columns.sticky,
+        &app.columns.weights,
     );
     let scroll = scroll_columns_for(
         app.profile.metrics,
         app.sort.column,
         &sticky,
-        &app.hidden_columns,
-        &app.column_weights,
+        &app.columns.hidden,
+        &app.columns.weights,
     );
     if scroll.is_empty() {
         return false;
     }
-    let labels = app.column_labels;
+    let labels = app.columns.labels;
     let inner = width.saturating_sub(TABLE_CHROME);
     let budget = scroll_budget(inner, &sticky, labels, app.sort.column);
     let (start, end) =
-        visible_scroll_window(&scroll, app.q_col_offset, budget, labels, app.sort.column);
+        visible_scroll_window(&scroll, app.columns.offset, budget, labels, app.sort.column);
     start > 0 || end < scroll.len()
 }
 
@@ -1137,11 +1137,11 @@ fn draw_popup(f: &mut Frame, app: &App, popup: &Popup) -> Option<u16> {
                         Some(false) => "▲",
                         None => " ",
                     };
-                    let label = format!("{arrow} {}", app.column_labels.label(*col));
-                    let hidden = app.hidden_columns.contains(col);
+                    let label = format!("{arrow} {}", app.columns.labels.label(*col));
+                    let hidden = app.columns.hidden.contains(col);
                     let mark = if hidden {
                         "✕"
-                    } else if app.sticky_columns.contains(col) {
+                    } else if app.columns.sticky.contains(col) {
                         "*"
                     } else {
                         " "
@@ -1161,7 +1161,7 @@ fn draw_popup(f: &mut Frame, app: &App, popup: &Popup) -> Option<u16> {
                     } else {
                         col.hint().unwrap_or("")
                     };
-                    let weight = app.column_weights.get(col).copied().unwrap_or(0);
+                    let weight = app.columns.weights.get(col).copied().unwrap_or(0);
                     let weight_label = weight_text(*col, weight);
                     ListItem::new(Line::from(vec![
                         Span::styled(format!("{label:<22}"), label_style),
@@ -1940,7 +1940,7 @@ mod tests {
         assert!(full.contains("cols 1-2/13 ▶"));
 
         fx.app.handle_key(key(KeyCode::Char('L')));
-        assert_eq!(fx.app.column_labels, ColumnLabels::Compact);
+        assert_eq!(fx.app.columns.labels, ColumnLabels::Compact);
         assert!(fx.app.status.contains("Column labels: compact"));
 
         let compact = render(&mut fx, 95, 30);
@@ -1960,7 +1960,7 @@ mod tests {
         // The toggle also works while the sort popup is open.
         fx.app.handle_key(key(KeyCode::Char('s')));
         fx.app.handle_key(key(KeyCode::Char('L')));
-        assert_eq!(fx.app.column_labels, ColumnLabels::Full);
+        assert_eq!(fx.app.columns.labels, ColumnLabels::Full);
         assert!(fx.app.status.contains("Column labels: full"));
     }
 
@@ -3016,7 +3016,10 @@ mod tests {
             fx.app.handle_key(key(KeyCode::Right));
         }
         let end = render(&mut fx, 95, 30);
-        assert_eq!(fx.app.q_col_offset, 10, "offset clamps to the last window");
+        assert_eq!(
+            fx.app.columns.offset, 10,
+            "offset clamps to the last window"
+        );
         assert!(end.contains("cols 11-13/13 ◀"));
         assert!(end.contains("←→ cols"));
         for shown in ["Blocks touched", "Cache hit %", "Last seen"] {
@@ -3031,7 +3034,7 @@ mod tests {
             fx.app.handle_key(key(KeyCode::Left));
         }
         let start = render(&mut fx, 95, 30);
-        assert_eq!(fx.app.q_col_offset, 0);
+        assert_eq!(fx.app.columns.offset, 0);
         assert!(start.contains("cols 1-2/13 ▶"));
 
         // Widening the terminal makes everything fit, so the offset snaps back.
@@ -3040,7 +3043,7 @@ mod tests {
         }
         let _ = render(&mut fx, 95, 30);
         let resized = render(&mut fx, 260, 30);
-        assert_eq!(fx.app.q_col_offset, 0);
+        assert_eq!(fx.app.columns.offset, 0);
         assert!(!resized.contains('◀'));
         assert!(!resized.contains('▶'));
         // With everything visible, neither the title nor the footer advertises
@@ -3049,16 +3052,16 @@ mod tests {
         assert!(!resized.contains("←→ cols"));
 
         // Pure geometry checks.
-        let sticky = fx.app.sticky_columns.clone();
+        let sticky = fx.app.columns.sticky.clone();
         let scroll = scroll_columns_for(
             Metrics::ALL,
             fx.app.sort.column,
             &sticky,
             &[],
-            &fx.app.column_weights,
+            &fx.app.columns.weights,
         );
         assert_eq!(scroll.len(), 13);
-        let labels = fx.app.column_labels;
+        let labels = fx.app.columns.labels;
         let sort = fx.app.sort.column;
         let offset_at = |width: u16| {
             let inner = width.saturating_sub(TABLE_CHROME);
@@ -3199,19 +3202,19 @@ mod tests {
         fx.app.handle_key(key(KeyCode::Char(' ')));
 
         assert_eq!(fx.app.sort.column, SortColumn::TotalTime);
-        assert!(fx.app.sticky_columns.contains(&SortColumn::MeanTime));
+        assert!(fx.app.columns.sticky.contains(&SortColumn::MeanTime));
         assert!(matches!(fx.app.popup, Some(Popup::Sort { .. })));
         assert!(fx.app.status.contains("Pinned Mean time"));
 
         fx.app.handle_key(key(KeyCode::Char(' ')));
-        assert!(!fx.app.sticky_columns.contains(&SortColumn::MeanTime));
+        assert!(!fx.app.columns.sticky.contains(&SortColumn::MeanTime));
         assert!(fx.app.status.contains("Unpinned Mean time"));
 
         // Query cannot be pinned: it is always visible.
         highlight_sort_column(&mut fx.app, SortColumn::Query);
-        let before = fx.app.sticky_columns.clone();
+        let before = fx.app.columns.sticky.clone();
         fx.app.handle_key(key(KeyCode::Char(' ')));
-        assert_eq!(fx.app.sticky_columns, before);
+        assert_eq!(fx.app.columns.sticky, before);
         assert!(fx.app.status.contains("always pinned"));
     }
 
@@ -3345,13 +3348,13 @@ mod tests {
         // The popup starts on the active sort column (Total time).
         fx.app.handle_key(key(KeyCode::Char('s')));
         fx.app.handle_key(key(KeyCode::Char('h')));
-        assert!(fx.app.hidden_columns.is_empty());
+        assert!(fx.app.columns.hidden.is_empty());
         assert!(fx.app.status.contains("sort column"));
 
         // Mass hide also leaves the sort column visible.
         fx.app.handle_key(key(KeyCode::Char('H')));
-        assert!(!fx.app.hidden_columns.contains(&SortColumn::TotalTime));
-        assert_eq!(fx.app.hidden_columns.len(), 13);
+        assert!(!fx.app.columns.hidden.contains(&SortColumn::TotalTime));
+        assert_eq!(fx.app.columns.hidden.len(), 13);
         fx.app.handle_key(key(KeyCode::Esc));
 
         let screen = render(&mut fx, 140, 30);
@@ -3401,13 +3404,13 @@ mod tests {
 
         // Pinning or hiding the highlighted row must not change the sort.
         fx.app.handle_key(key(KeyCode::Char(' ')));
-        assert!(fx.app.sticky_columns.contains(&SortColumn::MaxTime));
+        assert!(fx.app.columns.sticky.contains(&SortColumn::MaxTime));
         assert_eq!(fx.app.sort.column, SortColumn::MeanTime);
 
         fx.app.handle_key(key(KeyCode::Char(' '))); // unpin it again
         fx.app.handle_key(key(KeyCode::Char('h')));
         assert_eq!(fx.app.sort.column, SortColumn::MeanTime);
-        assert!(fx.app.hidden_columns.contains(&SortColumn::MaxTime));
+        assert!(fx.app.columns.hidden.contains(&SortColumn::MaxTime));
 
         // Esc still reverts the sort made with d.
         fx.app.handle_key(key(KeyCode::Esc));
@@ -3420,20 +3423,20 @@ mod tests {
         fx.app.handle_key(key(KeyCode::Char('s')));
         highlight_sort_column(&mut fx.app, SortColumn::MaxTime);
         fx.app.handle_key(key(KeyCode::Char('h')));
-        assert_eq!(fx.app.hidden_columns, vec![SortColumn::MaxTime]);
+        assert_eq!(fx.app.columns.hidden, vec![SortColumn::MaxTime]);
 
         // `d` selects the column immediately, so it is shown again.
         fx.app.handle_key(key(KeyCode::Char('d')));
         assert_eq!(fx.app.sort.column, SortColumn::MaxTime);
         assert!(
-            fx.app.hidden_columns.is_empty(),
+            fx.app.columns.hidden.is_empty(),
             "selecting a hidden column with d shows it"
         );
 
         fx.app.handle_key(key(KeyCode::Enter));
         assert_eq!(fx.app.sort.column, SortColumn::MaxTime);
         assert!(
-            fx.app.hidden_columns.is_empty(),
+            fx.app.columns.hidden.is_empty(),
             "the sort column cannot stay hidden"
         );
 
@@ -3458,7 +3461,7 @@ mod tests {
         fx.app.handle_key(key(KeyCode::Char('s')));
         highlight_sort_column(&mut fx.app, SortColumn::MeanTime);
         fx.app.handle_key(key(KeyCode::Char('h')));
-        assert_eq!(fx.app.hidden_columns, vec![SortColumn::MeanTime]);
+        assert_eq!(fx.app.columns.hidden, vec![SortColumn::MeanTime]);
         assert!(fx.app.status.contains("Hid Mean time"));
         fx.app.handle_key(key(KeyCode::Esc));
 
@@ -3512,7 +3515,7 @@ mod tests {
         fx.app.handle_key(key(KeyCode::Char('s')));
         highlight_sort_column(&mut fx.app, SortColumn::Query);
         fx.app.handle_key(key(KeyCode::Char('h')));
-        assert!(fx.app.hidden_columns.is_empty());
+        assert!(fx.app.columns.hidden.is_empty());
         assert!(fx.app.status.contains("cannot be hidden"));
     }
 
@@ -3523,7 +3526,7 @@ mod tests {
         fx.app.handle_key(key(KeyCode::Char('s')));
         highlight_sort_column(&mut fx.app, SortColumn::Calls);
         fx.app.handle_key(key(KeyCode::Char('h')));
-        assert!(fx.app.hidden_columns.is_empty());
+        assert!(fx.app.columns.hidden.is_empty());
         assert!(fx.app.status.contains("pinned"));
         fx.app.handle_key(key(KeyCode::Esc));
 
@@ -3541,7 +3544,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(fx.app.hidden_columns, vec![SortColumn::MaxTime]);
+        assert_eq!(fx.app.columns.hidden, vec![SortColumn::MaxTime]);
         let screen = render(&mut fx, 200, 30);
         assert!(header_has(&screen, "Calls"), "pinned wins over hidden");
         assert!(!header_has(&screen, "Max"));
@@ -3572,8 +3575,8 @@ mod tests {
         let hideable = hideable_columns(
             Metrics::ALL,
             fx.app.sort.column,
-            &fx.app.sticky_columns,
-            &fx.app.column_weights,
+            &fx.app.columns.sticky,
+            &fx.app.columns.weights,
         );
         assert_eq!(hideable.len(), 13);
         assert!(!hideable.contains(&SortColumn::Calls));
@@ -3583,23 +3586,23 @@ mod tests {
 
         // Nothing hidden: H hides every hideable column.
         fx.app.handle_key(key(KeyCode::Char('H')));
-        assert_eq!(fx.app.hidden_columns, hideable);
+        assert_eq!(fx.app.columns.hidden, hideable);
         assert!(fx.app.status.contains("Hid all 13"));
 
         // Everything hideable is hidden: H shows them all again.
         fx.app.handle_key(key(KeyCode::Char('H')));
-        assert!(fx.app.hidden_columns.is_empty());
+        assert!(fx.app.columns.hidden.is_empty());
         assert!(fx.app.status.contains("Unhid all"));
 
         // A single hidden column is enough for H to hide all the rest.
         highlight_sort_column(&mut fx.app, SortColumn::MeanTime);
         fx.app.handle_key(key(KeyCode::Char('h')));
-        assert_eq!(fx.app.hidden_columns.len(), 1);
+        assert_eq!(fx.app.columns.hidden.len(), 1);
         fx.app.handle_key(key(KeyCode::Char('H')));
-        assert_eq!(fx.app.hidden_columns, hideable);
+        assert_eq!(fx.app.columns.hidden, hideable);
 
         fx.app.handle_key(key(KeyCode::Char('H')));
-        assert!(fx.app.hidden_columns.is_empty());
+        assert!(fx.app.columns.hidden.is_empty());
 
         fx.app.handle_key(key(KeyCode::Esc));
         let screen = render(&mut fx, 140, 30);
@@ -3618,7 +3621,7 @@ mod tests {
         assert!(header_x(&before, "Mean") < header_x(&before, "Schema"));
 
         fx.app.handle_key(key(KeyCode::Char('+')));
-        assert_eq!(fx.app.column_weights.get(&SortColumn::Schema), Some(&1));
+        assert_eq!(fx.app.columns.weights.get(&SortColumn::Schema), Some(&1));
         assert!(fx.app.status.contains("weight +1"));
         let after = render(&mut fx, 160, 60);
         assert!(
@@ -3627,11 +3630,11 @@ mod tests {
         );
 
         fx.app.handle_key(key(KeyCode::Char('=')));
-        assert_eq!(fx.app.column_weights.get(&SortColumn::Schema), Some(&2));
+        assert_eq!(fx.app.columns.weights.get(&SortColumn::Schema), Some(&2));
 
         fx.app.handle_key(key(KeyCode::Char('-')));
         fx.app.handle_key(key(KeyCode::Char('_')));
-        assert!(!fx.app.column_weights.contains_key(&SortColumn::Schema));
+        assert!(!fx.app.columns.weights.contains_key(&SortColumn::Schema));
         assert!(fx.app.status.contains("reset to 0"));
     }
 
@@ -3645,7 +3648,7 @@ mod tests {
         assert!(header_x(&before, "Mean") < header_x(&before, "Schema"));
 
         fx.app.handle_key(key(KeyCode::Char('5')));
-        assert_eq!(fx.app.column_weights.get(&SortColumn::Schema), Some(&5));
+        assert_eq!(fx.app.columns.weights.get(&SortColumn::Schema), Some(&5));
         assert!(
             fx.app.status.contains("Schema / database weight set to 5"),
             "status: {}",
@@ -3666,7 +3669,7 @@ mod tests {
 
         // 0 clears the weight and restores the default position.
         fx.app.handle_key(key(KeyCode::Char('0')));
-        assert!(!fx.app.column_weights.contains_key(&SortColumn::Schema));
+        assert!(!fx.app.columns.weights.contains_key(&SortColumn::Schema));
         assert!(
             fx.app
                 .status
@@ -3676,7 +3679,7 @@ mod tests {
         // Query stays unweighted.
         highlight_sort_column(&mut fx.app, SortColumn::Query);
         fx.app.handle_key(key(KeyCode::Char('9')));
-        assert!(!fx.app.column_weights.contains_key(&SortColumn::Query));
+        assert!(!fx.app.columns.weights.contains_key(&SortColumn::Query));
         assert!(fx.app.status.contains("Query is always first"));
         assert!(matches!(fx.app.popup, Some(Popup::Sort { .. })));
     }
@@ -3712,7 +3715,7 @@ mod tests {
 
         highlight_sort_column(&mut fx.app, SortColumn::Query);
         fx.app.handle_key(key(KeyCode::Char('+')));
-        assert!(!fx.app.column_weights.contains_key(&SortColumn::Query));
+        assert!(!fx.app.columns.weights.contains_key(&SortColumn::Query));
         assert!(fx.app.status.contains("always first"));
 
         let screen = render(&mut fx, 160, 60);
@@ -3768,7 +3771,7 @@ mod tests {
     fn weights_are_saved_by_w_even_when_unavailable() {
         let mut fx = fixture_engine(SourceProfile::server(Engine::MySql));
         // Blocks touched is not available on MySQL, but its weight must survive.
-        fx.app.column_weights.insert(SortColumn::BlocksTouched, 7);
+        fx.app.columns.weights.insert(SortColumn::BlocksTouched, 7);
         fx.app.handle_key(key(KeyCode::Char('s')));
         highlight_sort_column(&mut fx.app, SortColumn::Schema);
         fx.app.handle_key(key(KeyCode::Char('+')));
