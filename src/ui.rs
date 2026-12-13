@@ -4140,7 +4140,13 @@ mod tests {
         assert!(timeline.contains("Query timeline"));
         assert!(timeline.contains("Mean latency"));
         assert!(timeline.contains("Plan changes (2)"));
-        assert!(timeline.contains("P2"));
+        assert!(timeline.contains("▸P2"));
+
+        // Moving up to P1 shifts the pinned badge on the chart from ▸P2 to ▸P1.
+        fx.app.handle_key(key(KeyCode::Char('k')));
+        let timeline_p1 = render(&mut fx, 140, 40);
+        assert!(timeline_p1.contains("▸P1"));
+        fx.app.handle_key(key(KeyCode::Char('j')));
 
         // Switch metric with `m` -> Rows exam / call, and window with `[`.
         fx.app.handle_key(key(KeyCode::Char('m')));
@@ -4159,6 +4165,14 @@ mod tests {
         fx.app.handle_key(key(KeyCode::Tab));
         let segs_screen = render(&mut fx, 140, 40);
         assert!(segs_screen.contains("Counter reset"));
+        assert!(segs_screen.contains("S5: 14"));
+
+        // Stepping up onto the reset row highlights it with ▸R on the chart.
+        fx.app.handle_key(key(KeyCode::Char('k')));
+        fx.app.handle_key(key(KeyCode::Char('k')));
+        fx.app.handle_key(key(KeyCode::Char('k')));
+        let reset_screen = render(&mut fx, 140, 40);
+        assert!(reset_screen.contains("▸R"));
 
         // Esc closes the Timeline popup back to the History tab.
         fx.app.handle_key(key(KeyCode::Esc));
