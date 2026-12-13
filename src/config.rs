@@ -1,3 +1,4 @@
+use crate::history_store;
 use crate::store;
 use crate::tab::Tab;
 use anyhow::{Context, Result, bail};
@@ -12,6 +13,9 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_CONFIG_FILE: &str = "db_tools.toml";
 pub const DEFAULT_REFRESH_SECS: u64 = 10;
+pub const DEFAULT_HISTORY_INTERVAL_SECS: u64 = 30;
+pub const DEFAULT_HISTORY_PLAN_CHECK_SECS: u64 = 300;
+pub const DEFAULT_HISTORY_RETENTION_DAYS: u32 = 30;
 
 /// Template written by “flush settings”: the shipped sample, embedded at build
 /// time so resetting always restores the built-in defaults, even after the
@@ -27,7 +31,52 @@ struct Config {
     fetch: FetchConfig,
     store: StoreConfig,
     explain: ExplainConfig,
+    history: HistoryConfig,
     startup: StartupConfig,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct HistoryConfig {
+    enabled: bool,
+    path: PathBuf,
+    interval_secs: u64,
+    plan_check_secs: u64,
+    retention_days: u32,
+}
+
+impl Default for HistoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            path: PathBuf::from(history_store::DEFAULT_HISTORY_FILE),
+            interval_secs: DEFAULT_HISTORY_INTERVAL_SECS,
+            plan_check_secs: DEFAULT_HISTORY_PLAN_CHECK_SECS,
+            retention_days: DEFAULT_HISTORY_RETENTION_DAYS,
+        }
+    }
+}
+
+/// Resolved history-tracking settings shared across CLI, config, and TUI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistorySettings {
+    pub enabled: bool,
+    pub path: PathBuf,
+    pub interval_secs: u64,
+    pub plan_check_secs: u64,
+    pub retention_days: u32,
+}
+
+impl Default for HistorySettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            path: PathBuf::from(history_store::DEFAULT_HISTORY_FILE),
+            interval_secs: DEFAULT_HISTORY_INTERVAL_SECS,
+            plan_check_secs: DEFAULT_HISTORY_PLAN_CHECK_SECS,
+            retention_days: DEFAULT_HISTORY_RETENTION_DAYS,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -148,6 +197,15 @@ impl Config {
         if self.store.path.as_os_str().is_empty() {
             bail!("store.path must not be empty");
         }
+        if self.history.path.as_os_str().is_empty() {
+            bail!("history.path must not be empty");
+        }
+        if self.history.interval_secs == 0 {
+            bail!("history.interval_secs must be at least 1");
+        }
+        if self.history.plan_check_secs == 0 {
+            bail!("history.plan_check_secs must be at least 1");
+        }
         Ok(())
     }
 }
@@ -163,6 +221,7 @@ pub struct LoadedConfig {
 #[derive(Debug, Clone, Default)]
 pub struct Overrides {
     pub store: Option<PathBuf>,
+    pub history_store: Option<PathBuf>,
     pub refresh_secs: Option<u64>,
     pub max_rows: Option<usize>,
 }
@@ -183,6 +242,7 @@ pub struct Settings {
     pub column_weights: ColumnWeights,
     pub max_rows: usize,
     pub store_path: PathBuf,
+    pub history: HistorySettings,
     pub startup_tab: Tab,
     pub explain_query_position: ExplainQueryPosition,
 }
@@ -210,6 +270,30 @@ impl LoadedConfig {
         };
         if store_path.as_os_str().is_empty() {
             bail!("store path must not be empty");
+        }
+
+        let history_path = match &overrides.history_store {
+            Some(path) => path.clone(),
+            None => {
+                let path = &self.config.history.path;
+                if path.as_os_str().is_empty() {
+                    bail!("history.path must not be empty");
+                }
+                if path.is_absolute() || self.base_dir == Path::new(".") {
+                    path.clone()
+                } else {
+                    self.base_dir.join(path)
+                }
+            }
+        };
+        if history_path.as_os_str().is_empty() {
+            bail!("history store path must not be empty");
+        }
+        if self.config.history.interval_secs == 0 {
+            bail!("history.interval_secs must be at least 1");
+        }
+        if self.config.history.plan_check_secs == 0 {
+            bail!("history.plan_check_secs must be at least 1");
         }
 
         let (refresh_enabled, refresh_secs) = match overrides.refresh_secs {
@@ -246,6 +330,13 @@ impl LoadedConfig {
             column_weights,
             max_rows,
             store_path,
+            history: HistorySettings {
+                enabled: self.config.history.enabled,
+                path: history_path,
+                interval_secs: self.config.history.interval_secs,
+                plan_check_secs: self.config.history.plan_check_secs,
+                retention_days: self.config.history.retention_days,
+            },
             startup_tab: self.config.startup.tab,
             explain_query_position: self.config.explain.query_position,
         })
@@ -268,6 +359,7 @@ pub struct PersistedSettings {
     pub column_weights: ColumnWeights,
     pub max_rows: usize,
     pub store_path: PathBuf,
+    pub history: HistorySettings,
     pub startup_tab: Tab,
     pub explain_query_position: ExplainQueryPosition,
 }
@@ -308,6 +400,13 @@ pub fn write_settings(path: impl AsRef<Path>, values: &PersistedSettings) -> Res
         },
         explain: ExplainConfig {
             query_position: values.explain_query_position,
+        },
+        history: HistoryConfig {
+            enabled: values.history.enabled,
+            path: store_path_for_config(path, &values.history.path),
+            interval_secs: values.history.interval_secs.max(1),
+            plan_check_secs: values.history.plan_check_secs.max(1),
+            retention_days: values.history.retention_days,
         },
         startup: StartupConfig {
             tab: values.startup_tab,
@@ -624,7 +723,7 @@ mod tests {
             missing.is_empty(),
             "missing from db_tools.toml.sample: {missing:?}"
         );
-        assert_eq!(all.len(), 6, "sections checked");
+        assert_eq!(all.len(), 7, "sections checked");
     }
 
     #[test]
@@ -827,6 +926,7 @@ mod write_tests {
             column_weights: BTreeMap::from([(SortColumn::TotalTime, 10), (SortColumn::Calls, 1)]),
             max_rows: 123,
             store_path: store_path.clone(),
+            history: HistorySettings::default(),
             startup_tab: Tab::Views,
             explain_query_position: ExplainQueryPosition::First,
         };
@@ -905,6 +1005,7 @@ mod write_tests {
             column_weights: settings.column_weights,
             max_rows: settings.max_rows,
             store_path: settings.store_path,
+            history: settings.history,
             startup_tab: settings.startup_tab,
             explain_query_position: settings.explain_query_position,
         };
@@ -928,6 +1029,7 @@ mod write_tests {
             column_weights: BTreeMap::new(),
             max_rows: 10,
             store_path: store_path.clone(),
+            history: HistorySettings::default(),
             startup_tab: Tab::Queries,
             explain_query_position: ExplainQueryPosition::After,
         };
@@ -972,6 +1074,7 @@ mod write_tests {
             column_weights: BTreeMap::new(),
             max_rows: 10,
             store_path: dir.path().join("views.sqlite3"),
+            history: HistorySettings::default(),
             startup_tab: Tab::Queries,
             explain_query_position: ExplainQueryPosition::After,
         };

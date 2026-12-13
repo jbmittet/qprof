@@ -51,6 +51,20 @@ path = "db_tools_views.sqlite3"
 # "after" = below the execution plan (default), "first" = above the breakdown.
 query_position = "after"
 
+[history]
+# Record coalesced query-performance segments and plan changes while the TUI runs.
+enabled = true
+# SQLite file holding performance history and structural plan versions.
+# Relative paths are relative to this file.
+path = "db_tools_history.sqlite3"
+# Minimum seconds between history recordings while the TUI refreshes (at least 1).
+interval_secs = 30
+# Minimum seconds between automatic background EXPLAIN checks on active watched
+# queries (a metric regime shift triggers an immediate check regardless).
+plan_check_secs = 300
+# Prune metric segments older than this many days on startup (0 keeps forever).
+retention_days = 30
+
 [startup]
-# Tab opened at startup: queries, sessions or views.
+# Tab opened at startup: queries, sessions, views or history.
 tab = "queries"

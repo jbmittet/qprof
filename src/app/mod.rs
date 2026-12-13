@@ -1,26 +1,30 @@
-use crate::config::ExplainQueryPosition;
+use crate::config::{ExplainQueryPosition, HistorySettings};
 use crate::detail::Doc;
+use crate::history_store::{HistoryStore, TrackedQuerySummary};
 use crate::store::Store;
 use crate::tab::Tab;
 use crate::ui::Clamped;
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, Utc};
+use db_tools_core::history::DigestIdentity;
 use db_tools_core::model::{
     ColumnLabels, ColumnWeights, FilterSet, QueryRow, SavedView, SessionRow, SortColumn, SortSpec,
     SourceProfile, TableSchema, sort_rows,
 };
 use db_tools_core::rates;
 use db_tools_db::worker::{DbHandle, DbPayload, DbRequest, DbResponse, RequestId};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 mod columns;
 mod details;
+mod history;
 mod input;
 mod settings;
 mod views;
 
 pub use columns::ColumnLayout;
+pub use history::{HistoryPanel, HistoryViewState};
 pub use views::{FILTER_FIELDS, FilterForm};
 
 /// Startup values resolved from the settings file and CLI overrides.
@@ -41,6 +45,10 @@ pub struct StartupSettings {
     pub max_rows: usize,
     /// Where the colored query appears in the EXPLAIN popup.
     pub explain_query_position: ExplainQueryPosition,
+    /// History recording & retention configuration.
+    pub history: HistorySettings,
+    /// Target key scoping local history rows to this database server.
+    pub target_key: String,
     /// Target of the TUI "save settings" action.
     pub config_path: PathBuf,
 }
@@ -58,6 +66,8 @@ impl Default for StartupSettings {
             refresh_secs: 10,
             max_rows: 5000,
             explain_query_position: ExplainQueryPosition::After,
+            history: HistorySettings::default(),
+            target_key: "demo".to_string(),
             config_path: PathBuf::from("db_tools.toml"),
         }
     }
@@ -105,6 +115,10 @@ pub enum Popup {
         id: i64,
         name: String,
     },
+    ConfirmDeleteHistory {
+        query_id: i64,
+        preview: String,
+    },
     ConfirmResetSettings {
         path: PathBuf,
     },
@@ -124,6 +138,7 @@ pub enum Popup {
         /// Some for query details so `x` can run EXPLAIN; None for session/view details.
         plan_query: Option<Box<QueryRow>>,
     },
+    History(Box<HistoryViewState>),
     Error {
         title: String,
         body: String,
@@ -141,6 +156,8 @@ struct Pending {
     sessions: Option<RequestId>,
     /// EXPLAIN for the query detail opened as `detail_seq`.
     explain: Option<(RequestId, u64)>,
+    /// Background EXPLAIN FORMAT=JSON for history plan-change detection.
+    history_plan: Option<(RequestId, i64)>,
     schemas: Option<SchemaRequest>,
 }
 
@@ -164,6 +181,9 @@ pub struct App {
     /// whether the detail that asked for them is still the one on screen.
     detail_seq: u64,
     pub store: Store,
+    pub history_store: HistoryStore,
+    pub history_target_id: i64,
+    pub history_settings: HistorySettings,
     /// What we are connected to: dialect (if a server) and reported counters.
     pub profile: SourceProfile,
     pub connection: String,
@@ -172,6 +192,8 @@ pub struct App {
     pub rows: Vec<QueryRow>,
     pub sessions: Vec<SessionRow>,
     pub views: Vec<SavedView>,
+    pub history_items: Vec<TrackedQuerySummary>,
+    pub watched_digests: HashSet<DigestIdentity>,
     pub filter: FilterSet,
     pub sort: SortSpec,
     /// Label style, pinned/hidden columns, weights and window offset.
@@ -179,13 +201,20 @@ pub struct App {
     pub q_selected: usize,
     pub s_selected: usize,
     pub v_selected: usize,
+    pub h_selected: usize,
     /// Catalog metadata cached for this session, keyed by (default schema, requested table).
     pub schema_cache: HashMap<(Option<String>, String), TableSchema>,
     pub popup: Option<Popup>,
     /// Plan and scroll position cached while the current query detail is open.
     explain_cache: Option<ExplainCache>,
-    /// The query detail to return to when the EXPLAIN popup is closed.
+    /// The query detail (or history view) to return to when a nested detail popup closes.
     detail_back: Option<Box<Popup>>,
+    /// The query detail to return to when the History popup closes.
+    history_back: Option<Box<Popup>>,
+    /// Queue of watched queries awaiting a background EXPLAIN check.
+    pending_plan_queue: VecDeque<(i64, QueryRow)>,
+    /// When we last wrote a history snapshot from the TUI.
+    last_history_record: Option<Instant>,
     pub status: String,
     pub status_is_error: bool,
     pub last_refresh: Option<DateTime<Local>>,
@@ -211,6 +240,7 @@ impl App {
     pub fn new(
         db: DbHandle,
         store: Store,
+        history_store: HistoryStore,
         profile: SourceProfile,
         connection: String,
         startup: StartupSettings,
@@ -241,12 +271,20 @@ impl App {
                 sort.summary()
             )
         });
+        let now_ts = Utc::now().timestamp();
+        let history_target_id = history_store
+            .ensure_target(&startup.target_key, profile.engine, &connection, now_ts)
+            .unwrap_or(1);
+        let _ = history_store.prune_older_than(startup.history.retention_days, now_ts);
         let mut app = Self {
             db,
             pending: Pending::default(),
             deferred_status,
             detail_seq: 0,
             store,
+            history_store,
+            history_target_id,
+            history_settings: startup.history,
             profile,
             connection,
             tab: startup.tab,
@@ -254,16 +292,22 @@ impl App {
             rows: Vec::new(),
             sessions: Vec::new(),
             views: Vec::new(),
+            history_items: Vec::new(),
+            watched_digests: HashSet::new(),
             filter: FilterSet::default(),
             sort,
             columns,
             q_selected: 0,
             s_selected: 0,
             v_selected: 0,
+            h_selected: 0,
             schema_cache: HashMap::new(),
             popup: None,
             explain_cache: None,
             detail_back: None,
+            history_back: None,
+            pending_plan_queue: VecDeque::new(),
+            last_history_record: None,
             status: String::new(),
             status_is_error: false,
             last_refresh: None,
@@ -280,6 +324,7 @@ impl App {
             rate_window: None,
         };
         app.reload_views();
+        app.reload_history_summaries();
         app.refresh_queries();
         if app.tab == Tab::Sessions {
             app.refresh_sessions();
@@ -314,6 +359,10 @@ impl App {
             Tab::Queries => self.refresh_queries(),
             Tab::Sessions => self.refresh_sessions(),
             Tab::Views => self.reload_views(),
+            Tab::History => {
+                self.refresh_queries();
+                self.reload_history_summaries();
+            }
         }
     }
 
@@ -351,7 +400,11 @@ impl App {
     /// True while any database request is in flight.
     pub fn has_pending(&self) -> bool {
         let p = &self.pending;
-        p.queries.is_some() || p.sessions.is_some() || p.explain.is_some() || p.schemas.is_some()
+        p.queries.is_some()
+            || p.sessions.is_some()
+            || p.explain.is_some()
+            || p.history_plan.is_some()
+            || p.schemas.is_some()
     }
 
     fn apply_response(&mut self, response: DbResponse) {
@@ -376,6 +429,7 @@ impl App {
                     self.snapshot_at = Some(now);
                     self.rows_all = rows;
                     self.recompute();
+                    self.record_queries_for_history();
                     self.mark_refreshed(elapsed);
                     match self.deferred_status.take() {
                         Some(notice) => self.set_status(notice),
@@ -411,6 +465,13 @@ impl App {
         } else if self.pending.explain.is_some_and(|(pid, _)| pid == id) {
             let (_, seq) = self.pending.explain.take().expect("checked above");
             self.finish_explain(seq, result);
+        } else if self
+            .pending
+            .history_plan
+            .is_some_and(|(pid, _)| pid == id)
+        {
+            let (_, query_id) = self.pending.history_plan.take().expect("checked above");
+            self.finish_history_plan(query_id, result);
         } else if let Some(request) = self.pending.schemas.take_if(|r| r.id == id) {
             self.finish_schemas(request, result);
         }
@@ -451,6 +512,9 @@ impl App {
         self.q_selected = self.q_selected.min(self.rows.len().saturating_sub(1));
         self.s_selected = self.s_selected.min(self.sessions.len().saturating_sub(1));
         self.v_selected = self.v_selected.min(self.views.len().saturating_sub(1));
+        self.h_selected = self
+            .h_selected
+            .min(self.history_items.len().saturating_sub(1));
     }
 
     pub fn switch_tab(&mut self, tab: Tab) {
@@ -458,6 +522,7 @@ impl App {
         match tab {
             Tab::Sessions if !self.sessions_loaded => self.refresh_sessions(),
             Tab::Views => self.reload_views(),
+            Tab::History => self.reload_history_summaries(),
             _ => {}
         }
     }
@@ -472,7 +537,7 @@ impl App {
         if self.quit || !self.auto_refresh || self.popup.is_some() || self.refresh_secs == 0 {
             return false;
         }
-        if matches!(self.tab, Tab::Queries | Tab::Sessions)
+        if matches!(self.tab, Tab::Queries | Tab::Sessions | Tab::History)
             && self.last_fetch.elapsed() >= Duration::from_secs(self.refresh_secs)
         {
             self.refresh_current();

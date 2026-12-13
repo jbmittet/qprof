@@ -1,6 +1,7 @@
 use crate::app::{App, FILTER_FIELDS, FilterForm, PathAction, Popup};
 use crate::palette;
 use crate::tab::Tab;
+use crate::ui_history;
 use chrono::{DateTime, Local, Utc};
 use db_tools_core::fmt::{fmt_compact, fmt_compact_opt, fmt_ms, fmt_rate};
 use db_tools_core::model::{
@@ -35,6 +36,7 @@ pub struct ViewState {
     q_table: TableState,
     s_table: TableState,
     v_table: TableState,
+    h_table: TableState,
 }
 
 /// Values the renderer had to fit to the actual screen. `App::apply_clamped`
@@ -67,6 +69,7 @@ pub fn draw(f: &mut Frame, app: &App, view: &mut ViewState) -> Clamped {
         }
         Tab::Sessions => draw_sessions(f, app, &mut view.s_table, chunks[1]),
         Tab::Views => draw_views(f, app, &mut view.v_table, chunks[1]),
+        Tab::History => ui_history::draw_history_tab(f, app, &mut view.h_table, chunks[1]),
     }
     draw_footer(f, app, chunks[2]);
 
@@ -87,6 +90,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         (Tab::Queries, "Queries"),
         (Tab::Sessions, "Sessions"),
         (Tab::Views, "Saved views"),
+        (Tab::History, "History"),
     ]
     .into_iter()
     .enumerate()
@@ -121,6 +125,10 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         }
         Tab::Sessions => format!("{} sessions", app.sessions.len()),
         Tab::Views => format!("{} views", app.views.len()),
+        Tab::History => {
+            let watched = app.history_items.iter().filter(|i| i.watched).count();
+            format!("{} tracked ({watched} ★)", app.history_items.len())
+        }
     };
     let filter_summary = if app.filter.is_empty() {
         "none".to_string()
@@ -574,10 +582,20 @@ fn draw_queries(f: &mut Frame, app: &App, state: &mut TableState, area: Rect) ->
         .rows
         .iter()
         .map(|r| {
+            let watched = app.is_row_watched(r);
             TuiRow::new(
                 rendered
                     .iter()
-                    .map(|column| (spec_for(*column).cell)(r))
+                    .map(|column| {
+                        if *column == SortColumn::Query && watched {
+                            Cell::from(Line::from(vec![
+                                Span::styled("★ ", Style::default().fg(Color::Yellow)),
+                                Span::raw(single_line(&r.query)),
+                            ]))
+                        } else {
+                            (spec_for(*column).cell)(r)
+                        }
+                    })
                     .collect::<Vec<_>>(),
             )
         })
@@ -934,18 +952,21 @@ fn column_window_overflows(app: &App, width: u16) -> bool {
 /// footer never advertises a shortcut that does nothing.
 fn footer_hints(app: &App, cols_overflow: bool) -> (&'static str, &'static str) {
     const GLOBAL: &str =
-        "1-3/Tab · j/k · Enter · r refresh · A auto · I delay · W save · ? help · q quit";
+        "1-4/Tab · j/k · Enter · r refresh · A auto · I delay · W save · ? help · q quit";
     match &app.popup {
         None => {
             let context = match app.tab {
                 Tab::Queries if cols_overflow => {
-                    "Queries: s sort · ←→ cols · f filter · c clear · Ctrl+S save view · y copy SQL"
+                    "Queries: s sort · ←→ cols · f filter · c clear · w watch · t timeline · Ctrl+S view · y SQL"
                 }
                 Tab::Queries => {
-                    "Queries: s sort · f filter · c clear · Ctrl+S save view · y copy SQL"
+                    "Queries: s sort · f filter · c clear · w watch · t timeline · Ctrl+S view · y SQL"
                 }
                 Tab::Sessions => "Sessions: Enter full statement · y copy statement",
                 Tab::Views => "Views: Enter apply · n save · d delete · e/E export · i import",
+                Tab::History => {
+                    "History: Enter timeline · w watch · x check plan · d delete · y copy SQL"
+                }
             };
             (GLOBAL, context)
         }
@@ -961,6 +982,7 @@ fn footer_hints(app: &App, cols_overflow: bool) -> (&'static str, &'static str) 
         Some(Popup::SaveView { .. }) => ("Type a view name · Enter save · Esc cancel", ""),
         Some(Popup::ConfirmOverwrite { .. }) => ("y/Enter overwrite · n/Esc cancel", ""),
         Some(Popup::ConfirmDelete { .. }) => ("y/Enter delete · n/Esc cancel", ""),
+        Some(Popup::ConfirmDeleteHistory { .. }) => ("y/Enter delete history · n/Esc cancel", ""),
         Some(Popup::ConfirmResetSettings { .. }) => ("y/Enter reset settings · n/Esc cancel", ""),
         Some(Popup::RefreshInterval { .. }) => (
             "Interval: type seconds · Enter apply · W apply & save · Esc cancel",
@@ -975,7 +997,7 @@ fn footer_hints(app: &App, cols_overflow: bool) -> (&'static str, &'static str) 
                 )
             } else if plan_query.is_some() {
                 (
-                    "Detail: ↑↓/PgDn · x EXPLAIN · y SQL · Y panel · A auto · W save · Esc close",
+                    "Detail: ↑↓/PgDn · x EXPLAIN · t timeline · w watch · y SQL · Y panel · Esc",
                     "",
                 )
             } else {
@@ -985,6 +1007,10 @@ fn footer_hints(app: &App, cols_overflow: bool) -> (&'static str, &'static str) 
                 )
             }
         }
+        Some(Popup::History(_)) => (
+            "Timeline: ←→/m metric · [/] window · Tab plans/segments · Enter inspect · x plan · w watch · Esc",
+            "",
+        ),
         Some(Popup::Error { .. }) => ("Error: A auto · W save · y copy · Esc/Enter close", ""),
     }
 }
@@ -1021,8 +1047,8 @@ fn draw_popup(f: &mut Frame, app: &App, popup: &Popup) -> Option<u16> {
             let items: Vec<Line> = vec![
                 help_line("Global", ""),
                 help_line(
-                    "1 / 2 / 3, Tab",
-                    "switch between Queries, Sessions and Saved views",
+                    "1 / 2 / 3 / 4, Tab",
+                    "switch between Queries, Sessions, Saved views and History",
                 ),
                 help_line("r / R", "refresh current tab / refresh everything"),
                 help_line("A", "toggle auto-refresh"),
@@ -1057,6 +1083,14 @@ fn draw_popup(f: &mut Frame, app: &App, popup: &Popup) -> Option<u16> {
                     "query details: full text, metrics, diagnosis, table columns/indexes",
                 ),
                 help_line("x (in a detail)", "EXPLAIN; cached until the detail closes"),
+                help_line(
+                    "w",
+                    "watch/unwatch a query (tracks coalesced metrics + EXPLAIN plan changes)",
+                ),
+                help_line(
+                    "t",
+                    "open the query performance timeline, chart and plan-change log",
+                ),
                 help_line(
                     "Esc (in EXPLAIN)",
                     "return to the query detail; the plan stays cached",
@@ -1287,6 +1321,19 @@ fn draw_popup(f: &mut Frame, app: &App, popup: &Popup) -> Option<u16> {
                 "y/Enter delete · n/Esc cancel",
             );
         }
+        Popup::ConfirmDeleteHistory { preview, .. } => {
+            let area = centered(f.area(), 70, 7);
+            let text = vec![Line::from(format!(
+                "Delete all recorded history and plans for \"{preview}\"?"
+            ))];
+            render_popup_paragraph(
+                f,
+                area,
+                " Delete query history? ",
+                Paragraph::new(text).wrap(Wrap { trim: false }),
+                "y/Enter delete · n/Esc cancel",
+            );
+        }
         Popup::ConfirmResetSettings { path } => {
             let area = centered(f.area(), 76, 8);
             let text = vec![
@@ -1457,6 +1504,9 @@ fn draw_popup(f: &mut Frame, app: &App, popup: &Popup) -> Option<u16> {
                 f.render_stateful_widget(scrollbar, scrollbar_area, &mut state);
             }
             return Some(scroll);
+        }
+        Popup::History(state) => {
+            ui_history::draw_history_popup(f, app, state);
         }
         Popup::Error { title, body } => {
             let area = centered(
@@ -1722,9 +1772,17 @@ mod tests {
         ));
         let config_path = store_path.with_extension("toml");
         let store = Store::open(&store_path).unwrap();
+        let history_store = crate::history_store::HistoryStore::open_in_memory().unwrap();
         let mut startup = startup;
         startup.config_path = config_path.clone();
-        let app = App::new(db, store, profile, "synthetic demo dataset".into(), startup);
+        let app = App::new(
+            db,
+            store,
+            history_store,
+            profile,
+            "synthetic demo dataset".into(),
+            startup,
+        );
         Fixture {
             app,
             view: ViewState::default(),
@@ -2775,7 +2833,7 @@ mod tests {
     fn footer_global_shortcuts_are_the_same_on_every_tab() {
         let mut fx = fixture();
         let global =
-            "1-3/Tab · j/k · Enter · r refresh · A auto · I delay · W save · ? help · q quit";
+            "1-4/Tab · j/k · Enter · r refresh · A auto · I delay · W save · ? help · q quit";
 
         fx.app.handle_key(key(KeyCode::Char('1')));
         let queries = render(&mut fx, 140, 40);
@@ -2798,6 +2856,11 @@ mod tests {
         let views = render(&mut fx, 140, 40);
         assert!(views.contains(global));
         assert!(views.contains("Views: Enter apply"));
+
+        fx.app.handle_key(key(KeyCode::Char('4')));
+        let history = render(&mut fx, 140, 40);
+        assert!(history.contains(global));
+        assert!(history.contains("History: Enter timeline"));
 
         // The footer describes whatever a popup actually accepts.
         fx.app.handle_key(key(KeyCode::Char('1')));
@@ -4046,5 +4109,68 @@ mod tests {
                 .iter()
                 .any(|line| line.starts_with("Recent rate:") && line.contains("calls/s"))
         );
+    }
+
+    #[test]
+    fn watch_history_tab_timeline_chart_and_plan_diff_flow() {
+        let mut fx = fixture();
+        // Seed demo history into the fixture's in-memory history store.
+        let now_ts = chrono::Utc::now().timestamp();
+        let seeds = db_tools_db::demo::demo_seed_history(now_ts);
+        fx.app
+            .history_store
+            .seed_demo(fx.app.history_target_id, &seeds, now_ts)
+            .unwrap();
+        fx.app.reload_history_summaries();
+
+        // Queries tab marks watched queries with a star.
+        let screen = render(&mut fx, 140, 40);
+        assert!(screen.contains("4 History"));
+        assert!(screen.contains('★'));
+
+        // Switch to History tab (4): shows tracked queries, sparklines and trends.
+        fx.app.handle_key(key(KeyCode::Char('4')));
+        let history_tab = render(&mut fx, 140, 40);
+        assert!(history_tab.contains("History · 2 tracked"));
+        assert!(history_tab.contains("▼"));
+
+        // Enter opens the interactive Query Timeline & Graph popup.
+        fx.app.handle_key(key(KeyCode::Enter));
+        let timeline = render(&mut fx, 140, 40);
+        assert!(timeline.contains("Query timeline"));
+        assert!(timeline.contains("Mean latency"));
+        assert!(timeline.contains("Plan changes (2)"));
+        assert!(timeline.contains("P2"));
+
+        // Switch metric with `m` -> Rows exam / call, and window with `[`.
+        fx.app.handle_key(key(KeyCode::Char('m')));
+        let timeline_exam = render(&mut fx, 140, 40);
+        assert!(timeline_exam.contains("Rows exam / call"));
+
+        // Press Enter on the highlighted P2 plan version to inspect its diff.
+        fx.app.handle_key(key(KeyCode::Enter));
+        let plan_diff = render(&mut fx, 140, 40);
+        assert!(plan_diff.contains("Changes from P1 → P2"));
+        assert!(plan_diff.contains("idx_orders_created_at"));
+
+        // Esc returns to the Timeline popup, and Tab switches to Segments.
+        fx.app.handle_key(key(KeyCode::Esc));
+        assert!(matches!(fx.app.popup, Some(Popup::History(_))));
+        fx.app.handle_key(key(KeyCode::Tab));
+        let segs_screen = render(&mut fx, 140, 40);
+        assert!(segs_screen.contains("Counter reset"));
+
+        // Esc closes the Timeline popup back to the History tab.
+        fx.app.handle_key(key(KeyCode::Esc));
+        assert!(fx.app.popup.is_none());
+
+        // From Queries -> Query Detail -> `t` opens Timeline -> Esc returns to Detail.
+        fx.app.handle_key(key(KeyCode::Char('1')));
+        fx.app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(fx.app.popup, Some(Popup::Detail { .. })));
+        fx.app.handle_key(key(KeyCode::Char('t')));
+        assert!(matches!(fx.app.popup, Some(Popup::History(_))));
+        fx.app.handle_key(key(KeyCode::Esc));
+        assert!(matches!(fx.app.popup, Some(Popup::Detail { .. })));
     }
 }

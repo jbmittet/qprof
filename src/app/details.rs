@@ -17,8 +17,14 @@ impl App {
         let detail: Option<(Doc, Option<Box<QueryRow>>)> = match self.tab {
             Tab::Queries => self.rows.get(self.q_selected).cloned().map(|row| {
                 let (schemas, note) = self.table_schemas_for(&row);
-                let doc =
-                    detail::query_detail(&row, &schemas, note.as_deref(), self.profile.metrics);
+                let history_note = self.query_history_badge(&row);
+                let doc = detail::query_detail(
+                    &row,
+                    &schemas,
+                    note.as_deref(),
+                    history_note.as_deref(),
+                    self.profile.metrics,
+                );
                 (doc, Some(Box::new(row)))
             }),
             Tab::Sessions => self
@@ -29,6 +35,7 @@ impl App {
                 .views
                 .get(self.v_selected)
                 .map(|row| (detail::view_detail(row), None)),
+            Tab::History => None,
         };
         if let Some((doc, plan_query)) = detail {
             self.popup = Some(Popup::Detail {
@@ -92,7 +99,9 @@ impl App {
         };
         match result {
             Ok(DbPayload::Plan(report)) => {
+                let row_clone = (**row).clone();
                 let plan = detail::plan_detail(row, &report, self.explain_query_position);
+                let history_notice = self.record_interactive_plan(&row_clone, &report);
                 self.explain_cache = Some(ExplainCache {
                     plan: plan.clone(),
                     plan_scroll: 0,
@@ -103,9 +112,12 @@ impl App {
                     scroll: 0,
                     plan_query: None,
                 });
-                self.set_status(
-                    "EXPLAIN plan loaded (the statement was not executed; Esc goes back)",
-                );
+                match history_notice {
+                    Some(notice) => self.set_status(format!("{notice} (Esc goes back)")),
+                    None => self.set_status(
+                        "EXPLAIN plan loaded (the statement was not executed; Esc goes back)",
+                    ),
+                }
             }
             Ok(_) => unreachable!("explain request answered with another payload"),
             Err(e) => {
@@ -220,10 +232,12 @@ impl App {
             .cloned()
             .collect();
         let schemas = self.cached_schemas(&limited, &request.default_schema);
+        let history_note = self.query_history_badge(&request.row);
         let rebuilt = detail::query_detail(
             &request.row,
             &schemas,
             note.as_deref(),
+            history_note.as_deref(),
             self.profile.metrics,
         );
         let target = match self.detail_back.as_deref_mut() {
@@ -285,6 +299,41 @@ impl App {
                     return None;
                 }
                 self.set_status("EXPLAIN is only available for query details");
+            }
+            if matches!(key.code, KeyCode::Char('t'))
+                && !key.modifiers.contains(KeyModifiers::CONTROL)
+                && self.detail_back.is_none()
+                && let Some(row) = plan_query.as_deref().cloned()
+            {
+                let original = Popup::Detail {
+                    doc,
+                    scroll,
+                    plan_query,
+                };
+                self.open_history_for_row(&row, Some(original));
+                return None;
+            }
+            if matches!(key.code, KeyCode::Char('w'))
+                && !key.modifiers.contains(KeyModifiers::CONTROL)
+                && self.detail_back.is_none()
+                && let Some(row) = plan_query.as_deref().cloned()
+            {
+                let now_ts = chrono::Utc::now().timestamp();
+                self.toggle_watch_row(&row, now_ts);
+                let (schemas, note) = self.table_schemas_for(&row);
+                let history_note = self.query_history_badge(&row);
+                let rebuilt = detail::query_detail(
+                    &row,
+                    &schemas,
+                    note.as_deref(),
+                    history_note.as_deref(),
+                    self.profile.metrics,
+                );
+                return Some(Popup::Detail {
+                    doc: rebuilt,
+                    scroll,
+                    plan_query,
+                });
             }
             // Do not cap against logical lines: long plan lines wrap, and
             // the renderer clamps the offset to the wrapped height.

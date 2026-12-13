@@ -126,6 +126,7 @@ DATABASE_URL='postgres://user:pass@db.internal:5432/app' db_tools
 | `--engine <mysql\|postgres\|demo>` | Force the engine instead of URL detection |
 | `--config <PATH>` | TOML settings file (default `./db_tools.toml` if present; env `DB_TOOLS_CONFIG`) |
 | `--store <PATH>` | SQLite file for saved views (default: config or `./db_tools_views.sqlite3`) |
+| `--history-store <PATH>` | SQLite file for query performance history (default: config or `./db_tools_history.sqlite3`) |
 | `--refresh-secs <SECS>` | Auto-refresh interval; `0` disables (default: config or 10) |
 | `--max-rows <N>` | Aggregates fetched per refresh (default: config or 5000) |
 | `--demo` | Synthetic dataset; no server needed |
@@ -190,8 +191,15 @@ path = "db_tools_views.sqlite3" # relative to this file
 # or "first" above the cost breakdown.
 query_position = "after"
 
+[history]
+enabled = true
+path = "db_tools_history.sqlite3" # relative to this file
+interval_secs = 30                # throttle TUI history writes
+plan_check_secs = 300             # background EXPLAIN cadence for active watched queries
+retention_days = 30               # prune older segments on startup (0 keeps forever)
+
 [startup]
-tab = "queries"       # queries, sessions, views
+tab = "queries"       # queries, sessions, views, history
 ```
 
 Precedence is **CLI flags > settings file > built-in defaults**:
@@ -574,14 +582,16 @@ window of metric columns:
 
 | Key | Action |
 | --- | --- |
-| `1` `2` `3`, `Tab` / `Shift+Tab` | Queries / Sessions / Saved views |
+| `1` `2` `3` `4`, `Tab` / `Shift+Tab` | Queries / Sessions / Saved views / History |
 | `j` `k`, `↑` `↓`, `PgUp` `PgDn`, `Home` `End` (`g`/`G`) | move the selection / scroll a modal |
 | `←` `→` | slide the Queries column window; Query and sticky columns stay visible |
 | Mouse wheel | scroll long detail/EXPLAIN/help popups, or move the Queries/Sessions/Saved views selection |
 | `Enter` | query details (metrics, diagnosis, table schema/indexes) or session details; apply a saved view |
 | `y` | copy the relevant text: selected SQL on Queries/Sessions, SQL in a query detail, or the plain body of a plan/session/error popup |
 | `Y` | in a query/plan/session detail, copy the whole panel (metadata, diagnosis, schema and SQL), not only the SQL |
-| `x` | inside an open query detail: run/reopen EXPLAIN (cached until the detail closes) |
+| `x` | inside an open query detail: run/reopen EXPLAIN (cached until the detail closes); on History tab or timeline: capture/check live EXPLAIN plan |
+| `w` | watch/unwatch a query (tracks coalesced metrics + automatic background EXPLAIN plan checks; marked with `★`) |
+| `t` | open the Query timeline chart & plan-change log (from Queries, Query detail or History) |
 | `Esc` | close/cancel the current popup; in EXPLAIN, return to the query detail (plan stays cached) |
 | `s` | sort popup: choose a column (active sort key first, then pinned columns, then the rest, each group by weight; Query last); `d` previews/reorders with the highlighted direction; `Space` pins/unpins the highlighted column; `Enter` keeps it (or toggles the active column when `d` was not used); `Esc` restores the previous ordering; `A` and `W` still work |
 | `+` / `-` (or `=` / `_`) in the sort popup | raise/lower the highlighted column's display weight; `0` restores the default position; `W` saves |
@@ -866,6 +876,42 @@ Caveats:
 - Long plans are capped in the popup; the scrollbar and bottom-border percentage
   show the current position, and the footer shows how to scroll.
 
+## Query performance history and plan tracking
+
+While the TUI is running, refreshes automatically record coalesced per-digest
+metric history into a local SQLite database (`[history].path`, default
+`./db_tools_history.sqlite3`, or `--history-store`).
+
+- **Change-based coalescing**: consecutive refreshes with steady performance
+  are folded into a single segment by summing exact counter deltas (exact
+  weighted means, with an anchor check to detect gradual drift). Meaningful
+  shifts in latency, rows/blocks per call, no-index share, cache hit %, disk
+  temp/sort spills, plan changes, counter resets, or gaps over 30 minutes start
+  a new segment.
+- **Watch & plan tracking (`w`)**: press `w` on Queries (or inside a query
+  detail) to mark a digest with `★`. Watched queries run background
+  `EXPLAIN FORMAT=JSON` checks whenever their metric regime shifts or after
+  `[history].plan_check_secs` while active; manual `x` EXPLAINs also record
+  plan versions. Only structural plan changes (tables, join order, access type,
+  chosen index, key parts, filesort/temp/join-buffer flags) create a new plan
+  version — volatile cost and row estimates are ignored.
+- **Privacy**: on MySQL 8.0+, `QUERY_SAMPLE_TEXT` is used strictly in memory
+  for more accurate `EXPLAIN` plans; only normalized `DIGEST_TEXT`, numeric
+  segments, and literal-free structural plans are written to SQLite.
+- **History tab (`4`) and Timeline (`t` / `Enter`)**: lists tracked queries
+  with segment/plan counts, trend deltas, and inline sparklines. Opening a
+  query's timeline displays a Braille step chart with plan-change (`P1`, `P2`, …)
+  and counter-reset (`R`) markers, engine-filtered metric switching
+  (`←`/`→`/`m`), time-window selection (`[`/`]`), and inspectable plan diffs
+  (`Tab` switches between Plan changes and Segments; `Enter` opens the stored
+  plan and diff from the previous version).
+- **Demo mode (`--demo`)** seeds an in-memory multi-day history (including an
+  index-added improvement, a counter reset, and a regression) so you can try
+  the History tab and timeline without connecting to a server.
+
+For diagrams of the coalescing pipeline, structural plan hashing, and SQLite
+schema, see [ARCHITECTURE.md](ARCHITECTURE.md).
+
 ## Saved views and JSON sharing
 
 A saved view stores the filter set **and** the sort column/direction. In the
@@ -980,32 +1026,40 @@ notes it in the status line. Views never contain credentials.
 ## Project layout
 
 Cargo workspace; the crate boundaries keep the layering one-way
-(`db_tools_core` ← `db_tools_db` ← `db_tools`).
+(`db_tools_core` ← `db_tools_db` ← `db_tools`). See
+[ARCHITECTURE.md](ARCHITECTURE.md) for architecture diagrams and the history
+storage schema.
 
 ```
 crates/core/      db_tools_core: no terminal or database-driver dependencies
   model.rs        engine-neutral rows, filters, sorting, columns, PlanReport
+  rates.rs        per-refresh interval deltas (Calls/s, Time/s)
+  history.rs      coalesced metric segments, structural PlanSignature/SHA-256/diffs
   fmt.rs          number/duration/byte/cost formatting
   sql/            SQL lexing helpers, EXPLAIN validation, placeholders,
                   heuristic table extraction (sql/tables.rs)
   diagnose.rs     counter and SQL-pattern heuristics
   attribution.rs  SQL span scanning and table/clause attribution of plan steps
 crates/db/        db_tools_db: query-performance sources
-  lib.rs          QuerySource trait, URL detection/redaction
+  lib.rs          QuerySource trait, URL detection/redaction, target_key
   worker.rs       background DB thread (DbHandle) used by the TUI
   plan_common.rs  shared EXPLAIN cost roll-up / JSON helpers
   mysql/          performance_schema + information_schema provider, plan parsing
   postgres/       pg_stat_statements + pg_catalog provider, plan parsing
-  demo.rs         synthetic dataset for --demo and tests
+  demo.rs         synthetic dataset + seeded demo history for --demo and tests
 src/              db_tools binary (TUI)
   main.rs         CLI, settings/config resolution, connection setup, event loop
-  app.rs          application state, filters, saved-view actions, key handling
+  app/            application state split by concern (mod, input, columns,
+                  views, details, history, settings)
   ui.rs           ratatui rendering (tables, popups, details)
+  ui_history.rs   History tab and interactive Query timeline Braille chart
   palette.rs      terminal colors for plan-step attribution
   tab.rs          top-level tabs
   clipboard.rs    OSC 52 / native clipboard copy
   config.rs       TOML schema, loading, validation, save/reset, CLI precedence
   store.rs        SQLite saved views + JSON import/export
+  history_store.rs SQLite coalesced metric segments + plan versions
+ARCHITECTURE.md   workspace layering, coalescing pipeline & SQLite ER diagrams
 db_tools.toml.sample  committed settings template (all defaults)
 db_tools.toml         local active settings file (git-ignored)
 ```

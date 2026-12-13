@@ -5,6 +5,7 @@
 pub mod attribution;
 pub mod diagnose;
 pub mod fmt;
+pub mod history;
 pub mod model;
 pub mod rates;
 pub mod sql;

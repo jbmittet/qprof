@@ -13,6 +13,7 @@ impl App {
             Tab::Queries => self.rows.len(),
             Tab::Sessions => self.sessions.len(),
             Tab::Views => self.views.len(),
+            Tab::History => self.history_items.len(),
         }
     }
 
@@ -21,6 +22,7 @@ impl App {
             Tab::Queries => self.q_selected,
             Tab::Sessions => self.s_selected,
             Tab::Views => self.v_selected,
+            Tab::History => self.h_selected,
         }
     }
 
@@ -29,6 +31,7 @@ impl App {
             Tab::Queries => &mut self.q_selected,
             Tab::Sessions => &mut self.s_selected,
             Tab::Views => &mut self.v_selected,
+            Tab::History => &mut self.h_selected,
         }
     }
 
@@ -64,6 +67,11 @@ impl App {
                 .filter(|query| !query.trim().is_empty())
                 .map(|query| (query.to_string(), "session statement")),
             Tab::Views => None,
+            Tab::History => self
+                .history_items
+                .get(self.h_selected)
+                .filter(|item| !item.digest_text.trim().is_empty())
+                .map(|item| (item.digest_text.clone(), "query")),
         }
     }
 
@@ -209,6 +217,33 @@ impl App {
                 }
                 Popup::Help { scroll }
             }
+            Popup::History(mut state) => {
+                let delta: isize = match mouse.kind {
+                    MouseEventKind::ScrollUp => -1,
+                    MouseEventKind::ScrollDown => 1,
+                    _ => 0,
+                };
+                if delta != 0 {
+                    match state.panel {
+                        HistoryPanel::Plans if !state.history.plans.is_empty() => {
+                            let before = state.plan_selected;
+                            state.plan_selected = (state.plan_selected as isize + delta)
+                                .clamp(0, state.history.plans.len() as isize - 1)
+                                as usize;
+                            changed = state.plan_selected != before;
+                        }
+                        HistoryPanel::Segments if !state.history.segments.is_empty() => {
+                            let before = state.segment_selected;
+                            state.segment_selected = (state.segment_selected as isize + delta)
+                                .clamp(0, state.history.segments.len() as isize - 1)
+                                as usize;
+                            changed = state.segment_selected != before;
+                        }
+                        _ => {}
+                    }
+                }
+                Popup::History(state)
+            }
             other => other,
         };
         self.popup = Some(popup);
@@ -266,10 +301,12 @@ impl App {
             KeyCode::Char('1') => self.switch_tab(Tab::Queries),
             KeyCode::Char('2') => self.switch_tab(Tab::Sessions),
             KeyCode::Char('3') => self.switch_tab(Tab::Views),
+            KeyCode::Char('4') => self.switch_tab(Tab::History),
             KeyCode::Char('r') => self.refresh_current(),
             KeyCode::Char('R') => {
                 self.schema_cache.clear();
                 self.reload_views();
+                self.reload_history_summaries();
                 self.refresh_queries();
                 self.refresh_sessions();
             }
@@ -293,9 +330,34 @@ impl App {
                 self.recompute();
                 self.set_status("Filters cleared");
             }
+            KeyCode::Char('w') if matches!(self.tab, Tab::Queries | Tab::History) => {
+                self.toggle_watch_selected();
+            }
+            KeyCode::Char('t') if matches!(self.tab, Tab::Queries | Tab::History) => {
+                self.open_history_for_selected();
+            }
+            KeyCode::Char('x') if self.tab == Tab::History => {
+                self.trigger_plan_check_on_history_tab();
+            }
+            KeyCode::Char('d') if self.tab == Tab::History => {
+                if let Some(item) = self.history_items.get(self.h_selected) {
+                    let preview = item
+                        .digest_text
+                        .chars()
+                        .take(50)
+                        .collect::<String>()
+                        .replace('\n', " ");
+                    self.popup = Some(Popup::ConfirmDeleteHistory {
+                        query_id: item.query_id,
+                        preview,
+                    });
+                }
+            }
             KeyCode::Enter => {
                 if self.tab == Tab::Views {
                     self.apply_view(self.v_selected);
+                } else if self.tab == Tab::History {
+                    self.open_history_for_selected();
                 } else {
                     self.open_detail();
                 }
@@ -396,6 +458,17 @@ impl App {
                 }
                 _ => Some(Popup::ConfirmDelete { id, name }),
             },
+            Popup::ConfirmDeleteHistory { query_id, preview } => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    self.delete_history_entry(query_id);
+                    None
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    self.set_status("Delete cancelled");
+                    None
+                }
+                _ => Some(Popup::ConfirmDeleteHistory { query_id, preview }),
+            },
             Popup::ConfirmResetSettings { path } => match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                     self.reset_settings(&path);
@@ -416,6 +489,7 @@ impl App {
                 scroll,
                 plan_query,
             } => self.detail_popup_key(key, doc, scroll, plan_query),
+            Popup::History(state) => self.history_popup_key(key, state),
         }
     }
 

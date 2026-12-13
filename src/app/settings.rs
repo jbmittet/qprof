@@ -59,6 +59,7 @@ impl App {
             column_weights: self.columns.weights.clone(),
             max_rows: self.max_rows,
             store_path: self.store.path().to_path_buf(),
+            history: self.history_settings.clone(),
             startup_tab: self.tab,
             explain_query_position: self.explain_query_position,
         };

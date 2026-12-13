@@ -363,6 +363,7 @@ mod tests {
             first_seen: None,
             last_seen: None,
             interval: None,
+            ..Default::default()
         }
     }
 

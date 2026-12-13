@@ -6,6 +6,7 @@ use crate::plan_common::{
 };
 use anyhow::{Result, bail};
 use db_tools_core::fmt::fmt_int;
+use db_tools_core::history::{PlanSignature, PlanStep};
 use db_tools_core::model::{PlanCostBasis, PlanCostSource, PlanNode, PlanNodeKind, PlanReport};
 use db_tools_core::sql::line_has_function;
 use serde_json::Value;
@@ -143,6 +144,7 @@ pub fn postgres_json_plan_report(value: &Value, approximate: bool) -> Result<Pla
         total_cost: total,
     });
     cap_plan_lines(&mut lines, &mut nodes);
+    let signature = extract_postgres_plan_signature(plan);
 
     Ok(PlanReport {
         lines,
@@ -150,7 +152,82 @@ pub fn postgres_json_plan_report(value: &Value, approximate: bool) -> Result<Pla
         note: None,
         nodes,
         cost_basis,
+        signature: (!signature.is_empty()).then_some(signature),
+        ..Default::default()
     })
+}
+
+/// Build a cost-free, literal-free structural signature from PostgreSQL
+/// `EXPLAIN (FORMAT JSON)` output.
+pub fn postgres_json_plan_signature(value: &Value) -> Result<PlanSignature> {
+    let plan = match value {
+        Value::Array(items) => items.first().and_then(|item| item.get("Plan")),
+        _ => value.get("Plan"),
+    };
+    let Some(plan) = plan else {
+        bail!("PostgreSQL EXPLAIN JSON did not contain a Plan");
+    };
+    let sig = extract_postgres_plan_signature(plan);
+    if sig.is_empty() {
+        bail!("PostgreSQL EXPLAIN JSON contained no plan steps");
+    }
+    Ok(sig)
+}
+
+fn extract_postgres_plan_signature(plan: &Value) -> PlanSignature {
+    let mut steps = Vec::new();
+    walk_postgres_sig(plan, 0, &mut steps);
+    PlanSignature { steps }
+}
+
+fn walk_postgres_sig(node: &Value, depth: usize, steps: &mut Vec<PlanStep>) {
+    let Some(map) = node.as_object() else {
+        return;
+    };
+    let node_type = json_str(node, "Node Type").unwrap_or_else(|| "Plan".to_string());
+    let join_type = json_str(node, "Join Type");
+    let strategy = json_str(node, "Strategy");
+    let op = match (join_type, strategy) {
+        (Some(jt), _) => format!("{node_type} ({jt})"),
+        (None, Some(st)) => format!("{node_type} ({st})"),
+        (None, None) => node_type.clone(),
+    };
+    let table = json_str(node, "Relation Name").or_else(|| json_str(node, "CTE Name"));
+    let index = json_str(node, "Index Name");
+    let access = table.as_ref().map(|_| node_type.clone());
+
+    let mut flags = Vec::new();
+    if map.get("Parallel Aware").and_then(Value::as_bool) == Some(true)
+        || node_type.starts_with("Parallel ")
+    {
+        flags.push("parallel".to_string());
+    }
+    if json_str(node, "Sort Space Type")
+        .is_some_and(|s| s.eq_ignore_ascii_case("Disk"))
+    {
+        flags.push("disk_sort".to_string());
+    }
+    if json_u64(node, "Hash Batches").is_some_and(|b| b > 1) {
+        flags.push("hash_batches".to_string());
+    }
+    flags.sort();
+    flags.dedup();
+
+    steps.push(PlanStep {
+        depth,
+        op,
+        table,
+        access,
+        index,
+        key_parts: Vec::new(),
+        flags,
+    });
+
+    if let Some(Value::Array(children)) = map.get("Plans") {
+        for child in children {
+            walk_postgres_sig(child, depth + 1, steps);
+        }
+    }
 }
 
 fn build_postgres_json_node(
@@ -415,5 +492,52 @@ mod tests {
         let report = postgres_json_plan_report(&plan, false).unwrap();
         assert!(report.cost_basis.is_none());
         assert!(report.nodes.iter().all(|node| node.percent.is_none()));
+    }
+
+    #[test]
+    fn postgres_json_signature_ignores_costs_and_detects_index_switch() {
+        let seq_a = serde_json::json!([{
+            "Plan": {
+                "Node Type": "Seq Scan",
+                "Relation Name": "orders",
+                "Startup Cost": 0.0,
+                "Total Cost": 1200.0,
+                "Plan Rows": 50000,
+                "Plan Width": 64,
+                "Filter": "(status = 'open')"
+            }
+        }]);
+        let seq_b = serde_json::json!([{
+            "Plan": {
+                "Node Type": "Seq Scan",
+                "Relation Name": "orders",
+                "Startup Cost": 0.0,
+                "Total Cost": 98765.0,
+                "Plan Rows": 999999,
+                "Plan Width": 128,
+                "Filter": "(status = 'closed')"
+            }
+        }]);
+        let idx = serde_json::json!([{
+            "Plan": {
+                "Node Type": "Index Scan",
+                "Relation Name": "orders",
+                "Index Name": "idx_orders_status",
+                "Startup Cost": 0.42,
+                "Total Cost": 8.44,
+                "Plan Rows": 12,
+                "Plan Width": 64
+            }
+        }]);
+
+        let s1 = postgres_json_plan_signature(&seq_a).unwrap();
+        let s2 = postgres_json_plan_signature(&seq_b).unwrap();
+        let s3 = postgres_json_plan_signature(&idx).unwrap();
+        assert_eq!(s1.hash(), s2.hash());
+        assert_ne!(s1.hash(), s3.hash());
+        let diffs = db_tools_core::history::diff_signatures(&s1, &s3);
+        assert!(diffs
+            .iter()
+            .any(|d| d.contains("orders: Seq Scan → Index Scan (idx_orders_status)")));
     }
 }

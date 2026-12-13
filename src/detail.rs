@@ -4,10 +4,12 @@
 //! (`palette::styled_lines`), so this module has no terminal dependency.
 
 use crate::config::ExplainQueryPosition;
-use chrono::Local;
+use crate::history_store::QueryHistory;
+use chrono::{DateTime, Local};
 use db_tools_core::attribution::{self, Segment};
 use db_tools_core::diagnose;
 use db_tools_core::fmt::{empty_dash, fmt_bytes, fmt_cost, fmt_int, fmt_ms, fmt_opt, fmt_rate};
+use db_tools_core::history::{PlanSignature, before_after_summary, diff_signatures};
 use db_tools_core::model::{Metrics, PlanReport, QueryRow, SavedView, SessionRow, TableSchema};
 use std::collections::HashMap;
 
@@ -71,6 +73,7 @@ pub fn query_detail(
     row: &QueryRow,
     schemas: &[TableSchema],
     schema_note: Option<&str>,
+    history_note: Option<&str>,
     metrics: Metrics,
 ) -> Doc {
     // Engine-specific sections: MySQL-only lines when connected to MySQL,
@@ -146,6 +149,10 @@ pub fn query_detail(
             "Disk temp (MySQL):     {}",
             fmt_opt(row.tmp_disk_tables)
         ));
+        lines.push(format!(
+            "Sort merges (MySQL):   {}",
+            fmt_opt(row.sort_merge_passes)
+        ));
     }
     if show_pg {
         lines.push(format!(
@@ -158,6 +165,13 @@ pub fn query_detail(
                 .map(|v| format!("{v:.1}%"))
                 .unwrap_or_else(|| "—".into())
         ));
+        lines.push(format!(
+            "Temp blocks (PG):      {}",
+            fmt_opt(row.temp_blks_written)
+        ));
+    }
+    if let Some(note) = history_note {
+        lines.push(format!("History:       {note}"));
     }
     if show_mysql {
         lines.push(format!(
@@ -185,6 +199,7 @@ pub fn query_detail(
         }
     }
     lines.push("  Press x to run EXPLAIN (plan only; the statement is not executed).".to_string());
+    lines.push("  Press t for performance timeline · w to watch/unwatch.".to_string());
 
     lines.push(String::new());
     lines.push("Query:".to_string());
@@ -612,6 +627,92 @@ pub fn view_detail(view: &SavedView) -> Doc {
     Doc::from_lines(format!("Saved view — {}", view.name), lines)
 }
 
+pub fn plan_version_detail(history: &QueryHistory, index: usize, metrics: Metrics) -> Doc {
+    let Some(plan) = history.plans.get(index) else {
+        return Doc::from_lines("Plan version", vec!["Plan version not found.".to_string()]);
+    };
+    let label = format!("P{}", index + 1);
+    let captured = DateTime::from_timestamp(plan.captured_at, 0)
+        .map(|dt| {
+            dt.with_timezone(&Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_else(|| plan.captured_at.to_string());
+    let short_hash = &plan.plan_hash[..plan.plan_hash.len().min(12)];
+
+    let mut doc = Doc {
+        title: format!(
+            "Plan {label} ({}) — {}…",
+            plan.plan_source.badge(),
+            history
+                .digest_text
+                .chars()
+                .take(40)
+                .collect::<String>()
+                .replace('\n', " ")
+        ),
+        lines: Vec::new(),
+    };
+    doc.push(format!("Version:       {label} of {}", history.plans.len()));
+    doc.push(format!("Captured at:   {captured}"));
+    doc.push(format!(
+        "Plan source:   {} ({})",
+        plan.plan_source.badge(),
+        match plan.plan_source {
+            db_tools_core::history::PlanSource::SampleText =>
+                "in-memory MySQL QUERY_SAMPLE_TEXT; literals not stored",
+            db_tools_core::history::PlanSource::DigestApprox =>
+                "normalized digest text with placeholders replaced",
+            db_tools_core::history::PlanSource::Demo => "synthetic demo plan",
+        }
+    ));
+    doc.push(format!("Plan hash:     {short_hash}"));
+    doc.push(format!("Summary:       {}", empty_dash(&plan.summary)));
+
+    if let Some(impact) = before_after_summary(&history.segments, plan.captured_at, metrics) {
+        doc.push(format!("Metric impact: {impact}"));
+    }
+
+    if index > 0 {
+        let prev = &history.plans[index - 1];
+        doc.blank();
+        doc.push(format!("Changes from P{index} → {label}:"));
+        let changes = match (
+            serde_json::from_str::<PlanSignature>(&prev.canonical_json),
+            serde_json::from_str::<PlanSignature>(&plan.canonical_json),
+        ) {
+            (Ok(old_sig), Ok(new_sig)) => diff_signatures(&old_sig, &new_sig),
+            _ if !plan.diff_summary.is_empty() => vec![plan.diff_summary.clone()],
+            _ => Vec::new(),
+        };
+        if changes.is_empty() {
+            doc.push("  (no structural diff details)".to_string());
+        } else {
+            for change in changes {
+                doc.push(format!("  • {change}"));
+            }
+        }
+    }
+
+    doc.blank();
+    doc.push("Stored execution plan:");
+    if plan.rendered_plan.trim().is_empty() {
+        doc.push("  (no rendered plan text stored)".to_string());
+    } else {
+        for line in plan.rendered_plan.lines() {
+            doc.push(format!("  {line}"));
+        }
+    }
+
+    doc.blank();
+    doc.push("Normalized digest SQL:");
+    for line in history.digest_text.lines() {
+        doc.push(line.to_string());
+    }
+    doc
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -640,6 +741,7 @@ mod tests {
             first_seen: None,
             last_seen: None,
             interval: None,
+            ..Default::default()
         }
     }
 
@@ -658,7 +760,7 @@ mod tests {
         schema_note: Option<&str>,
         metrics: Metrics,
     ) -> (String, Vec<String>) {
-        let doc = query_detail(row, schemas, schema_note, metrics);
+        let doc = query_detail(row, schemas, schema_note, None, metrics);
         (doc.title.clone(), doc.plain_lines())
     }
 

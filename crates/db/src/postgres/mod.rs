@@ -1,13 +1,16 @@
 mod plan;
 
-pub use plan::{postgres_json_plan_report, postgres_plan_report};
+pub use plan::{postgres_json_plan_report, postgres_json_plan_signature, postgres_plan_report};
 
 use crate::QuerySource;
 use anyhow::{Context, Result, bail};
+use db_tools_core::history::PlanSource;
 use db_tools_core::model::{
     ColumnSchema, Engine, IndexSchema, PlanReport, QueryRow, SessionRow, TableSchema,
 };
-use db_tools_core::sql::{extract_tables, normalize_for_explain, replace_pg_placeholders};
+use db_tools_core::sql::{
+    extract_tables, first_keyword, normalize_for_explain, replace_pg_placeholders,
+};
 use postgres::{Client, Row};
 use postgres_native_tls::MakeTlsConnector;
 
@@ -107,10 +110,15 @@ impl PostgresSource {
                 rows_sent: opt_i64(&row, 7).map(|v| v.max(0) as u64),
                 no_index_used: None,
                 tmp_disk_tables: None,
+                sort_merge_passes: None,
                 blocks_touched: Some((hit + read) as u64),
+                shared_blks_hit: Some(hit as u64),
+                shared_blks_read: Some(read as u64),
+                temp_blks_written: opt_i64(&row, 10).map(|v| v.max(0) as u64),
                 cache_hit_pct,
                 first_seen: None,
                 last_seen: None,
+                sample_query: None,
                 interval: None,
             });
         }
@@ -283,7 +291,7 @@ impl PostgresSource {
         Ok(out)
     }
 
-    fn explain_query_inner(&mut self, row: &QueryRow) -> Result<PlanReport> {
+    fn explain_query_inner(&mut self, row: &QueryRow, read_only_only: bool) -> Result<PlanReport> {
         if let (Some(digest_db), Some(current)) =
             (row.database.as_deref(), self.current_db.as_deref())
             && !digest_db.eq_ignore_ascii_case(current)
@@ -292,6 +300,11 @@ impl PostgresSource {
                 "this query ran in database {digest_db:?}; connect to that database to EXPLAIN \
                  it (current database: {current:?})"
             );
+        }
+        if read_only_only
+            && !matches!(first_keyword(&row.query).as_deref(), Some("SELECT" | "WITH"))
+        {
+            bail!("automatic plan tracking only explains SELECT/WITH statements");
         }
 
         // The driver's Parse step rejects multi-statement text, so replacing
@@ -306,6 +319,7 @@ impl PostgresSource {
             && let Ok(value) = row.try_get::<usize, serde_json::Value>(0)
             && let Ok(mut report) = postgres_json_plan_report(&value, params > 0)
         {
+            report.plan_source = PlanSource::DigestApprox;
             report.note = Some(postgres_note(params, true, report.cost_basis.is_some()));
             return Ok(report);
         }
@@ -316,6 +330,7 @@ impl PostgresSource {
             .context("running EXPLAIN (the statement was not executed)")?;
         let lines = plan_text_rows(&rows);
         let mut report = postgres_plan_report(&lines, params > 0);
+        report.plan_source = PlanSource::DigestApprox;
         report.note = Some(postgres_note(params, false, false));
         Ok(report)
     }
@@ -399,12 +414,28 @@ impl QuerySource for PostgresSource {
     }
 
     fn explain_query(&mut self, row: &QueryRow) -> Result<PlanReport> {
-        match self.explain_query_inner(row) {
+        match self.explain_query_inner(row, false) {
             Ok(v) => Ok(v),
             Err(first) => {
                 if self.client.is_closed() {
                     self.reconnect()?;
-                    self.explain_query_inner(row).with_context(|| {
+                    self.explain_query_inner(row, false).with_context(|| {
+                        format!("EXPLAIN failed after reconnect (first error: {first:#})")
+                    })
+                } else {
+                    Err(first)
+                }
+            }
+        }
+    }
+
+    fn explain_for_history(&mut self, row: &QueryRow) -> Result<PlanReport> {
+        match self.explain_query_inner(row, true) {
+            Ok(v) => Ok(v),
+            Err(first) => {
+                if self.client.is_closed() {
+                    self.reconnect()?;
+                    self.explain_query_inner(row, true).with_context(|| {
                         format!("EXPLAIN failed after reconnect (first error: {first:#})")
                     })
                 } else {

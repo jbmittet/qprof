@@ -44,6 +44,12 @@ pub trait QuerySource: Send {
     /// Placeholders are approximated: MySQL `?` becomes `1`; PostgreSQL `$n`
     /// are replaced with NULL.
     fn explain_query(&mut self, row: &QueryRow) -> Result<PlanReport>;
+
+    /// Plan a read-only statement in JSON format for structural plan-change
+    /// tracking. Never executes the statement; defaults to `explain_query`.
+    fn explain_for_history(&mut self, row: &QueryRow) -> Result<PlanReport> {
+        self.explain_query(row)
+    }
 }
 
 /// Connect to a MySQL or PostgreSQL server. The synthetic demo source is
@@ -78,6 +84,50 @@ pub fn is_demo_url(url: &str) -> bool {
 
 /// Query parameters whose values are secrets (PostgreSQL accepts both).
 const SECRET_PARAMS: &[&str] = &["password", "sslpassword"];
+
+/// Canonical target identifier for local history storage, stripped of
+/// credentials and query parameters so different logins or TLS flags to the
+/// same database share history while different hosts/databases stay isolated.
+pub fn target_key(url: &str, engine: Engine) -> String {
+    let trimmed = url.trim();
+    if let Some(scheme_end) = trimmed.find("://") {
+        let rest = &trimmed[scheme_end + 3..];
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let mysql_at = rest[..authority_end].rfind('@');
+        let postgres_at = rest.find('@');
+        let after_creds = match mysql_at.max(postgres_at) {
+            Some(at) => &rest[at + 1..],
+            None => rest,
+        };
+        let host_and_path = after_creds
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(after_creds)
+            .trim_end_matches('/');
+        return format!("{}://{}", engine.id(), host_and_path);
+    }
+    // Keyword/value DSN (e.g. `host=/var/run/postgresql user=me dbname=app`):
+    // keep only host, port, and dbname so credentials are never stored.
+    let mut host = None;
+    let mut port = None;
+    let mut dbname = None;
+    for part in trimmed.split_whitespace() {
+        if let Some((k, v)) = part.split_once('=') {
+            match k.to_ascii_lowercase().as_str() {
+                "host" => host = Some(v),
+                "port" => port = Some(v),
+                "dbname" | "database" => dbname = Some(v),
+                _ => {}
+            }
+        }
+    }
+    let host = host.unwrap_or("local");
+    let db = dbname.unwrap_or("");
+    match port {
+        Some(p) => format!("{}://{host}:{p}/{db}", engine.id()),
+        None => format!("{}://{host}/{db}", engine.id()),
+    }
+}
 
 /// Redact the passwords in a connection URL for display.
 ///
@@ -227,6 +277,38 @@ mod tests {
         assert_eq!(
             redact_url("mysql://app:p%40ss@db/app"),
             "mysql://app:***@db/app"
+        );
+    }
+
+    #[test]
+    fn target_key_strips_credentials_and_query_params() {
+        assert_eq!(
+            target_key(
+                "mysql://alice:s3cret@db.internal:3306/app?root_cert_path=%2Fca.pem",
+                Engine::MySql
+            ),
+            "mysql://db.internal:3306/app"
+        );
+        assert_eq!(
+            target_key(
+                "mariadb://bob:other@db.internal:3306/app",
+                Engine::MySql
+            ),
+            "mysql://db.internal:3306/app"
+        );
+        assert_eq!(
+            target_key(
+                "postgres://u:p/ss@pg.internal:5432/shop?sslmode=require",
+                Engine::Postgres
+            ),
+            "postgres://pg.internal:5432/shop"
+        );
+        assert_eq!(
+            target_key(
+                "host=/var/run/postgresql user=me password=secret dbname=app",
+                Engine::Postgres
+            ),
+            "postgres:///var/run/postgresql/app"
         );
     }
 }

@@ -2,6 +2,9 @@ use crate::QuerySource;
 use crate::postgres::postgres_json_plan_report;
 use anyhow::Result;
 use chrono::{Duration, Utc};
+use db_tools_core::history::{
+    CounterDelta, DigestIdentity, MetricSegment, PlanSignature, PlanSource, PlanStep,
+};
 use db_tools_core::model::{
     ColumnSchema, Engine, IndexSchema, PlanReport, QueryRow, SessionRow, TableSchema,
 };
@@ -347,6 +350,23 @@ impl QuerySource for DemoSource {
                 let new_calls = (per_sec * running_secs) as u64;
                 let calls = q.calls + new_calls;
                 let total = q.total_ms + new_calls as f64 * historical_mean * slowdown;
+                let blocks = if i % 3 == 0 {
+                    Some(q.rows_examined.unwrap_or(0) / 8 + 12)
+                } else {
+                    None
+                };
+                let cache_hit_pct = if i % 3 == 0 {
+                    Some(88.0 + (i as f64 % 11.0))
+                } else {
+                    None
+                };
+                let (shared_blks_hit, shared_blks_read) = match (blocks, cache_hit_pct) {
+                    (Some(b), Some(pct)) => {
+                        let hit = (b as f64 * pct / 100.0).round() as u64;
+                        (Some(hit), Some(b.saturating_sub(hit)))
+                    }
+                    _ => (None, None),
+                };
                 QueryRow {
                     digest: q.digest.to_string(),
                     query: q.query.to_string(),
@@ -370,20 +390,21 @@ impl QuerySource for DemoSource {
                     rows_sent: q.rows_sent,
                     no_index_used: q.no_index_used,
                     tmp_disk_tables: q.tmp_disk_tables,
+                    sort_merge_passes: Some(if q.tmp_disk_tables.unwrap_or(0) > 0 { 14 } else { 0 }),
                     // Alternate which engine-specific metric block is present
                     // so both MySQL-only and PostgreSQL-only columns are shown.
-                    blocks_touched: if i % 3 == 0 {
-                        Some(q.rows_examined.unwrap_or(0) / 8 + 12)
+                    blocks_touched: blocks,
+                    shared_blks_hit,
+                    shared_blks_read,
+                    temp_blks_written: if i % 3 == 0 {
+                        Some(q.tmp_disk_tables.unwrap_or(0) * 64)
                     } else {
                         None
                     },
-                    cache_hit_pct: if i % 3 == 0 {
-                        Some(88.0 + (i as f64 % 11.0))
-                    } else {
-                        None
-                    },
+                    cache_hit_pct,
                     first_seen: Some(now - Duration::days(7)),
                     last_seen: Some(now - Duration::seconds((i as i64) * 37)),
+                    sample_query: None,
                     interval: None,
                 }
             })
@@ -530,6 +551,7 @@ impl QuerySource for DemoSource {
                 .is_some_and(|(examined, sent)| sent > 0 && examined / sent.max(1) >= 100);
         let plan = demo_short_plan(row, full_scan);
         let mut report = postgres_json_plan_report(&plan, true)?;
+        report.plan_source = PlanSource::Demo;
         report.note = Some(
             "Demo plan — no database was contacted. Costs and parameters are synthetic \
              estimates, not measured time."
@@ -537,6 +559,212 @@ impl QuerySource for DemoSource {
         );
         Ok(report)
     }
+}
+
+/// Seed data for one demo query's synthetic multi-day history, used when
+/// running `--demo` so the History tab, charts, plan-change markers and plan
+/// diffs can be explored immediately without waiting for live traffic.
+pub struct DemoHistorySeed {
+    pub identity: DigestIdentity,
+    pub digest_text: String,
+    pub watched: bool,
+    pub segments: Vec<MetricSegment>,
+    pub plans: Vec<(i64, PlanSignature, PlanSource, String)>,
+}
+
+pub fn demo_seed_history(now_ts: i64) -> Vec<DemoHistorySeed> {
+    let h = 3_600i64;
+
+    // 1. shop.orders join customers: started with a full table scan (50k rows/call,
+    //    ~145 ms), saw a server restart, then an index was added and rows/call fell
+    //    from 50k to 14 while latency dropped to ~1.9 ms.
+    let orders_before_sig = PlanSignature {
+        steps: vec![
+            PlanStep {
+                depth: 0,
+                op: "nested_loop".into(),
+                table: None,
+                access: None,
+                index: None,
+                key_parts: vec![],
+                flags: vec!["filesort".into()],
+            },
+            PlanStep {
+                depth: 1,
+                op: "table".into(),
+                table: Some("shop.orders".into()),
+                access: Some("ALL".into()),
+                index: None,
+                key_parts: vec![],
+                flags: vec![],
+            },
+            PlanStep {
+                depth: 1,
+                op: "table".into(),
+                table: Some("shop.customers".into()),
+                access: Some("eq_ref".into()),
+                index: Some("PRIMARY".into()),
+                key_parts: vec!["id".into()],
+                flags: vec![],
+            },
+        ],
+    };
+    let orders_after_sig = PlanSignature {
+        steps: vec![
+            PlanStep {
+                depth: 0,
+                op: "nested_loop".into(),
+                table: None,
+                access: None,
+                index: None,
+                key_parts: vec![],
+                flags: vec![],
+            },
+            PlanStep {
+                depth: 1,
+                op: "table".into(),
+                table: Some("shop.orders".into()),
+                access: Some("range".into()),
+                index: Some("idx_orders_created_at".into()),
+                key_parts: vec!["created_at".into()],
+                flags: vec![],
+            },
+            PlanStep {
+                depth: 1,
+                op: "table".into(),
+                table: Some("shop.customers".into()),
+                access: Some("eq_ref".into()),
+                index: Some("PRIMARY".into()),
+                key_parts: vec!["id".into()],
+                flags: vec![],
+            },
+        ],
+    };
+
+    let seg = |start: i64,
+               end: i64,
+               samples: u64,
+               calls: u64,
+               mean_ms: f64,
+               exam_per_call: u64,
+               sent_per_call: u64,
+               no_idx_pct: f64,
+               tmp: u64,
+               sort_m: u64,
+               blks_per_call: u64,
+               hit_pct: f64| {
+        let total_blks = blks_per_call * calls;
+        let hit = (total_blks as f64 * hit_pct / 100.0).round() as u64;
+        let mut s = MetricSegment::from_delta(
+            start,
+            end,
+            &CounterDelta {
+                elapsed_secs: (end - start).max(30) as f64,
+                calls,
+                time_ms: mean_ms * calls as f64,
+                rows_examined: Some(exam_per_call * calls),
+                rows_sent: Some(sent_per_call * calls),
+                no_index_used: Some((calls as f64 * no_idx_pct / 100.0).round() as u64),
+                tmp_disk_tables: Some(tmp),
+                sort_merge_passes: Some(sort_m),
+                shared_blks_hit: Some(hit),
+                shared_blks_read: Some(total_blks.saturating_sub(hit)),
+                temp_blks_written: Some(tmp * 32),
+            },
+        );
+        s.sample_count = samples;
+        s
+    };
+
+    let orders_seed = DemoHistorySeed {
+        identity: DigestIdentity {
+            digest: "a1b2c3".into(),
+            schema: Some("shop".into()),
+            database: Some("shop".into()),
+            user: Some("app_rw".into()),
+        },
+        digest_text: DEMO_QUERIES[0].query.to_string(),
+        watched: true,
+        segments: vec![
+            seg(now_ts - 36 * h, now_ts - 26 * h, 42, 4_200, 142.0, 50_400, 70, 98.0, 0, 18, 6_300, 86.0),
+            seg(now_ts - 26 * h, now_ts - 18 * h, 30, 3_100, 158.0, 52_100, 70, 100.0, 0, 22, 6_500, 84.5),
+            MetricSegment::reset_marker(now_ts - 17 * h),
+            seg(now_ts - 16 * h, now_ts - 10 * h, 24, 2_400, 195.0, 52_800, 70, 100.0, 0, 24, 6_600, 78.0),
+            // Index idx_orders_created_at deployed at now_ts - 9h:
+            seg(now_ts - 9 * h, now_ts - 4 * h, 28, 3_600, 2.4, 18, 15, 0.0, 0, 0, 12, 99.1),
+            seg(now_ts - 4 * h, now_ts - 60, 19, 2_900, 1.8, 14, 14, 0.0, 0, 0, 10, 99.5),
+        ],
+        plans: vec![
+            (
+                now_ts - 36 * h,
+                orders_before_sig,
+                PlanSource::Demo,
+                "->  Nested loop (Using filesort)\n  ->  Table scan on shop.orders  (cost=128400.00 rows=51200)\n  ->  eq_ref access on shop.customers using PRIMARY  (cost=0.35 rows=1)".into(),
+            ),
+            (
+                now_ts - 9 * h,
+                orders_after_sig,
+                PlanSource::Demo,
+                "->  Nested loop\n  ->  range access on shop.orders using idx_orders_created_at  (cost=4.80 rows=15)\n  ->  eq_ref access on shop.customers using PRIMARY  (cost=0.35 rows=1)".into(),
+            ),
+        ],
+    };
+
+    // 2. analytics.events: started healthy on composite index, then regressed
+    //    after a table growth / stats shift caused temporary table & filesort.
+    let events_good_sig = PlanSignature {
+        steps: vec![PlanStep {
+            depth: 0,
+            op: "table".into(),
+            table: Some("analytics.events".into()),
+            access: Some("range".into()),
+            index: Some("idx_tenant_occurred".into()),
+            key_parts: vec!["tenant_id".into(), "occurred_at".into()],
+            flags: vec![],
+        }],
+    };
+    let events_bad_sig = PlanSignature {
+        steps: vec![PlanStep {
+            depth: 0,
+            op: "table".into(),
+            table: Some("analytics.events".into()),
+            access: Some("ref".into()),
+            index: Some("idx_tenant".into()),
+            key_parts: vec!["tenant_id".into()],
+            flags: vec!["filesort".into(), "temporary_table".into()],
+        }],
+    };
+    let events_seed = DemoHistorySeed {
+        identity: DigestIdentity {
+            digest: "d4e5f6".into(),
+            schema: Some("analytics".into()),
+            database: Some("analytics".into()),
+            user: Some("bi_reader".into()),
+        },
+        digest_text: DEMO_QUERIES[1].query.to_string(),
+        watched: true,
+        segments: vec![
+            seg(now_ts - 24 * h, now_ts - 12 * h, 18, 320, 62.0, 12_000, 10_000, 0.0, 0, 0, 1_500, 96.5),
+            seg(now_ts - 11 * h, now_ts - 5 * h, 14, 240, 410.0, 185_000, 10_000, 0.0, 28, 34, 23_000, 82.0),
+            seg(now_ts - 5 * h, now_ts - 120, 16, 290, 790.0, 210_000, 10_000, 0.0, 44, 52, 26_000, 76.5),
+        ],
+        plans: vec![
+            (
+                now_ts - 24 * h,
+                events_good_sig,
+                PlanSource::Demo,
+                "->  range access on analytics.events using idx_tenant_occurred  (cost=1840.00 rows=11500)".into(),
+            ),
+            (
+                now_ts - 11 * h,
+                events_bad_sig,
+                PlanSource::Demo,
+                "->  ref access on analytics.events using idx_tenant  (cost=48920.00 rows=205000)\n  Using temporary; Using filesort".into(),
+            ),
+        ],
+    };
+
+    vec![orders_seed, events_seed]
 }
 
 fn demo_node(
@@ -950,10 +1178,15 @@ fn long_demo_row(now: chrono::DateTime<Utc>, tick: u64) -> QueryRow {
         rows_sent: Some(4_200_000),
         no_index_used: Some(0),
         tmp_disk_tables: Some(12),
+        sort_merge_passes: Some(28),
         blocks_touched: Some(9_400_000),
+        shared_blks_hit: Some(9_071_000),
+        shared_blks_read: Some(329_000),
+        temp_blks_written: Some(48_000),
         cache_hit_pct: Some(96.5),
         first_seen: Some(now - Duration::days(30)),
         last_seen: Some(now - Duration::seconds(12)),
+        sample_query: None,
         interval: None,
     }
 }

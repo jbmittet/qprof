@@ -1,3 +1,4 @@
+use crate::history::{PlanSignature, PlanSource};
 use crate::rates::Interval;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -115,7 +116,7 @@ impl SourceProfile {
 /// One aggregated query (a "digest" in MySQL, a normalized statement in
 /// PostgreSQL). Fields that a given engine cannot provide stay `None` and are
 /// rendered as an em dash in the UI.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct QueryRow {
     pub digest: String,
     pub query: String,
@@ -133,11 +134,22 @@ pub struct QueryRow {
     /// MySQL: SUM_NO_INDEX_USED + SUM_NO_GOOD_INDEX_USED.
     pub no_index_used: Option<u64>,
     pub tmp_disk_tables: Option<u64>,
+    /// MySQL: SUM_SORT_MERGE_PASSES.
+    pub sort_merge_passes: Option<u64>,
     /// PostgreSQL: shared_blks_hit + shared_blks_read.
     pub blocks_touched: Option<u64>,
+    /// PostgreSQL: raw monotonic shared_blks_hit counter (for interval deltas).
+    pub shared_blks_hit: Option<u64>,
+    /// PostgreSQL: raw monotonic shared_blks_read counter (for interval deltas).
+    pub shared_blks_read: Option<u64>,
+    /// PostgreSQL: raw monotonic temp_blks_written counter.
+    pub temp_blks_written: Option<u64>,
     pub cache_hit_pct: Option<f64>,
     pub first_seen: Option<DateTime<Utc>>,
     pub last_seen: Option<DateTime<Utc>>,
+    /// MySQL 8.0+ `QUERY_SAMPLE_TEXT`: transient in-memory sample used only to
+    /// obtain a more realistic EXPLAIN plan; never persisted to SQLite.
+    pub sample_query: Option<String>,
     /// Growth since the previous refresh; set by `rates::attach_intervals`,
     /// `None` until two snapshots exist.
     pub interval: Option<Interval>,
@@ -352,6 +364,12 @@ pub struct PlanReport {
     pub note: Option<String>,
     pub nodes: Vec<PlanNode>,
     pub cost_basis: Option<PlanCostBasis>,
+    /// Cost-free, literal-free structural signature used to detect plan changes
+    /// over time without false positives from fluctuating estimates.
+    pub signature: Option<PlanSignature>,
+    /// Whether EXPLAIN ran on MySQL's in-memory `QUERY_SAMPLE_TEXT` or on the
+    /// placeholder-approximated digest text.
+    pub plan_source: PlanSource,
 }
 
 impl PlanReport {
@@ -1031,6 +1049,7 @@ mod tests {
             first_seen: None,
             last_seen: None,
             interval: None,
+            ..Default::default()
         };
         assert!(f.matches(&row));
     }
@@ -1057,6 +1076,7 @@ mod tests {
             first_seen: None,
             last_seen: None,
             interval: None,
+            ..Default::default()
         };
         assert_eq!(row.table_summary(), "orders +1");
         row.tables = vec!["shop.orders".into(), "other.audit".into()];
@@ -1087,6 +1107,7 @@ mod tests {
             first_seen: None,
             last_seen: None,
             interval: None,
+            ..Default::default()
         };
         for desc in [true, false] {
             let mut rows = vec![mk(None), mk(Some(5)), mk(Some(9))];

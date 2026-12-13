@@ -7,6 +7,7 @@ use crate::plan_common::{
 };
 use anyhow::{Result, bail};
 use db_tools_core::fmt::fmt_int;
+use db_tools_core::history::{PlanSignature, PlanStep};
 use db_tools_core::model::{PlanCostBasis, PlanCostSource, PlanNode, PlanNodeKind, PlanReport};
 use db_tools_core::sql::line_has_function;
 use serde_json::Value;
@@ -309,6 +310,7 @@ pub fn mysql_tree_plan_report(output: &str) -> Result<PlanReport> {
         note: None,
         nodes,
         cost_basis,
+        ..Default::default()
     })
 }
 
@@ -404,6 +406,7 @@ pub fn mysql_json_plan_report(json: &str) -> Result<PlanReport> {
 
     let mut lines = build.lines;
     cap_plan_lines(&mut lines, &mut build.nodes);
+    let signature = extract_mysql_json_signature(&root);
 
     Ok(PlanReport {
         lines,
@@ -411,7 +414,167 @@ pub fn mysql_json_plan_report(json: &str) -> Result<PlanReport> {
         note: None,
         nodes: build.nodes,
         cost_basis,
+        signature: (!signature.is_empty()).then_some(signature),
+        ..Default::default()
     })
+}
+
+/// Build a cost-free, literal-free structural signature from MySQL/MariaDB
+/// `EXPLAIN FORMAT=JSON` output.
+pub fn mysql_json_plan_signature(json: &str) -> Result<PlanSignature> {
+    let parsed: Value = serde_json::from_str(json)
+        .map_err(|error| anyhow::anyhow!("invalid MySQL EXPLAIN JSON: {error}"))?;
+    let root = match parsed {
+        Value::Array(mut items) => items.drain(..).next().unwrap_or(Value::Null),
+        other => other,
+    };
+    if !root.is_object() {
+        bail!("MySQL EXPLAIN JSON did not contain a plan object");
+    }
+    let sig = extract_mysql_json_signature(&root);
+    if sig.is_empty() {
+        bail!("MySQL EXPLAIN JSON contained no structural plan steps");
+    }
+    Ok(sig)
+}
+
+fn extract_mysql_json_signature(root: &Value) -> PlanSignature {
+    let mut steps = Vec::new();
+    walk_mysql_sig(root, 0, &mut steps);
+    PlanSignature { steps }
+}
+
+fn collect_mysql_flags(map: &serde_json::Map<String, Value>) -> Vec<String> {
+    let mut flags = Vec::new();
+    for (key, label) in [
+        ("using_filesort", "filesort"),
+        ("using_temporary_table", "temporary_table"),
+        ("using_join_buffer", "join_buffer"),
+        ("using_index", "covering_index"),
+    ] {
+        let enabled = match map.get(key) {
+            Some(Value::Bool(true)) => true,
+            Some(Value::String(s)) if !s.is_empty() => true,
+            _ => false,
+        };
+        if enabled {
+            flags.push(label.to_string());
+        }
+    }
+    flags.sort();
+    flags.dedup();
+    flags
+}
+
+fn walk_mysql_sig(value: &Value, depth: usize, steps: &mut Vec<PlanStep>) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                walk_mysql_sig(item, depth, steps);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(name) = json_str(value, "table_name") {
+                let key_parts = map
+                    .get("used_key_parts")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                steps.push(PlanStep {
+                    depth,
+                    op: "table".to_string(),
+                    table: Some(name),
+                    access: json_str(value, "access_type"),
+                    index: json_str(value, "key"),
+                    key_parts,
+                    flags: collect_mysql_flags(map),
+                });
+                for subquery in MYSQL_SUBQUERY_KEYS {
+                    if let Some(child) = map.get(*subquery) {
+                        steps.push(PlanStep {
+                            depth: depth + 1,
+                            op: (*subquery).to_string(),
+                            table: None,
+                            access: None,
+                            index: None,
+                            key_parts: Vec::new(),
+                            flags: Vec::new(),
+                        });
+                        walk_mysql_sig(child, depth + 2, steps);
+                    }
+                }
+                return;
+            }
+
+            // Visit structural keys in deterministic canonical order so the
+            // signature hash is invariant to JSON key ordering.
+            let block_flags = collect_mysql_flags(map);
+            if !block_flags.is_empty() && map.contains_key("select_id") {
+                steps.push(PlanStep {
+                    depth,
+                    op: "query_block".to_string(),
+                    table: None,
+                    access: None,
+                    index: None,
+                    key_parts: Vec::new(),
+                    flags: block_flags,
+                });
+            }
+
+            if let Some(child) = map.get("query_block") {
+                walk_mysql_sig(child, depth, steps);
+            }
+            for (key, op) in [
+                ("ordering_operation", "sort"),
+                ("grouping_operation", "group"),
+                ("duplicates_removal", "distinct"),
+                ("union_result", "union"),
+                ("query_specifications", "query_spec"),
+                ("nested_loop", "nested_loop"),
+                ("block-nl-join", "block_nl_join"),
+            ] {
+                if let Some(child) = map.get(key) {
+                    let child_flags = child
+                        .as_object()
+                        .map(collect_mysql_flags)
+                        .unwrap_or_default();
+                    steps.push(PlanStep {
+                        depth,
+                        op: op.to_string(),
+                        table: None,
+                        access: None,
+                        index: None,
+                        key_parts: Vec::new(),
+                        flags: child_flags,
+                    });
+                    walk_mysql_sig(child, depth + 1, steps);
+                }
+            }
+            if let Some(child) = map.get("table") {
+                walk_mysql_sig(child, depth, steps);
+            }
+            for subquery in MYSQL_SUBQUERY_KEYS {
+                if let Some(child) = map.get(*subquery) {
+                    steps.push(PlanStep {
+                        depth,
+                        op: (*subquery).to_string(),
+                        table: None,
+                        access: None,
+                        index: None,
+                        key_parts: Vec::new(),
+                        flags: Vec::new(),
+                    });
+                    walk_mysql_sig(child, depth + 1, steps);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn walk_mysql_json(value: &Value, depth: usize, build: &mut MySqlJsonBuild) {
@@ -880,5 +1043,84 @@ mod tests {
         );
         assert!(report.nodes[450].line_index.is_none());
         assert!(!report.hotspots(1).is_empty());
+    }
+
+    #[test]
+    fn mysql_json_signature_ignores_costs_rows_and_literals_but_tracks_structure() {
+        let base = r#"{
+          "query_block": {
+            "select_id": 1,
+            "cost_info": {"query_cost": "100.00"},
+            "nested_loop": [
+              {"table": {
+                "table_name": "orders",
+                "access_type": "ALL",
+                "rows_examined_per_scan": 50000,
+                "filtered": "10.00",
+                "attached_condition": "(`orders`.`status` = 'pending')",
+                "cost_info": {"read_cost": "70.00", "eval_cost": "10.00"}
+              }},
+              {"table": {
+                "table_name": "customers",
+                "access_type": "eq_ref",
+                "key": "PRIMARY",
+                "used_key_parts": ["id"],
+                "rows_examined_per_scan": 1,
+                "cost_info": {"read_cost": "10.00", "eval_cost": "2.00"}
+              }}
+            ]
+          }
+        }"#;
+        let same_structure_different_estimates = r#"{
+          "query_block": {
+            "select_id": 1,
+            "cost_info": {"query_cost": "987654.32"},
+            "nested_loop": [
+              {"table": {
+                "table_name": "orders",
+                "access_type": "ALL",
+                "rows_examined_per_scan": 999999,
+                "filtered": "42.50",
+                "attached_condition": "(`orders`.`status` = 'shipped')",
+                "cost_info": {"read_cost": "999.00", "eval_cost": "888.00"}
+              }},
+              {"table": {
+                "table_name": "customers",
+                "access_type": "eq_ref",
+                "key": "PRIMARY",
+                "used_key_parts": ["id"],
+                "rows_examined_per_scan": 5,
+                "cost_info": {"read_cost": "55.00", "eval_cost": "9.00"}
+              }}
+            ]
+          }
+        }"#;
+        let indexed = r#"{
+          "query_block": {
+            "select_id": 1,
+            "nested_loop": [
+              {"table": {
+                "table_name": "orders",
+                "access_type": "ref",
+                "key": "idx_orders_status",
+                "used_key_parts": ["status"]
+              }},
+              {"table": {
+                "table_name": "customers",
+                "access_type": "eq_ref",
+                "key": "PRIMARY",
+                "used_key_parts": ["id"]
+              }}
+            ]
+          }
+        }"#;
+
+        let s1 = mysql_json_plan_signature(base).unwrap();
+        let s2 = mysql_json_plan_signature(same_structure_different_estimates).unwrap();
+        let s3 = mysql_json_plan_signature(indexed).unwrap();
+        assert_eq!(s1.hash(), s2.hash());
+        assert_ne!(s1.hash(), s3.hash());
+        let diffs = db_tools_core::history::diff_signatures(&s1, &s3);
+        assert!(diffs.iter().any(|d| d.contains("orders: ALL → ref (idx_orders_status")));
     }
 }

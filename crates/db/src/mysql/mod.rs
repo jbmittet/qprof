@@ -1,15 +1,19 @@
 mod plan;
 
-pub use plan::{mysql_json_plan_report, mysql_plan_report, mysql_tree_plan_report};
+pub use plan::{
+    mysql_json_plan_report, mysql_json_plan_signature, mysql_plan_report, mysql_tree_plan_report,
+};
 
 use crate::QuerySource;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
+use db_tools_core::history::PlanSource;
 use db_tools_core::model::{
     ColumnSchema, Engine, IndexSchema, PlanReport, QueryRow, SessionRow, TableSchema,
 };
 use db_tools_core::sql::{
-    extract_tables, is_truncated_digest, normalize_for_explain, replace_mysql_placeholders,
+    extract_tables, first_keyword, is_truncated_digest, normalize_for_explain,
+    replace_mysql_placeholders,
 };
 use mysql::prelude::Queryable;
 use mysql::{Conn, Opts, Row, Value};
@@ -20,6 +24,9 @@ pub struct MySqlSource {
     max_rows: usize,
     /// Database selected by the URL, restored after EXPLAIN switches schemas.
     initial_db: Option<String>,
+    /// True on MySQL 8.0+ where `events_statements_summary_by_digest` exposes
+    /// `QUERY_SAMPLE_TEXT` (used in memory for EXPLAIN; never persisted).
+    has_sample_text: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -45,25 +52,34 @@ impl MySqlSource {
             .ok()
             .and_then(|rows| rows.into_iter().next())
             .and_then(|row| as_string(&row.unwrap()[0]));
+        let has_sample_text = detect_query_sample_text(&mut conn);
         Ok(Self {
             opts,
             conn,
             max_rows,
             initial_db,
+            has_sample_text,
         })
     }
 
     fn reconnect(&mut self) -> Result<()> {
         self.conn = Conn::new(self.opts.clone()).context("reconnecting to MySQL")?;
+        self.has_sample_text = detect_query_sample_text(&mut self.conn);
         Ok(())
     }
 
     fn fetch_queries_inner(&mut self) -> Result<Vec<QueryRow>> {
+        let sample_col = if self.has_sample_text {
+            ", QUERY_SAMPLE_TEXT"
+        } else {
+            ""
+        };
         let sql = format!(
             "SELECT SCHEMA_NAME, DIGEST, DIGEST_TEXT, COUNT_STAR, SUM_TIMER_WAIT,
                     SUM_ROWS_SENT, SUM_ROWS_EXAMINED, SUM_NO_INDEX_USED,
                     SUM_NO_GOOD_INDEX_USED, SUM_CREATED_TMP_DISK_TABLES,
-                    UNIX_TIMESTAMP(FIRST_SEEN), UNIX_TIMESTAMP(LAST_SEEN)
+                    SUM_SORT_MERGE_PASSES,
+                    UNIX_TIMESTAMP(FIRST_SEEN), UNIX_TIMESTAMP(LAST_SEEN){sample_col}
              FROM performance_schema.events_statements_summary_by_digest
              WHERE DIGEST IS NOT NULL AND DIGEST_TEXT IS NOT NULL
              ORDER BY SUM_TIMER_WAIT DESC
@@ -89,6 +105,13 @@ impl MySqlSource {
                 (None, None) => None,
                 (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
             };
+            let sample_query = if self.has_sample_text {
+                v.get(13)
+                    .and_then(as_string)
+                    .filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            };
             out.push(QueryRow {
                 digest: as_string(&v[1]).unwrap_or_default(),
                 tables: extract_tables(&query),
@@ -109,10 +132,15 @@ impl MySqlSource {
                 rows_sent: as_u64(&v[5]),
                 no_index_used: no_index,
                 tmp_disk_tables: as_u64(&v[9]),
+                sort_merge_passes: as_u64(&v[10]),
                 blocks_touched: None,
+                shared_blks_hit: None,
+                shared_blks_read: None,
+                temp_blks_written: None,
                 cache_hit_pct: None,
-                first_seen: as_timestamp(&v[10]),
-                last_seen: as_timestamp(&v[11]),
+                first_seen: as_timestamp(&v[11]),
+                last_seen: as_timestamp(&v[12]),
+                sample_query,
                 interval: None,
             });
         }
@@ -375,11 +403,7 @@ impl MySqlSource {
     }
 
     fn explain_query_inner(&mut self, row: &QueryRow) -> Result<PlanReport> {
-        if is_truncated_digest(&row.query) {
-            bail!("the digest text is truncated (ends with ...), so it cannot be EXPLAINed safely");
-        }
-        let (rewritten, params) = replace_mysql_placeholders(&row.query);
-        let sql = normalize_for_explain(&rewritten, Engine::MySql)?;
+        let (sql, params, plan_source) = prepare_mysql_explain_sql(row, false)?;
 
         if let Some(schema) = row.schema.as_deref().filter(|s| !s.is_empty()) {
             self.conn
@@ -387,13 +411,96 @@ impl MySqlSource {
                 .with_context(|| format!("selecting schema {schema:?} for EXPLAIN"))?;
         }
         let result = self.explain_any_format(&sql);
+        // When TREE succeeded, also fetch the lightweight JSON signature so
+        // plan hashes match background history checks 100% consistently.
+        let json_sig = match &result {
+            Ok((report, _)) if report.signature.is_none() => self
+                .conn
+                .query::<Row, _>(format!("EXPLAIN FORMAT=JSON {sql}"))
+                .ok()
+                .and_then(|rows| mysql_json_plan_signature(&mysql_rows_text(rows)).ok()),
+            _ => None,
+        };
         if let Some(db) = self.initial_db.as_deref() {
             let _ = self.conn.select_db(db);
         }
         let (mut report, format) = result?;
-        report.note = Some(mysql_note(format, params, report.cost_basis.is_some()));
+        if report.signature.is_none() {
+            report.signature = json_sig;
+        }
+        report.plan_source = plan_source;
+        report.note = Some(mysql_note(
+            format,
+            params,
+            plan_source,
+            report.cost_basis.is_some(),
+        ));
         Ok(report)
     }
+
+    fn explain_for_history_inner(&mut self, row: &QueryRow) -> Result<PlanReport> {
+        let (sql, params, plan_source) = prepare_mysql_explain_sql(row, true)?;
+        if let Some(schema) = row.schema.as_deref().filter(|s| !s.is_empty()) {
+            self.conn
+                .select_db(schema)
+                .with_context(|| format!("selecting schema {schema:?} for EXPLAIN"))?;
+        }
+        let result = self
+            .conn
+            .query::<Row, _>(format!("EXPLAIN FORMAT=JSON {sql}"))
+            .context("running EXPLAIN FORMAT=JSON for plan tracking")
+            .and_then(|rows| mysql_json_plan_report(&mysql_rows_text(rows)));
+        if let Some(db) = self.initial_db.as_deref() {
+            let _ = self.conn.select_db(db);
+        }
+        let mut report = result?;
+        report.plan_source = plan_source;
+        report.note = Some(mysql_note(
+            MySqlExplainFormat::Json,
+            params,
+            plan_source,
+            report.cost_basis.is_some(),
+        ));
+        Ok(report)
+    }
+}
+
+fn detect_query_sample_text(conn: &mut Conn) -> bool {
+    conn.query::<Row, _>(
+        "SELECT 1 FROM information_schema.COLUMNS
+         WHERE TABLE_SCHEMA = 'performance_schema'
+           AND TABLE_NAME = 'events_statements_summary_by_digest'
+           AND COLUMN_NAME = 'QUERY_SAMPLE_TEXT'
+         LIMIT 1",
+    )
+    .map(|rows| !rows.is_empty())
+    .unwrap_or(false)
+}
+
+fn prepare_mysql_explain_sql(
+    row: &QueryRow,
+    read_only_only: bool,
+) -> Result<(String, usize, PlanSource)> {
+    // Prefer MySQL 8.0+ QUERY_SAMPLE_TEXT when available and safe (never
+    // persisted to SQLite). Fall back to placeholder-replaced DIGEST_TEXT.
+    if let Some(sample) = row.sample_query.as_deref()
+        && !sample.trim().is_empty()
+        && !is_truncated_digest(sample)
+        && (!read_only_only || matches!(first_keyword(sample).as_deref(), Some("SELECT" | "WITH")))
+        && let Ok(sql) = normalize_for_explain(sample, Engine::MySql)
+    {
+        return Ok((sql, 0, PlanSource::SampleText));
+    }
+
+    if is_truncated_digest(&row.query) {
+        bail!("the digest text is truncated (ends with ...), so it cannot be EXPLAINed safely");
+    }
+    if read_only_only && !matches!(first_keyword(&row.query).as_deref(), Some("SELECT" | "WITH")) {
+        bail!("automatic plan tracking only explains SELECT/WITH statements");
+    }
+    let (rewritten, params) = replace_mysql_placeholders(&row.query);
+    let sql = normalize_for_explain(&rewritten, Engine::MySql)?;
+    Ok((sql, params, PlanSource::DigestApprox))
 }
 
 fn mysql_rows_text(rows: Vec<Row>) -> String {
@@ -408,9 +515,18 @@ fn mysql_rows_text(rows: Vec<Row>) -> String {
     out.join("\n")
 }
 
-fn mysql_note(format: MySqlExplainFormat, params: usize, has_costs: bool) -> String {
+fn mysql_note(
+    format: MySqlExplainFormat,
+    params: usize,
+    source: PlanSource,
+    has_costs: bool,
+) -> String {
     let mut note = String::from("EXPLAIN only; the statement was not executed.");
-    if params > 0 {
+    if source == PlanSource::SampleText {
+        note.push_str(
+            " Planned from MySQL's in-memory QUERY_SAMPLE_TEXT (literals are not saved to disk).",
+        );
+    } else if params > 0 {
         note.push_str(&format!(
             " {params} '?' placeholder(s) were replaced with 1, so the plan is approximate."
         ));
@@ -484,6 +600,22 @@ impl QuerySource for MySqlSource {
                 if self.conn.ping().is_err() {
                     self.reconnect()?;
                     self.explain_query_inner(row).with_context(|| {
+                        format!("EXPLAIN failed after reconnect (first error: {first:#})")
+                    })
+                } else {
+                    Err(first)
+                }
+            }
+        }
+    }
+
+    fn explain_for_history(&mut self, row: &QueryRow) -> Result<PlanReport> {
+        match self.explain_for_history_inner(row) {
+            Ok(v) => Ok(v),
+            Err(first) => {
+                if self.conn.ping().is_err() {
+                    self.reconnect()?;
+                    self.explain_for_history_inner(row).with_context(|| {
                         format!("EXPLAIN failed after reconnect (first error: {first:#})")
                     })
                 } else {
