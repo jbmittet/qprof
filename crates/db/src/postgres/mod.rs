@@ -481,29 +481,42 @@ fn plan_text_rows(rows: &[Row]) -> Vec<String> {
     out
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TlsOptions {
+    root_cert: Option<String>,
+    /// `sslmode=verify-ca` checks the CA chain without requiring the server
+    /// hostname to match (useful over SSH tunnels or raw IPs).
+    skip_hostname_verification: bool,
+}
+
 /// tokio-postgres only understands `sslmode=disable|prefer|require` and errors
 /// on libpq-only parameters such as `sslrootcert`. We therefore translate the
-/// URL ourselves, keep the CA path for the native-tls connector, and hand the
+/// URL ourselves, keep TLS options for the native-tls connector, and hand the
 /// driver a sanitized connection string. native-tls always validates the
-/// certificate chain and hostname, so `verify-ca`/`verify-full` map to
-/// `require` (at least as strict as libpq).
+/// certificate chain, and validates the hostname unless `sslmode=verify-ca`
+/// was explicitly requested.
 fn connect_client(url: &str) -> Result<Client> {
-    let (sanitized, root_cert) = sanitize_url(url)?;
+    let (sanitized, tls) = sanitize_url(url)?;
     let config: postgres::Config = sanitized
         .parse()
         .context("invalid PostgreSQL connection string")?;
     config
-        .connect(tls_connector(root_cert.as_deref())?)
+        .connect(tls_connector(&tls)?)
         .context("connecting to PostgreSQL (check host, credentials and sslmode)")
 }
 
-fn tls_connector(root_cert: Option<&str>) -> Result<MakeTlsConnector> {
+fn tls_connector(tls: &TlsOptions) -> Result<MakeTlsConnector> {
     let mut builder = native_tls::TlsConnector::builder();
-    if let Some(path) = root_cert {
+    if tls.skip_hostname_verification {
+        builder.danger_accept_invalid_hostnames(true);
+    }
+    if let Some(path) = tls.root_cert.as_deref() {
         let pem = std::fs::read(path).with_context(|| format!("reading sslrootcert {path:?}"))?;
-        let cert = native_tls::Certificate::from_pem(&pem)
+        let certs = parse_pem_certificates(&pem)
             .with_context(|| format!("parsing sslrootcert {path:?} as PEM"))?;
-        builder.add_root_certificate(cert);
+        for cert in certs {
+            builder.add_root_certificate(cert);
+        }
     }
     let connector = builder
         .build()
@@ -511,23 +524,61 @@ fn tls_connector(root_cert: Option<&str>) -> Result<MakeTlsConnector> {
     Ok(MakeTlsConnector::new(connector))
 }
 
-fn sanitize_url(url: &str) -> Result<(String, Option<String>)> {
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// Split a PEM bundle (such as AWS RDS/Aurora's `global-bundle.pem`) into
+/// individual `CERTIFICATE` blocks and parse each with `native_tls`.
+/// Calling `Certificate::from_pem` once on the whole file only reads the first
+/// certificate.
+fn parse_pem_certificates(pem: &[u8]) -> Result<Vec<native_tls::Certificate>> {
+    const BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
+    const END: &[u8] = b"-----END CERTIFICATE-----";
+
+    let mut certs = Vec::new();
+    let mut rest = pem;
+    while let Some(start) = find_bytes(rest, BEGIN) {
+        let after_begin = &rest[start..];
+        let Some(end_rel) = find_bytes(after_begin, END) else {
+            bail!("unterminated PEM certificate block (missing END CERTIFICATE)");
+        };
+        let end = end_rel + END.len();
+        let block = &after_begin[..end];
+        let mut owned = Vec::with_capacity(block.len() + 1);
+        owned.extend_from_slice(block);
+        owned.push(b'\n');
+        let idx = certs.len() + 1;
+        let cert = native_tls::Certificate::from_pem(&owned)
+            .with_context(|| format!("invalid PEM certificate #{idx}"))?;
+        certs.push(cert);
+        rest = &after_begin[end..];
+    }
+    if certs.is_empty() {
+        bail!("no PEM certificate blocks found");
+    }
+    Ok(certs)
+}
+
+fn sanitize_url(url: &str) -> Result<(String, TlsOptions)> {
     let Some((base, query)) = url.split_once('?') else {
-        return Ok((url.to_string(), None));
+        return Ok((url.to_string(), TlsOptions::default()));
     };
     if !(base.starts_with("postgres://") || base.starts_with("postgresql://")) {
         // Keyword/value DSN: leave it to the driver.
-        return Ok((url.to_string(), None));
+        return Ok((url.to_string(), TlsOptions::default()));
     }
     let mut kept = Vec::new();
-    let mut root_cert = None;
+    let mut tls = TlsOptions::default();
     for pair in query.split('&') {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         match key.to_ascii_lowercase().as_str() {
             "sslrootcert" => {
                 let path = percent_decode(value);
                 if !path.is_empty() && !path.eq_ignore_ascii_case("system") {
-                    root_cert = Some(path);
+                    tls.root_cert = Some(path);
                 }
             }
             "sslmode" => {
@@ -541,6 +592,7 @@ fn sanitize_url(url: &str) -> Result<(String, Option<String>)> {
                          verify-ca or verify-full"
                     ),
                 };
+                tls.skip_hostname_verification = mode == "verify-ca";
                 kept.push(format!("sslmode={mapped}"));
             }
             // PEM client certificates are not supported by native-tls.
@@ -557,7 +609,7 @@ fn sanitize_url(url: &str) -> Result<(String, Option<String>)> {
     } else {
         format!("{base}?{}", kept.join("&"))
     };
-    Ok((sanitized, root_cert))
+    Ok((sanitized, tls))
 }
 
 fn percent_decode(input: &str) -> String {
@@ -613,41 +665,102 @@ mod tests {
 
     #[test]
     fn parses_documented_connection_forms() {
-        let (url, root) =
+        let (url, tls) =
             sanitize_url("postgres:///app?host=%2Fvar%2Frun%2Fpostgresql&user=me").unwrap();
-        assert_eq!(root, None);
+        assert_eq!(tls, TlsOptions::default());
         let config: postgres::Config = url.parse().expect("Unix-socket URL");
         let debug = format!("{config:?}");
         assert!(debug.contains("app") && debug.contains("me"));
 
-        let (url, root) = sanitize_url("host=/var/run/postgresql user=me dbname=app").unwrap();
-        assert_eq!(root, None);
+        let (url, tls) = sanitize_url("host=/var/run/postgresql user=me dbname=app").unwrap();
+        assert_eq!(tls, TlsOptions::default());
         assert_eq!(url, "host=/var/run/postgresql user=me dbname=app");
         let _config: postgres::Config = url.parse().expect("keyword/value DSN");
     }
 
     #[test]
     fn sanitizes_tls_url_parameters() {
-        let (url, root) = sanitize_url(
+        let (url, tls) = sanitize_url(
             "postgres://u:p@h:5432/db?sslmode=verify-ca&sslrootcert=%2Ftmp%2Fca.pem&application_name=x",
         )
         .unwrap();
-        assert_eq!(root.as_deref(), Some("/tmp/ca.pem"));
+        assert_eq!(tls.root_cert.as_deref(), Some("/tmp/ca.pem"));
+        assert!(tls.skip_hostname_verification);
         assert_eq!(
             url,
             "postgres://u:p@h:5432/db?sslmode=require&application_name=x"
         );
 
-        let (url, root) = sanitize_url("postgres://h/db?SSLROOTCERT=/etc/ca.pem").unwrap();
-        assert_eq!(root.as_deref(), Some("/etc/ca.pem"));
+        let (url, tls) =
+            sanitize_url("postgres://h/db?sslmode=verify-full&SSLROOTCERT=/etc/ca.pem").unwrap();
+        assert_eq!(tls.root_cert.as_deref(), Some("/etc/ca.pem"));
+        assert!(!tls.skip_hostname_verification);
+        assert_eq!(url, "postgres://h/db?sslmode=require");
+
+        let (url, tls) = sanitize_url("postgres://h/db?SSLROOTCERT=/etc/ca.pem").unwrap();
+        assert_eq!(tls.root_cert.as_deref(), Some("/etc/ca.pem"));
+        assert!(!tls.skip_hostname_verification);
         assert_eq!(url, "postgres://h/db");
 
-        let (url, root) = sanitize_url("postgres://h/db?sslmode=require").unwrap();
-        assert_eq!(root, None);
+        let (url, tls) = sanitize_url("postgres://h/db?sslmode=require").unwrap();
+        assert_eq!(tls, TlsOptions::default());
         assert_eq!(url, "postgres://h/db?sslmode=require");
 
         assert!(sanitize_url("postgres://h/db?sslcert=a.pem").is_err());
         assert_eq!(percent_decode("a%20b%2Fc"), "a b/c");
+    }
+
+    #[test]
+    fn parses_multi_cert_pem_bundle_and_rejects_malformed_input() {
+        // Two self-signed synthetic test CA certs with text headers between them,
+        // matching cloud CA bundles like AWS RDS/Aurora global-bundle.pem.
+        let bundle = concat!(
+            "Subject: CN=test-ca-1\n",
+            "-----BEGIN CERTIFICATE-----\n",
+            "MIIBXTCCAQKgAwIBAgIUcI32jJ4u++D2yUrMAA5V6CEzWRcwCgYIKoZIzj0EAwIw\n",
+            "FDESMBAGA1UEAwwJdGVzdC1jYS0xMB4XDTI2MTIxNDIzNDUyNFoXDTM2MTIxMTIz\n",
+            "NDUyNFowFDESMBAGA1UEAwwJdGVzdC1jYS0xMFkwEwYHKoZIzj0CAQYIKoZIzj0D\n",
+            "AQcDQgAEUdXJSobuQBYL52SN/OVmoajLUtbIi6YotJ7j3k0joUWx7fHQrGTR1xbf\n",
+            "/TfQXgESW+SOq7s/ZpS9wVeM2cPgS6MyMDAwHQYDVR0OBBYEFOCU1TAm0pVwEZi3\n",
+            "fKo9ar7865FbMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAIY9\n",
+            "dp0g4eqYhxmUGRcy7IjvkvLGjeh31ung7lRiCgzRAiEAqdlyBwmEyomH3i583Pq5\n",
+            "2kBAHwhqhGMr94mFmTzlBzk=\n",
+            "-----END CERTIFICATE-----\r\n",
+            "\r\n",
+            "Subject: CN=test-ca-2\r\n",
+            "-----BEGIN CERTIFICATE-----\r\n",
+            "MIIBWzCCAQKgAwIBAgIUCzSMcwGBMxo7YcsBFGno1Ax16OgwCgYIKoZIzj0EAwIw\r\n",
+            "FDESMBAGA1UEAwwJdGVzdC1jYS0yMB4XDTI2MTIxNDIzNDUyNFoXDTM2MTIxMTIz\r\n",
+            "NDUyNFowFDESMBAGA1UEAwwJdGVzdC1jYS0yMFkwEwYHKoZIzj0CAQYIKoZIzj0D\r\n",
+            "AQcDQgAEdaSGdiOsUCY/AbeSe9Uo8ETwLSfHI60ZeC+cp9e6JBBxEjmR1NZdbV4x\r\n",
+            "B2E1o1VM1/WTZLVnsIziNUDpWYgFq6MyMDAwHQYDVR0OBBYEFE/hAPuzeemNi3TK\r\n",
+            "DQNRTUaJyI+QMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDRwAwRAIgbiHd\r\n",
+            "7GB3gXOkhfhqFYjdbj+eOzGCQYk3a3uwigGCtp8CIFHsLLQydySynQGCykiqzYFR\r\n",
+            "jbHaTYzSOt82RKnUweT3\r\n",
+            "-----END CERTIFICATE-----",
+        );
+
+        let certs = parse_pem_certificates(bundle.as_bytes()).unwrap();
+        assert_eq!(certs.len(), 2);
+
+        // End-to-end check that tls_connector loads every cert from a file.
+        let tmp = std::env::temp_dir().join(format!(
+            "qprof_pg_pem_test_{}.pem",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, bundle).unwrap();
+        let conn_result = tls_connector(&TlsOptions {
+            root_cert: Some(tmp.to_string_lossy().into_owned()),
+            skip_hostname_verification: true,
+        });
+        let _ = std::fs::remove_file(&tmp);
+        assert!(conn_result.is_ok());
+
+        // Rejects empty/non-PEM content, unterminated blocks, and bad certs.
+        assert!(parse_pem_certificates(b"not a cert").is_err());
+        assert!(parse_pem_certificates(b"-----BEGIN CERTIFICATE-----\nAAAA").is_err());
+        let bad = "-----BEGIN CERTIFICATE-----\nnot-base64!!\n-----END CERTIFICATE-----\n";
+        assert!(parse_pem_certificates(bad.as_bytes()).is_err());
     }
 
     #[test]

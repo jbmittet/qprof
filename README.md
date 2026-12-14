@@ -349,11 +349,13 @@ qprof --url 'mysql://user:pass@db:3306/app?danger_skip_domain_validation=false'
 - PostgreSQL accepts
   `sslmode=disable|allow|prefer|require|verify-ca|verify-full`. The underlying
   driver supports only `disable`/`prefer`/`require`; `allow` is treated as
-  `prefer`, and `verify-ca`/`verify-full` map to `require` while native-tls
-  still validates both the certificate chain and the hostname (at least as
-  strict as libpq). `sslrootcert` adds a PEM CA to the platform trust store.
-  PEM client certificates (`sslcert`/`sslkey`) are not supported by native-tls
-  and produce a clear error.
+  `prefer`, `verify-full` maps to `require` with full CA + hostname validation,
+  and `verify-ca` validates the CA chain while skipping hostname validation
+  (useful over SSH tunnels or raw IPs). `sslrootcert` adds every PEM
+  certificate in a file or multi-certificate CA bundle (such as AWS RDS/Aurora
+  `global-bundle.pem`) to the platform trust store. PEM client certificates
+  (`sslcert`/`sslkey`) are not supported by native-tls and produce a clear
+  error.
 - MySQL is **unencrypted unless the URL contains an SSL option**. Any SSL
   parameter enables TLS:
   - `root_cert_path` adds a PEM/DER CA bundle (multiple PEM certificates
