@@ -7,8 +7,8 @@ edition = "2024"
 rust-version = "1.88"
 
 [workspace.dependencies]
-db_tools_core = { path = "crates/core" }
-db_tools_db = { path = "crates/db" }
+qprof_core = { path = "crates/core" }
+qprof_db = { path = "crates/db" }
 anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
@@ -21,15 +21,15 @@ serde_json = "1"
 opt-level = 3
 
 [package]
-name = "db_tools"
+name = "qprof"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "TUI query-performance explorer for MySQL (performance_schema) and PostgreSQL (pg_stat_statements)"
+description = "TUI query-performance profiler and explorer for MySQL (performance_schema) and PostgreSQL (pg_stat_statements)"
 
 [dependencies]
-db_tools_core.workspace = true
-db_tools_db.workspace = true
+qprof_core.workspace = true
+qprof_db.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 serde.workspace = true

@@ -1,12 +1,12 @@
 [package]
-name = "db_tools_db"
-description = "MySQL / PostgreSQL / demo query-performance sources for db_tools"
+name = "qprof_db"
+description = "MySQL / PostgreSQL / demo query-performance sources for qprof"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-db_tools_core.workspace = true
+qprof_core.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 serde_json.workspace = true

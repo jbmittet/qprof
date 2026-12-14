@@ -3,8 +3,8 @@ use crate::palette;
 use crate::tab::Tab;
 use crate::ui_history;
 use chrono::{DateTime, Local, Utc};
-use db_tools_core::fmt::{fmt_compact, fmt_compact_opt, fmt_ms, fmt_rate};
-use db_tools_core::model::{
+use qprof_core::fmt::{fmt_compact, fmt_compact_opt, fmt_ms, fmt_rate};
+use qprof_core::model::{
     ColumnLabels, QueryRow, SortColumn, scroll_columns_for, sticky_columns_for,
 };
 use ratatui::Frame;
@@ -81,8 +81,8 @@ pub fn draw(f: &mut Frame, app: &App, view: &mut ViewState) -> Clamped {
 
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     let engine_color = match app.profile.engine {
-        Some(db_tools_core::model::Engine::MySql) => Color::Yellow,
-        Some(db_tools_core::model::Engine::Postgres) => Color::Blue,
+        Some(qprof_core::model::Engine::MySql) => Color::Yellow,
+        Some(qprof_core::model::Engine::Postgres) => Color::Blue,
         None => Color::Magenta,
     };
     let mut tabs = Vec::new();
@@ -138,7 +138,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     let text = vec![
         Line::from(vec![
             Span::styled(
-                "db_tools",
+                "qprof",
                 Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
             ),
             Span::styled(" — query performance", Style::default().fg(MUTED)),
@@ -1656,12 +1656,12 @@ mod tests {
     use crate::config;
     use crate::store::Store;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
-    use db_tools_core::model::{
+    use qprof_core::model::{
         COLUMN_ORDER, ColumnLabels, ColumnWeights, Engine, Metrics, SortColumn, SortSpec,
         SourceProfile, hideable_columns,
     };
-    use db_tools_db::demo::DemoSource;
-    use db_tools_db::worker::DbHandle;
+    use qprof_db::demo::DemoSource;
+    use qprof_db::worker::DbHandle;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use std::path::PathBuf;
@@ -1762,7 +1762,7 @@ mod tests {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let store_path = std::env::temp_dir().join(format!(
-            "db_tools_ui_test_{}_{}_{}.sqlite3",
+            "qprof_ui_test_{}_{}_{}.sqlite3",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1826,7 +1826,7 @@ mod tests {
     fn renders_query_table_and_tabs() {
         let mut fx = fixture();
         let screen = render(&mut fx, 140, 40);
-        assert!(screen.contains("db_tools"));
+        assert!(screen.contains("qprof"));
         assert!(screen.contains("Queries"));
         assert!(screen.contains("Sessions"));
         assert!(screen.contains("Saved views"));
@@ -2602,10 +2602,7 @@ mod tests {
             defaults.explain_query_position,
             crate::config::ExplainQueryPosition::After
         );
-        assert_eq!(
-            defaults.store_path,
-            fx.store_path.with_file_name("db_tools.sqlite3")
-        );
+        assert_eq!(defaults.store_path, config::xdg_store_path());
     }
 
     #[test]
@@ -3870,25 +3867,25 @@ mod tests {
         inner: DemoSource,
     }
 
-    impl db_tools_db::QuerySource for SlowDemo {
+    impl qprof_db::QuerySource for SlowDemo {
         fn fetch_queries(&mut self) -> anyhow::Result<Vec<QueryRow>> {
             std::thread::sleep(self.delay);
             self.inner.fetch_queries()
         }
-        fn fetch_sessions(&mut self) -> anyhow::Result<Vec<db_tools_core::model::SessionRow>> {
+        fn fetch_sessions(&mut self) -> anyhow::Result<Vec<qprof_core::model::SessionRow>> {
             self.inner.fetch_sessions()
         }
         fn fetch_table_schemas(
             &mut self,
             tables: &[String],
             default_schema: Option<&str>,
-        ) -> anyhow::Result<Vec<db_tools_core::model::TableSchema>> {
+        ) -> anyhow::Result<Vec<qprof_core::model::TableSchema>> {
             self.inner.fetch_table_schemas(tables, default_schema)
         }
         fn explain_query(
             &mut self,
             row: &QueryRow,
-        ) -> anyhow::Result<db_tools_core::model::PlanReport> {
+        ) -> anyhow::Result<qprof_core::model::PlanReport> {
             std::thread::sleep(self.delay);
             self.inner.explain_query(row)
         }
@@ -4114,7 +4111,7 @@ mod tests {
         let mut fx = fixture();
         // Seed demo history into the fixture's in-memory history store.
         let now_ts = chrono::Utc::now().timestamp();
-        let seeds = db_tools_db::demo::demo_seed_history(now_ts);
+        let seeds = qprof_db::demo::demo_seed_history(now_ts);
         fx.app
             .store
             .seed_demo(fx.app.history_target_id, &seeds, now_ts)

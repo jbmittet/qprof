@@ -1,8 +1,9 @@
-# db_tools settings.
+# qprof settings.
 #
 # Precedence: command-line flags > this file > built-in defaults.
-# The file is project-local and contains no connection credentials.
-# Connection URLs stay in --url / DATABASE_URL.
+# Default lookup: --config / QPROF_CONFIG, then ./qprof.toml if present,
+# then $XDG_CONFIG_HOME/qprof/config.toml (~/.config/qprof/config.toml).
+# The file contains no connection credentials; keep URLs in --url / DATABASE_URL.
 
 [refresh]
 # Whether auto-refresh starts enabled.
@@ -44,8 +45,9 @@ max_rows = 5000
 
 [store]
 # SQLite file holding saved views, query performance history and plan versions.
-# Relative paths are relative to this file.
-path = "db_tools.sqlite3"
+# When omitted, defaults to $XDG_DATA_HOME/qprof/qprof.sqlite3
+# (~/.local/share/qprof/qprof.sqlite3). Relative paths are relative to this file.
+# path = "qprof.sqlite3"
 
 [explain]
 # Where the colored query appears in the EXPLAIN popup:

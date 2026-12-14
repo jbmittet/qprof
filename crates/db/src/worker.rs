@@ -11,7 +11,7 @@
 
 use crate::QuerySource;
 use anyhow::{Result, anyhow};
-use db_tools_core::model::{PlanReport, QueryRow, SessionRow, TableSchema};
+use qprof_core::model::{PlanReport, QueryRow, SessionRow, TableSchema};
 use std::collections::{HashSet, VecDeque};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;

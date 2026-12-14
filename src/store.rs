@@ -1,13 +1,14 @@
 use crate::history_store;
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
-use db_tools_core::model::{Engine, FilterSet, SavedView, SortSpec};
+use qprof_core::model::{Engine, FilterSet, SavedView, SortSpec};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const DEFAULT_STORE_FILE: &str = "db_tools.sqlite3";
-pub const EXPORT_FORMAT: &str = "db-tools-views";
+pub const DEFAULT_STORE_FILE: &str = "qprof.sqlite3";
+pub const EXPORT_FORMAT: &str = "qprof-views";
+const LEGACY_EXPORT_FORMAT: &str = "db-tools-views";
 pub const EXPORT_VERSION: u32 = 1;
 
 /// Unified local SQLite persistence for saved filter views, coalesced query
@@ -247,8 +248,8 @@ pub fn parse_export(text: &str) -> Result<Vec<SavedView>> {
         }
         serde_json::Value::Object(ref map) if map.contains_key("views") => {
             let doc: ExportDoc =
-                serde_json::from_value(value).context("invalid db-tools views document")?;
-            if doc.format != EXPORT_FORMAT {
+                serde_json::from_value(value).context("invalid qprof views document")?;
+            if doc.format != EXPORT_FORMAT && doc.format != LEGACY_EXPORT_FORMAT {
                 bail!(
                     "unexpected format {:?} (expected {:?})",
                     doc.format,
@@ -346,11 +347,11 @@ pub fn make_view(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use db_tools_core::model::{SortColumn, SortSpec};
+    use qprof_core::model::{SortColumn, SortSpec};
 
     fn tmp_store() -> (Store, tempdir::TempDir) {
-        let dir = tempdir::TempDir::new("db_tools_store");
-        let store = Store::open(dir.path().join("views.sqlite3")).unwrap();
+        let dir = tempdir::TempDir::new("qprof_store");
+        let store = Store::open(dir.path().join("qprof.sqlite3")).unwrap();
         (store, dir)
     }
 
@@ -431,7 +432,11 @@ mod tests {
         );
         store.save_view(&v1).unwrap();
         let text = export_to_string(&store.list_views().unwrap()).unwrap();
-        assert!(text.contains("db-tools-views"));
+        assert!(text.contains("qprof-views"));
+
+        // Legacy db-tools-views exports remain importable.
+        let legacy = text.replace("qprof-views", "db-tools-views");
+        assert_eq!(parse_export(&legacy).unwrap().len(), 1);
 
         let parsed = parse_export(&text).unwrap();
         assert_eq!(parsed.len(), 1);

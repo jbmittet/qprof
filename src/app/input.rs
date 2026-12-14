@@ -5,7 +5,7 @@ use super::*;
 use crate::clipboard;
 use crate::tab::Tab;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
-use db_tools_core::model::FilterSet;
+use qprof_core::model::FilterSet;
 
 impl App {
     pub(super) fn current_len(&self) -> usize {

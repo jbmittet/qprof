@@ -1,15 +1,15 @@
 # Architecture
 
-`db_tools` is a three-crate Rust workspace with strict one-way dependencies so
+`qprof` is a three-crate Rust workspace with strict one-way dependencies so
 domain logic stays pure and unit-testable without a database or terminal.
 
 ## Workspace layering & runtime
 
 ```mermaid
 flowchart LR
-    CORE["db_tools_core\n(model, rates, history, sql,\ndiagnose, attribution, fmt)"]
-    DB["db_tools_db\n(MySQL, PostgreSQL, Demo,\nEXPLAIN parsers, DbHandle worker)"]
-    BIN["db_tools\n(CLI, config, Store,\nApp state, ratatui UI)"]
+    CORE["qprof_core\n(model, rates, history, sql,\ndiagnose, attribution, fmt)"]
+    DB["qprof_db\n(MySQL, PostgreSQL, Demo,\nEXPLAIN parsers, DbHandle worker)"]
+    BIN["qprof\n(CLI, config, Store,\nApp state, ratatui UI)"]
 
     BIN --> DB
     BIN --> CORE
@@ -17,14 +17,14 @@ flowchart LR
 ```
 
 At runtime the TUI keeps rendering responsive by isolating every database call
-on a single background thread (`db_tools_db::worker::DbHandle`):
+on a single background thread (`qprof_db::worker::DbHandle`):
 
 ```mermaid
 flowchart LR
     UI["Main thread\n(crossterm input + ratatui draw\n+ App state)"]
     W["db-worker thread\n(owns QuerySource connection)"]
     SRV["MySQL / PostgreSQL\n(read-only SELECT + plain EXPLAIN)"]
-    SDB["db_tools.sqlite3\n(saved views, coalesced segments & plans, WAL)"]
+    SDB["qprof.sqlite3\n(saved views, coalesced segments & plans, WAL)"]
 
     UI -->|"DbRequest (mpsc)"| W
     W -->|"DbResponse (mpsc)"| UI
@@ -48,7 +48,7 @@ MySQL, `pg_stat_statements` on PostgreSQL) are cumulative and only reset on a
 server restart or manual truncate. Recording every 30-second poll verbatim
 would bloat local storage with identical steady-state rows.
 
-Instead, `db_tools` diffs consecutive raw snapshots and **coalesces steady-state
+Instead, `qprof` diffs consecutive raw snapshots and **coalesces steady-state
 intervals** into exact weighted-mean segments, splitting into a new segment
 only when behavior actually changes, a structural plan change is observed, a
 counter reset occurs, or a long idle gap passes.
@@ -122,13 +122,14 @@ than averaging per-interval ratios:
   digest, alongside a human-readable `diff_summary` (e.g.
   `orders: ALL → range (idx_orders_created_at [created_at]); - filesort`).
 
-### Local SQLite schema (`db_tools.sqlite3`)
+### Local SQLite schema (`qprof.sqlite3`)
 
 Saved views, coalesced performance segments, and structural plan versions all
 live in one WAL-mode SQLite database (`[store].path`, default
-`db_tools.sqlite3`; `--demo` routes synthetic history to an ephemeral in-memory
-connection so demo runs never pollute the on-disk file). History data is scoped
-by a credential-free `target_key` (`engine://host:port/db`), preventing digest
+`$XDG_DATA_HOME/qprof/qprof.sqlite3` / `~/.local/share/qprof/qprof.sqlite3`;
+`--demo` routes synthetic history to an ephemeral in-memory connection so demo
+runs never pollute the on-disk file). History data is scoped by a
+credential-free `target_key` (`engine://host:port/db`), preventing digest
 collisions across environments.
 
 ```mermaid

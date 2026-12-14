@@ -7,11 +7,11 @@ pub use plan::{
 use crate::QuerySource;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
-use db_tools_core::history::PlanSource;
-use db_tools_core::model::{
+use qprof_core::history::PlanSource;
+use qprof_core::model::{
     ColumnSchema, Engine, IndexSchema, PlanReport, QueryRow, SessionRow, TableSchema,
 };
-use db_tools_core::sql::{
+use qprof_core::sql::{
     extract_tables, first_keyword, is_truncated_digest, normalize_for_explain,
     replace_mysql_placeholders,
 };

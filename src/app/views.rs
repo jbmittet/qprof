@@ -4,7 +4,7 @@ use super::*;
 use crate::store::{export_to_file, import_from_file, import_views, make_view};
 use crate::tab::Tab;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use db_tools_core::model::{FilterSet, Metrics, SavedView, SortSpec};
+use qprof_core::model::{FilterSet, Metrics, SavedView, SortSpec};
 
 #[derive(Debug, Clone)]
 pub struct FilterForm {
@@ -165,7 +165,7 @@ fn parse_opt_f64(s: &str, label: &str) -> Result<Option<f64>, String> {
 }
 
 pub(super) fn suggest_export_path(all: bool) -> String {
-    format!("db_tools_views{}.json", if all { "_all" } else { "" })
+    format!("qprof_views{}.json", if all { "_all" } else { "" })
 }
 
 impl App {

@@ -14,18 +14,18 @@ use app::App;
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 use crossterm::event::{self, Event};
-use db_tools_core::model::{Engine, SourceProfile};
-use db_tools_db as db;
+use qprof_core::model::{Engine, SourceProfile};
+use qprof_db as db;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use store::Store;
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "db_tools",
+    name = "qprof",
     version,
-    about = "TUI query-performance explorer for MySQL (performance_schema) and PostgreSQL (pg_stat_statements)",
-    after_help = "Connection examples (quote URLs: they often contain ? and &):\n  db_tools --url 'mysql://user:pass@127.0.0.1:3306/app'\n  db_tools --url 'postgres://user:pass@127.0.0.1:5432/app'\n  DATABASE_URL='postgres://user:pass@db.internal:5432/app' db_tools\n  db_tools --url 'postgres://db/app?sslmode=verify-full&sslrootcert=%2Fetc%2Fca.pem'\n  db_tools --url 'mysql://db/app?root_cert_path=%2Fetc%2Fca.pem'\n  db_tools --demo\n\nSettings:\n  cp db_tools.toml.sample db_tools.toml   # if you have no local config yet\n  or use --config PATH (env DB_TOOLS_CONFIG)\n  db_tools settings save     # write the effective settings to the file\n  db_tools settings flush    # restore the commented default template\n  (--config, --store, --refresh-secs and --max-rows work after subcommands too)\n\nSaved views:\n  db_tools views export --out team-views.json\n  db_tools views import team-views.json\n\nServer-side grants and settings are listed in README.md."
+    about = "TUI query-performance profiler and explorer for MySQL (performance_schema) and PostgreSQL (pg_stat_statements)",
+    after_help = "Connection examples (quote URLs: they often contain ? and &):\n  qprof --url 'mysql://user:pass@127.0.0.1:3306/app'\n  qprof --url 'postgres://user:pass@127.0.0.1:5432/app'\n  DATABASE_URL='postgres://user:pass@db.internal:5432/app' qprof\n  qprof --url 'postgres://db/app?sslmode=verify-full&sslrootcert=%2Fetc%2Fca.pem'\n  qprof --url 'mysql://db/app?root_cert_path=%2Fetc%2Fca.pem'\n  qprof --demo\n\nSettings (XDG default ~/.config/qprof/config.toml, or project-local ./qprof.toml):\n  use --config PATH (env QPROF_CONFIG) to pick a specific file\n  qprof settings save     # write the effective settings to the file\n  qprof settings flush    # restore the commented default template\n  (--config, --store, --refresh-secs and --max-rows work after subcommands too)\n\nSaved views:\n  qprof views export --out team-views.json\n  qprof views import team-views.json\n\nServer-side grants and settings are listed in README.md."
 )]
 struct Cli {
     /// Connection URL. Also read from DATABASE_URL.
@@ -36,11 +36,11 @@ struct Cli {
     #[arg(long, value_name = "mysql|postgres|demo")]
     engine: Option<String>,
 
-    /// TOML settings file (default: ./db_tools.toml when present).
-    #[arg(long, env = "DB_TOOLS_CONFIG", value_name = "PATH", global = true)]
+    /// TOML settings file (default: ./qprof.toml if present, else ~/.config/qprof/config.toml).
+    #[arg(long, env = "QPROF_CONFIG", value_name = "PATH", global = true)]
     config: Option<PathBuf>,
 
-    /// SQLite file holding saved views, query history and plans (default: config or db_tools.sqlite3).
+    /// SQLite file holding saved views, query history and plans (default: config or ~/.local/share/qprof/qprof.sqlite3).
     #[arg(long, value_name = "PATH", global = true)]
     store: Option<PathBuf>,
 
@@ -125,7 +125,7 @@ fn main() -> Result<()> {
     let config_path = loaded
         .path()
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from(config::DEFAULT_CONFIG_FILE));
+        .unwrap_or_else(config::default_config_write_path);
     let mut store = Store::open(&settings.store_path)?;
 
     if let Some(Command::Views { cmd }) = command {
@@ -153,7 +153,7 @@ fn main() -> Result<()> {
     } else {
         let url = cli.url.clone().context(
             "a connection URL is required (or pass --demo)\n\
-                      Example: db_tools --url postgres://user:pass@host:5432/db",
+                      Example: qprof --url postgres://user:pass@host:5432/db",
         )?;
         let engine = match engine_arg {
             Some(s) => Engine::from_id(s)
@@ -306,7 +306,7 @@ fn run_settings(cli: &Cli, cmd: &SettingsCmd) -> Result<()> {
         SettingsCmd::Flush => {
             let target = explicit
                 .map(Path::to_path_buf)
-                .unwrap_or_else(|| PathBuf::from(config::DEFAULT_CONFIG_FILE));
+                .unwrap_or_else(config::default_config_write_path);
             let path = config::write_default_settings(&target)?;
             println!("Reset settings to defaults at {}", path.display());
         }
@@ -320,7 +320,7 @@ fn run_settings(cli: &Cli, cmd: &SettingsCmd) -> Result<()> {
             let target = loaded
                 .path()
                 .map(Path::to_path_buf)
-                .unwrap_or_else(|| PathBuf::from(config::DEFAULT_CONFIG_FILE));
+                .unwrap_or_else(config::default_config_write_path);
             let path = config::write_settings(
                 &target,
                 &config::PersistedSettings {
@@ -405,7 +405,7 @@ mod tests {
 
     #[test]
     fn optional_cli_values_default_to_none() {
-        let cli = Cli::try_parse_from(["db_tools", "--demo"]).unwrap();
+        let cli = Cli::try_parse_from(["qprof", "--demo"]).unwrap();
         assert!(cli.store.is_none());
         assert!(cli.refresh_secs.is_none());
         assert!(cli.max_rows.is_none());
@@ -414,7 +414,7 @@ mod tests {
     #[test]
     fn cli_accepts_settings_overrides() {
         let cli = Cli::try_parse_from([
-            "db_tools",
+            "qprof",
             "--demo",
             "--config",
             "custom.toml",
@@ -440,7 +440,7 @@ mod settings_cli_tests {
 
     #[test]
     fn parses_settings_subcommands() {
-        let cli = Cli::try_parse_from(["db_tools", "settings", "save"]).unwrap();
+        let cli = Cli::try_parse_from(["qprof", "settings", "save"]).unwrap();
         assert!(matches!(
             cli.command,
             Some(Command::Settings {
@@ -449,7 +449,7 @@ mod settings_cli_tests {
         ));
 
         let cli =
-            Cli::try_parse_from(["db_tools", "--config", "x.toml", "settings", "flush"]).unwrap();
+            Cli::try_parse_from(["qprof", "--config", "x.toml", "settings", "flush"]).unwrap();
         assert!(matches!(
             cli.command,
             Some(Command::Settings {
@@ -460,7 +460,7 @@ mod settings_cli_tests {
 
         // Global settings flags are accepted after the subcommand as well.
         let cli =
-            Cli::try_parse_from(["db_tools", "settings", "save", "--config", "y.toml"]).unwrap();
+            Cli::try_parse_from(["qprof", "settings", "save", "--config", "y.toml"]).unwrap();
         assert_eq!(cli.config, Some(PathBuf::from("y.toml")));
         assert!(matches!(
             cli.command,

@@ -6,9 +6,9 @@ use crate::detail;
 use crate::history_store::{PlanRecordOutcome, QueryHistory};
 use chrono::Utc;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use db_tools_core::history::{DigestIdentity, HistoryMetric, TimeRange};
-use db_tools_core::model::{PlanReport, QueryRow};
-use db_tools_db::worker::{DbPayload, DbRequest};
+use qprof_core::history::{DigestIdentity, HistoryMetric, TimeRange};
+use qprof_core::model::{PlanReport, QueryRow};
+use qprof_db::worker::{DbPayload, DbRequest};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -6,10 +6,10 @@ use crate::plan_common::{
     json_str, json_u64, parse_cost, push_plan_warning, sum_root_costs,
 };
 use anyhow::{Result, bail};
-use db_tools_core::fmt::fmt_int;
-use db_tools_core::history::{PlanSignature, PlanStep};
-use db_tools_core::model::{PlanCostBasis, PlanCostSource, PlanNode, PlanNodeKind, PlanReport};
-use db_tools_core::sql::line_has_function;
+use qprof_core::fmt::fmt_int;
+use qprof_core::history::{PlanSignature, PlanStep};
+use qprof_core::model::{PlanCostBasis, PlanCostSource, PlanNode, PlanNodeKind, PlanReport};
+use qprof_core::sql::line_has_function;
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -1120,7 +1120,7 @@ mod tests {
         let s3 = mysql_json_plan_signature(indexed).unwrap();
         assert_eq!(s1.hash(), s2.hash());
         assert_ne!(s1.hash(), s3.hash());
-        let diffs = db_tools_core::history::diff_signatures(&s1, &s3);
+        let diffs = qprof_core::history::diff_signatures(&s1, &s3);
         assert!(diffs.iter().any(|d| d.contains("orders: ALL → ref (idx_orders_status")));
     }
 }

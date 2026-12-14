@@ -5,13 +5,13 @@ use crate::store::Store;
 use crate::tab::Tab;
 use crate::ui::Clamped;
 use chrono::{DateTime, Local, Utc};
-use db_tools_core::history::DigestIdentity;
-use db_tools_core::model::{
+use qprof_core::history::DigestIdentity;
+use qprof_core::model::{
     ColumnLabels, ColumnWeights, FilterSet, QueryRow, SavedView, SessionRow, SortColumn, SortSpec,
     SourceProfile, TableSchema, sort_rows,
 };
-use db_tools_core::rates;
-use db_tools_db::worker::{DbHandle, DbPayload, DbRequest, DbResponse, RequestId};
+use qprof_core::rates;
+use qprof_db::worker::{DbHandle, DbPayload, DbRequest, DbResponse, RequestId};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -68,7 +68,7 @@ impl Default for StartupSettings {
             explain_query_position: ExplainQueryPosition::After,
             history: HistorySettings::default(),
             target_key: "demo".to_string(),
-            config_path: PathBuf::from("db_tools.toml"),
+            config_path: PathBuf::from("qprof.toml"),
         }
     }
 }

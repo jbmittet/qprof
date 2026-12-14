@@ -1,16 +1,20 @@
 use crate::store;
 use crate::tab::Tab;
 use anyhow::{Context, Result, bail};
-use db_tools_core::model::{
+use qprof_core::model::{
     ColumnLabels, ColumnWeights, SortColumn, SortSpec, sanitize_hidden, sanitize_sticky,
     sanitize_weights,
 };
-use db_tools_db as db;
+use qprof_db as db;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-pub const DEFAULT_CONFIG_FILE: &str = "db_tools.toml";
+/// Optional project-local settings file checked before the user XDG config.
+pub const LOCAL_CONFIG_FILE: &str = "qprof.toml";
+const APP_DIR_NAME: &str = "qprof";
+const XDG_CONFIG_FILE: &str = "config.toml";
 pub const DEFAULT_REFRESH_SECS: u64 = 10;
 pub const DEFAULT_HISTORY_INTERVAL_SECS: u64 = 30;
 pub const DEFAULT_HISTORY_PLAN_CHECK_SECS: u64 = 300;
@@ -19,7 +23,78 @@ pub const DEFAULT_HISTORY_RETENTION_DAYS: u32 = 30;
 /// Template written by “flush settings”: the shipped sample, embedded at build
 /// time so resetting always restores the built-in defaults, even after the
 /// live file has been edited.
-pub const DEFAULT_CONFIG_TEMPLATE: &str = include_str!("../db_tools.toml.sample");
+pub const DEFAULT_CONFIG_TEMPLATE: &str = include_str!("../qprof.toml.sample");
+
+/// Default user config file following XDG (`$XDG_CONFIG_HOME/qprof/config.toml`,
+/// else `~/.config/qprof/config.toml`, or `%APPDATA%\qprof\config.toml` on Windows).
+pub fn xdg_config_path() -> PathBuf {
+    xdg_config_path_with(|k| std::env::var_os(k))
+}
+
+/// Default SQLite store path following XDG (`$XDG_DATA_HOME/qprof/qprof.sqlite3`,
+/// else `~/.local/share/qprof/qprof.sqlite3`, or `%LOCALAPPDATA%\qprof\qprof.sqlite3`
+/// on Windows).
+pub fn xdg_store_path() -> PathBuf {
+    xdg_store_path_with(|k| std::env::var_os(k))
+}
+
+/// Where `W`, `settings save`, and `settings flush` write when no explicit
+/// `--config` / `QPROF_CONFIG` was supplied and no config was loaded yet:
+/// `./qprof.toml` if it already exists, otherwise the XDG user config path.
+pub fn default_config_write_path() -> PathBuf {
+    let local = Path::new(LOCAL_CONFIG_FILE);
+    if local.exists() {
+        local.to_path_buf()
+    } else {
+        xdg_config_path()
+    }
+}
+
+fn non_empty_env(get: &impl Fn(&str) -> Option<OsString>, key: &str) -> Option<PathBuf> {
+    let val = get(key)?;
+    (!val.is_empty()).then(|| PathBuf::from(val))
+}
+
+fn xdg_config_path_with(get: impl Fn(&str) -> Option<OsString>) -> PathBuf {
+    if let Some(base) = non_empty_env(&get, "XDG_CONFIG_HOME") {
+        return base.join(APP_DIR_NAME).join(XDG_CONFIG_FILE);
+    }
+    if cfg!(windows)
+        && let Some(base) = non_empty_env(&get, "APPDATA")
+    {
+        return base.join(APP_DIR_NAME).join(XDG_CONFIG_FILE);
+    }
+    if let Some(home) =
+        non_empty_env(&get, "HOME").or_else(|| non_empty_env(&get, "USERPROFILE"))
+    {
+        return home
+            .join(".config")
+            .join(APP_DIR_NAME)
+            .join(XDG_CONFIG_FILE);
+    }
+    PathBuf::from(LOCAL_CONFIG_FILE)
+}
+
+fn xdg_store_path_with(get: impl Fn(&str) -> Option<OsString>) -> PathBuf {
+    if let Some(base) = non_empty_env(&get, "XDG_DATA_HOME") {
+        return base.join(APP_DIR_NAME).join(store::DEFAULT_STORE_FILE);
+    }
+    if cfg!(windows)
+        && let Some(base) = non_empty_env(&get, "LOCALAPPDATA")
+    {
+        return base.join(APP_DIR_NAME).join(store::DEFAULT_STORE_FILE);
+    }
+    if let Some(home) =
+        non_empty_env(&get, "HOME").or_else(|| non_empty_env(&get, "USERPROFILE"))
+    {
+        return home
+            .join(".local")
+            .join("share")
+            .join(APP_DIR_NAME)
+            .join(store::DEFAULT_STORE_FILE);
+    }
+    PathBuf::from(store::DEFAULT_STORE_FILE)
+}
 
 /// Settings file schema. Missing sections/keys fall back to these defaults.
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -152,18 +227,11 @@ impl Default for FetchConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default, deny_unknown_fields)]
 struct StoreConfig {
-    path: PathBuf,
-}
-
-impl Default for StoreConfig {
-    fn default() -> Self {
-        Self {
-            path: PathBuf::from(store::DEFAULT_STORE_FILE),
-        }
-    }
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -189,7 +257,9 @@ impl Config {
         if self.fetch.max_rows == 0 {
             bail!("fetch.max_rows must be at least 1");
         }
-        if self.store.path.as_os_str().is_empty() {
+        if let Some(path) = &self.store.path
+            && path.as_os_str().is_empty()
+        {
             bail!("store.path must not be empty");
         }
         if self.history.interval_secs == 0 {
@@ -247,17 +317,19 @@ impl LoadedConfig {
 
         let store_path = match &overrides.store {
             Some(path) => path.clone(),
-            None => {
-                let path = &self.config.store.path;
-                if path.as_os_str().is_empty() {
-                    bail!("store.path must not be empty");
+            None => match &self.config.store.path {
+                Some(path) => {
+                    if path.as_os_str().is_empty() {
+                        bail!("store.path must not be empty");
+                    }
+                    if path.is_absolute() || self.base_dir == Path::new(".") {
+                        path.clone()
+                    } else {
+                        self.base_dir.join(path)
+                    }
                 }
-                if path.is_absolute() || self.base_dir == Path::new(".") {
-                    path.clone()
-                } else {
-                    self.base_dir.join(path)
-                }
-            }
+                None => xdg_store_path(),
+            },
         };
         if store_path.as_os_str().is_empty() {
             bail!("store path must not be empty");
@@ -368,7 +440,11 @@ pub fn write_settings(path: impl AsRef<Path>, values: &PersistedSettings) -> Res
             max_rows: values.max_rows,
         },
         store: StoreConfig {
-            path: store_path_for_config(path, &values.store_path),
+            path: if values.store_path == xdg_store_path() {
+                None
+            } else {
+                Some(store_path_for_config(path, &values.store_path))
+            },
         },
         explain: ExplainConfig {
             query_position: values.explain_query_position,
@@ -384,7 +460,7 @@ pub fn write_settings(path: impl AsRef<Path>, values: &PersistedSettings) -> Res
         },
     };
     let text = format!(
-        "# db_tools settings (written by db_tools)\n{}",
+        "# qprof settings (written by qprof)\n{}",
         toml::to_string_pretty(&config).context("serializing settings")?
     );
     write_text(path, &text)
@@ -430,27 +506,41 @@ fn store_path_for_config(config_path: &Path, store_path: &Path) -> PathBuf {
     }
 }
 
-/// Load `--config` (required if given), else `./db_tools.toml` if present, else
-/// built-in defaults. An existing but invalid config is always a fatal error.
+/// Load `--config` / `QPROF_CONFIG` (required if given), else `./qprof.toml` if
+/// present, else `$XDG_CONFIG_HOME/qprof/config.toml` (`~/.config/qprof/config.toml`)
+/// if present, else built-in defaults. An existing but invalid config is always
+/// a fatal error.
 pub fn load(explicit: Option<&Path>) -> Result<LoadedConfig> {
-    load_with(explicit, Path::new(DEFAULT_CONFIG_FILE), false)
+    load_with(
+        explicit,
+        Path::new(LOCAL_CONFIG_FILE),
+        &xdg_config_path(),
+        false,
+    )
 }
 
 /// Like `load`, but an explicitly named missing file is treated as built-in
 /// defaults. Needed by `settings save`, which may create a new file.
 pub fn load_for_write(explicit: Option<&Path>) -> Result<LoadedConfig> {
-    load_with(explicit, Path::new(DEFAULT_CONFIG_FILE), true)
+    load_with(
+        explicit,
+        Path::new(LOCAL_CONFIG_FILE),
+        &xdg_config_path(),
+        true,
+    )
 }
 
 fn load_with(
     explicit: Option<&Path>,
-    default_path: &Path,
+    local_path: &Path,
+    xdg_path: &Path,
     allow_missing_explicit: bool,
 ) -> Result<LoadedConfig> {
     let explicit = explicit.filter(|path| !path.as_os_str().is_empty());
     let path = match explicit {
         Some(path) => Some(path.to_path_buf()),
-        None if default_path.exists() => Some(default_path.to_path_buf()),
+        None if local_path.exists() => Some(local_path.to_path_buf()),
+        None if xdg_path.exists() => Some(xdg_path.to_path_buf()),
         None => None,
     };
     let Some(path) = path else {
@@ -560,10 +650,7 @@ mod tests {
         assert!(settings.hidden_columns.is_empty());
         assert!(settings.column_weights.is_empty());
         assert_eq!(settings.max_rows, db::DEFAULT_MAX_ROWS);
-        assert_eq!(
-            settings.store_path,
-            PathBuf::from(store::DEFAULT_STORE_FILE)
-        );
+        assert_eq!(settings.store_path, xdg_store_path());
         assert_eq!(settings.startup_tab, Tab::Queries);
         assert_eq!(settings.explain_query_position, ExplainQueryPosition::After);
     }
@@ -651,7 +738,7 @@ mod tests {
         assert!(config.queries.hidden_columns.is_empty());
         assert!(config.queries.column_weights.is_empty());
         assert_eq!(config.fetch.max_rows, db::DEFAULT_MAX_ROWS);
-        assert_eq!(config.store.path, PathBuf::from(store::DEFAULT_STORE_FILE));
+        assert_eq!(config.store.path, None);
         assert_eq!(config.startup.tab, Tab::Queries);
         assert_eq!(config.explain.query_position, ExplainQueryPosition::After);
     }
@@ -661,9 +748,10 @@ mod tests {
     /// without telling users about it.
     #[test]
     fn shipped_sample_documents_every_setting() {
-        // Fill optional maps so every key is serialized.
+        // Fill optional fields/maps so every key is serialized.
         let mut config = Config::default();
         config.queries.column_weights.insert(SortColumn::Calls, 1);
+        config.store.path = Some(PathBuf::from(store::DEFAULT_STORE_FILE));
         let all: toml::Table = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
 
         let documented: Vec<&str> = DEFAULT_CONFIG_TEMPLATE
@@ -692,7 +780,7 @@ mod tests {
         }
         assert!(
             missing.is_empty(),
-            "missing from db_tools.toml.sample: {missing:?}"
+            "missing from qprof.toml.sample: {missing:?}"
         );
         assert_eq!(all.len(), 7, "sections checked");
     }
@@ -739,11 +827,12 @@ mod tests {
     }
 
     #[test]
-    fn loads_missing_and_explicit_config_files() {
-        let dir = TempDir::new("db_tools_config_load");
-        let missing = dir.path().join("missing.toml");
+    fn loads_missing_local_xdg_and_explicit_config_files() {
+        let dir = TempDir::new("qprof_config_load");
+        let missing_local = dir.path().join("missing_local.toml");
+        let missing_xdg = dir.path().join("missing_xdg.toml");
 
-        let loaded = load_with(None, &missing, false).unwrap();
+        let loaded = load_with(None, &missing_local, &missing_xdg, false).unwrap();
         assert!(
             loaded
                 .resolve(&Overrides::default())
@@ -751,24 +840,61 @@ mod tests {
                 .refresh_enabled
         );
 
-        let loaded = load_with(Some(&missing), &missing, false);
+        let loaded = load_with(Some(&missing_local), &missing_local, &missing_xdg, false);
         assert!(loaded.is_err(), "explicit missing config must be an error");
 
-        let path = dir.write(
-            "db_tools.toml",
-            "[refresh]\nenabled = false\nseconds = 20\n",
-        );
-        let loaded = load_with(None, &path, false).unwrap();
+        // XDG config is used when no local qprof.toml exists.
+        let xdg = dir.write("xdg.toml", "[refresh]\nenabled = false\nseconds = 45\n");
+        let loaded = load_with(None, &missing_local, &xdg, false).unwrap();
+        let settings = loaded.resolve(&Overrides::default()).unwrap();
+        assert!(!settings.refresh_enabled);
+        assert_eq!(settings.refresh_secs, 45);
+
+        // Project-local qprof.toml takes precedence over XDG config.
+        let local = dir.write("qprof.toml", "[refresh]\nenabled = false\nseconds = 20\n");
+        let loaded = load_with(None, &local, &xdg, false).unwrap();
         let settings = loaded.resolve(&Overrides::default()).unwrap();
         assert!(!settings.refresh_enabled);
         assert_eq!(settings.refresh_secs, 20);
     }
 
     #[test]
+    fn xdg_paths_respect_env_vars_and_home_fallback() {
+        let with_xdg = |k: &str| match k {
+            "XDG_CONFIG_HOME" => Some(OsString::from("/tmp/cfg")),
+            "XDG_DATA_HOME" => Some(OsString::from("/tmp/data")),
+            "HOME" => Some(OsString::from("/home/alice")),
+            _ => None,
+        };
+        assert_eq!(
+            xdg_config_path_with(with_xdg),
+            PathBuf::from("/tmp/cfg/qprof/config.toml")
+        );
+        assert_eq!(
+            xdg_store_path_with(with_xdg),
+            PathBuf::from("/tmp/data/qprof/qprof.sqlite3")
+        );
+
+        let home_only = |k: &str| match k {
+            "HOME" => Some(OsString::from("/home/alice")),
+            _ => None,
+        };
+        assert_eq!(
+            xdg_config_path_with(home_only),
+            PathBuf::from("/home/alice/.config/qprof/config.toml")
+        );
+        assert_eq!(
+            xdg_store_path_with(home_only),
+            PathBuf::from("/home/alice/.local/share/qprof/qprof.sqlite3")
+        );
+    }
+
+    #[test]
     fn relative_store_path_uses_config_directory() {
-        let dir = TempDir::new("db_tools_config_store");
-        let path = dir.write("db_tools.toml", "[store]\npath = \"views.sqlite3\"\n");
-        let loaded = load_with(None, &path, false).unwrap();
+        let dir = TempDir::new("qprof_config_store");
+        let missing_xdg = dir.path().join("missing_xdg.toml");
+        let path = dir.write("qprof.toml", "[store]\npath = \"views.sqlite3\"\n");
+        let loaded = load_with(None, &path, &missing_xdg, false).unwrap();
 
         let settings = loaded.resolve(&Overrides::default()).unwrap();
         assert_eq!(settings.store_path, dir.path().join("views.sqlite3"));
@@ -881,8 +1007,8 @@ mod write_tests {
 
     #[test]
     fn settings_save_round_trip() {
-        let dir = TempDir::new("db_tools_settings_write");
-        let config_path = dir.path().join("db_tools.toml");
+        let dir = TempDir::new("qprof_settings_write");
+        let config_path = dir.path().join("qprof.toml");
         let store_path = dir.path().join("views.sqlite3");
         let values = PersistedSettings {
             refresh_enabled: false,
@@ -931,8 +1057,8 @@ mod write_tests {
 
     #[test]
     fn settings_flush_writes_the_default_template() {
-        let dir = TempDir::new("db_tools_settings_flush");
-        let config_path = dir.path().join("db_tools.toml");
+        let dir = TempDir::new("qprof_settings_flush");
+        let config_path = dir.path().join("qprof.toml");
         std::fs::write(
             &config_path,
             "[refresh]\nenabled = false\nseconds = 99\n[queries]\nsort_by = \"calls\"\n",
@@ -947,24 +1073,18 @@ mod write_tests {
         assert_eq!(settings.refresh_secs, 10);
         assert_eq!(settings.sort.column, SortColumn::TotalTime);
         assert!(settings.sort.desc);
-        assert_eq!(
-            settings.store_path,
-            dir.path().join("db_tools.sqlite3")
-        );
+        assert_eq!(settings.store_path, xdg_store_path());
         assert_eq!(settings.startup_tab, Tab::Queries);
     }
 
     #[test]
     fn save_can_create_a_missing_explicit_file() {
-        let dir = TempDir::new("db_tools_settings_new");
-        let config_path = dir.path().join("nested").join("db_tools.toml");
+        let dir = TempDir::new("qprof_settings_new");
+        let config_path = dir.path().join("nested").join("qprof.toml");
         let loaded = load_for_write(Some(&config_path)).unwrap();
         assert_eq!(loaded.path(), Some(config_path.as_path()));
         let settings = loaded.resolve(&Overrides::default()).unwrap();
-        assert_eq!(
-            settings.store_path,
-            dir.path().join("nested").join("db_tools.sqlite3")
-        );
+        assert_eq!(settings.store_path, xdg_store_path());
 
         let values = PersistedSettings {
             refresh_enabled: settings.refresh_enabled,
@@ -986,9 +1106,9 @@ mod write_tests {
 
     #[test]
     fn store_path_outside_config_dir_is_saved_absolute() {
-        let config_dir = TempDir::new("db_tools_settings_rel");
-        let other_dir = TempDir::new("db_tools_settings_abs");
-        let config_path = config_dir.path().join("db_tools.toml");
+        let config_dir = TempDir::new("qprof_settings_rel");
+        let other_dir = TempDir::new("qprof_settings_abs");
+        let config_path = config_dir.path().join("qprof.toml");
         let store_path = other_dir.path().join("views.sqlite3");
         let values = PersistedSettings {
             refresh_enabled: true,
@@ -1033,8 +1153,8 @@ mod write_tests {
 
     #[test]
     fn empty_weights_are_omitted_from_saved_toml() {
-        let dir = TempDir::new("db_tools_settings_weights_empty");
-        let config_path = dir.path().join("db_tools.toml");
+        let dir = TempDir::new("qprof_settings_weights_empty");
+        let config_path = dir.path().join("qprof.toml");
         let values = PersistedSettings {
             refresh_enabled: true,
             refresh_secs: 10,

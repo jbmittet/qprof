@@ -3,7 +3,7 @@
 
 use super::*;
 use crossterm::event::{KeyCode, KeyEvent};
-use db_tools_core::model::{
+use qprof_core::model::{
     ColumnLabels, ColumnWeights, Metrics, SortColumn, SortSpec, hideable_columns, normalize_hidden,
     normalize_sticky, sanitize_weights, scroll_columns_for, sort_columns_for,
 };

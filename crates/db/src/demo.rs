@@ -2,13 +2,13 @@ use crate::QuerySource;
 use crate::postgres::postgres_json_plan_report;
 use anyhow::Result;
 use chrono::{Duration, Utc};
-use db_tools_core::history::{
+use qprof_core::history::{
     CounterDelta, DigestIdentity, MetricSegment, PlanSignature, PlanSource, PlanStep,
 };
-use db_tools_core::model::{
+use qprof_core::model::{
     ColumnSchema, Engine, IndexSchema, PlanReport, QueryRow, SessionRow, TableSchema,
 };
-use db_tools_core::sql::{
+use qprof_core::sql::{
     extract_tables, normalize_for_explain, replace_mysql_placeholders, replace_pg_placeholders,
 };
 use serde_json::{Value, json};

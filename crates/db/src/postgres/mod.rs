@@ -4,11 +4,11 @@ pub use plan::{postgres_json_plan_report, postgres_json_plan_signature, postgres
 
 use crate::QuerySource;
 use anyhow::{Context, Result, bail};
-use db_tools_core::history::PlanSource;
-use db_tools_core::model::{
+use qprof_core::history::PlanSource;
+use qprof_core::model::{
     ColumnSchema, Engine, IndexSchema, PlanReport, QueryRow, SessionRow, TableSchema,
 };
-use db_tools_core::sql::{
+use qprof_core::sql::{
     extract_tables, first_keyword, normalize_for_explain, replace_pg_placeholders,
 };
 use postgres::{Client, Row};

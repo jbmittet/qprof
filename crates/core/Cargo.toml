@@ -1,6 +1,6 @@
 [package]
-name = "db_tools_core"
-description = "Engine-neutral model, SQL heuristics, diagnosis and plan attribution for db_tools"
+name = "qprof_core"
+description = "Engine-neutral model, SQL heuristics, diagnosis and plan attribution for qprof"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

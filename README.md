@@ -1,4 +1,4 @@
-# db_tools — query performance explorer (TUI)
+# qprof — query performance profiler & explorer (TUI)
 
 A terminal UI for finding and comparing slow SQL queries on **MySQL** (via
 `performance_schema`) and **PostgreSQL** (via `pg_stat_statements`). One
@@ -7,17 +7,17 @@ and reusable filter views that can be shared as JSON.
 
 ```
 ┌ performance explorer ────────────────────────────────────────────────────────┐
-│ db_tools — query performance   MySQL   mysql://app:***@db.internal/app       │
-│  1 Queries   2 Sessions   3 Saved views                                      │
-│ Filters: none   Sort: Total time ▼   21 / 21 rows   auto 10s                │
+│ qprof — query performance   MySQL   mysql://app:***@db.internal/app          │
+│  1 Queries   2 Sessions   3 Saved views   4 History                          │
+│ Filters: none   Sort: Total time ▼   21 / 21 rows   auto 10s                 │
 └──────────────────────────────────────────────────────────────────────────────┘
 ┌ Queries · 21 matches of 21 · Total time ▼ ───────────────────────────────────┐
-│ Query text              │ Calls  │ Total time │ Mean time │ Rows examined  …│
-│─────────────────────────┼────────┼────────────┼───────────┼─────────────────│
-│▸ SELECT o.id, o.total …  │ 18.4K  │ 16.4 min   │ 53.3 ms   │ 41.23M        …│
+│ Query text              │ Calls  │ Total time │ Mean time │ Rows examined  … │
+│─────────────────────────┼────────┼────────────┼───────────┼──────────────────│
+│▸ SELECT o.id, o.total … │ 18.4K  │ 16.4 min   │ 53.3 ms   │ 41.23M         … │
 └──────────────────────────────────────────────────────────────────────────────┘
  21 query digests loaded in 4 ms  ·  refreshed 14:31:07
- 1-3/Tab · j/k · Enter · r refresh · A auto · I delay · W save · ? help · q quit
+ 1-4/Tab · j/k · Enter · r refresh · A auto · I delay · W save · ? help · q quit
  Queries: s sort · f filter · c clear · Ctrl+S save view · y copy SQL
 ```
 
@@ -71,7 +71,8 @@ and reusable filter views that can be shared as JSON.
    `performance_schema.threads`; PostgreSQL uses `pg_stat_activity`.
 7. **Saved views.** A view stores the filter set and sort column/direction in a
    local SQLite file (`--store` or `[store].path`, default
-   `./db_tools.sqlite3`, WAL mode) alongside recorded query performance history.
+   `$XDG_DATA_HOME/qprof/qprof.sqlite3` / `~/.local/share/qprof/qprof.sqlite3`,
+   WAL mode) alongside recorded query performance history.
    Views can be exported/imported as JSON from the TUI or the `views`
    subcommands, so two people can exchange them over Slack/Teams.
 
@@ -92,11 +93,11 @@ with Rust 1.99.
 ```sh
 cargo build --release
 
-./target/release/db_tools --url 'mysql://user:pass@127.0.0.1:3306/app'
-./target/release/db_tools --url 'postgres://user:pass@127.0.0.1:5432/app'
+./target/release/qprof --url 'mysql://user:pass@127.0.0.1:3306/app'
+./target/release/qprof --url 'postgres://user:pass@127.0.0.1:5432/app'
 
 # No database required:
-./target/release/db_tools --demo
+./target/release/qprof --demo
 ```
 
 The demo’s counters grow while it runs (some statements idle, one recently
@@ -113,7 +114,7 @@ The engine is detected from the URL scheme; use `--engine` when the scheme is
 not one of the recognized ones. `DATABASE_URL` is read automatically:
 
 ```sh
-DATABASE_URL='postgres://user:pass@db.internal:5432/app' db_tools
+DATABASE_URL='postgres://user:pass@db.internal:5432/app' qprof
 ```
 
 ## Connecting to a real server
@@ -124,8 +125,8 @@ DATABASE_URL='postgres://user:pass@db.internal:5432/app' db_tools
 | --- | --- |
 | `-u, --url <URL>` | Connection URL; also read from `DATABASE_URL` |
 | `--engine <mysql\|postgres\|demo>` | Force the engine instead of URL detection |
-| `--config <PATH>` | TOML settings file (default `./db_tools.toml` if present; env `DB_TOOLS_CONFIG`) |
-| `--store <PATH>` | SQLite file for saved views, query history and plans (default: config or `./db_tools.sqlite3`) |
+| `--config <PATH>` | TOML settings file (default: `./qprof.toml` if present, else `$XDG_CONFIG_HOME/qprof/config.toml` / `~/.config/qprof/config.toml`; env `QPROF_CONFIG`) |
+| `--store <PATH>` | SQLite file for saved views, query history and plans (default: config or `$XDG_DATA_HOME/qprof/qprof.sqlite3` / `~/.local/share/qprof/qprof.sqlite3`) |
 | `--refresh-secs <SECS>` | Auto-refresh interval; `0` disables (default: config or 10) |
 | `--max-rows <N>` | Aggregates fetched per refresh (default: config or 5000) |
 | `--demo` | Synthetic dataset; no server needed |
@@ -134,26 +135,33 @@ DATABASE_URL='postgres://user:pass@db.internal:5432/app' db_tools
 Headless subcommands:
 
 ```sh
-db_tools views list [--json]
-db_tools views export --out FILE [--name NAME]
-db_tools views import FILE [--overwrite]
-db_tools settings save
-db_tools settings flush
+qprof views list [--json]
+qprof views export --out FILE [--name NAME]
+qprof views import FILE [--overwrite]
+qprof settings save
+qprof settings flush
 ```
 
 `--config`, `--store`, `--refresh-secs` and `--max-rows` are global options, so
 they may appear before or after the subcommand
-(`db_tools views list --config team.toml`).
+(`qprof views list --config team.toml`).
 
 ### Configuration
 
-Defaults can live in a project-local `./db_tools.toml`. A settings file is
-optional; if it is absent, built-in defaults are used. `--config PATH` (or
-`DB_TOOLS_CONFIG`) selects another file. An explicitly requested file, or an
-existing `./db_tools.toml`, must be valid — errors abort startup with the file
-path and TOML location. Unknown keys are rejected, so typos and accidental
-credential sections fail loudly. Connection URLs/passwords are intentionally
-not config keys; keep using `--url`/`DATABASE_URL`.
+Settings follow the XDG Base Directory specification by default, with a
+project-local override:
+
+1. `--config PATH` or `QPROF_CONFIG` (explicit)
+2. `./qprof.toml` if present in the current directory
+3. `$XDG_CONFIG_HOME/qprof/config.toml` (fallback: `~/.config/qprof/config.toml`,
+   or `%APPDATA%\qprof\config.toml` on Windows)
+4. Built-in defaults (no file is required)
+
+An explicitly requested file, or an existing `./qprof.toml` / XDG config file,
+must be valid — errors abort startup with the file path and TOML location.
+Unknown keys are rejected, so typos and accidental credential sections fail
+loudly. Connection URLs/passwords are intentionally not config keys; keep using
+`--url`/`DATABASE_URL`.
 
 ```toml
 [refresh]
@@ -183,7 +191,10 @@ hidden_columns = []
 max_rows = 5000
 
 [store]
-path = "db_tools.sqlite3" # relative to this file
+# Omit to use the XDG data default ($XDG_DATA_HOME/qprof/qprof.sqlite3,
+# fallback ~/.local/share/qprof/qprof.sqlite3). A relative path resolves
+# against this config file's directory.
+# path = "qprof.sqlite3"
 
 [explain]
 # Where the step-colored query appears: "after" the execution plan (default),
@@ -221,23 +232,29 @@ Precedence is **CLI flags > settings file > built-in defaults**:
 
 Path rules:
 
+- By default, SQLite data lives at `$XDG_DATA_HOME/qprof/qprof.sqlite3`
+  (fallback `~/.local/share/qprof/qprof.sqlite3`, or
+  `%LOCALAPPDATA%\qprof\qprof.sqlite3` on Windows). Parent directories are
+  created automatically.
 - A relative `[store].path` is resolved **against the settings file’s
-  directory**, so a config moved with its project keeps working. `--store` on
-  the command line remains relative to the current working directory.
-- The default config file is looked up in the current directory. A config
-  supplied via `--config`/`DB_TOOLS_CONFIG` can live anywhere.
+  directory**, so a project-local config moved with its project keeps working.
+  `--store` on the command line remains relative to the current working
+  directory.
+- When no explicit `--config`/`QPROF_CONFIG` is given, `./qprof.toml` takes
+  precedence over `~/.config/qprof/config.toml` if present.
 
-The repository ships `db_tools.toml.sample`, a commented template containing
-the built-in defaults. Copy it to the git-ignored active file when you do not
-already have one:
+The repository ships `qprof.toml.sample`, a commented template containing the
+built-in defaults. To create a personal or project-local config:
 
 ```sh
-cp db_tools.toml.sample db_tools.toml
+# Personal XDG config:
+qprof settings flush
+# Or a project-local override (git-ignored):
+cp qprof.toml.sample qprof.toml
 ```
 
 `W`/`settings save` rewrites the active file with the current effective values;
-`settings flush` restores the commented default template. If you prefer
-personal settings, point `--config` at a file outside the repo instead.
+`settings flush` restores the commented default template.
 `views list/export/import` also honor the config store path.
 
 #### Saving and resetting settings
@@ -261,8 +278,8 @@ From the TUI:
 Headless equivalents:
 
 ```sh
-db_tools settings save
-db_tools settings flush
+qprof settings save
+qprof settings flush
 ```
 
 - `settings save` writes the effective startup configuration (config + CLI
@@ -271,10 +288,11 @@ db_tools settings flush
 - `settings flush` rewrites the active/default file with the commented defaults.
   It deliberately skips reading/validating the old file, so it can repair an
   invalid config.
-- The active path is `--config`/`DB_TOOLS_CONFIG`, otherwise `./db_tools.toml`.
-- `[store].path` is written relative to the config directory when the effective
-  store is inside it, otherwise absolute; this keeps a later load pointing at
-  the same SQLite file.
+- The active path is `--config`/`QPROF_CONFIG`, otherwise `./qprof.toml` if it
+  exists, otherwise `~/.config/qprof/config.toml`.
+- `[store].path` is omitted when it equals the default XDG store path; otherwise
+  it is written relative to the config directory when inside it, or absolute, so
+  a later load keeps pointing at the same SQLite file.
 
 ### URL formats and examples
 
@@ -282,18 +300,18 @@ Quote URLs in the shell: they usually contain `?` and `&`.
 
 ```sh
 # MySQL (and MariaDB, wire-compatible)
-db_tools --url 'mysql://user:pass@db.internal:3306/app'
-db_tools --url 'mariadb://user:pass@db.internal:3306/app'
+qprof --url 'mysql://user:pass@db.internal:3306/app'
+qprof --url 'mariadb://user:pass@db.internal:3306/app'
 
 # PostgreSQL
-db_tools --url 'postgres://user:pass@db.internal:5432/app'
-db_tools --url 'postgresql://user:pass@db.internal:5432/app'
+qprof --url 'postgres://user:pass@db.internal:5432/app'
+qprof --url 'postgresql://user:pass@db.internal:5432/app'
 
 # Environment variable instead of --url
-DATABASE_URL='postgres://user:pass@db.internal:5432/app' db_tools
+DATABASE_URL='postgres://user:pass@db.internal:5432/app' qprof
 
 # Force the engine when the scheme is non-standard (keyword/value DSN)
-db_tools --engine postgres --url 'host=/var/run/postgresql user=me dbname=app'
+qprof --engine postgres --url 'host=/var/run/postgresql user=me dbname=app'
 ```
 
 More URL details:
@@ -316,16 +334,16 @@ Both drivers are built with TLS support.
 
 ```sh
 # PostgreSQL: verify the CA and the hostname
-db_tools --url 'postgres://user:pass@db:5432/app?sslmode=verify-full&sslrootcert=%2Fetc%2Fssl%2Fca.pem'
+qprof --url 'postgres://user:pass@db:5432/app?sslmode=verify-full&sslrootcert=%2Fetc%2Fssl%2Fca.pem'
 
 # PostgreSQL: use the system trust store
-db_tools --url 'postgres://user:pass@db:5432/app?sslmode=require'
+qprof --url 'postgres://user:pass@db:5432/app?sslmode=require'
 
 # MySQL: any SSL option enforces TLS; trust a private CA
-db_tools --url 'mysql://user:pass@db:3306/app?root_cert_path=%2Fetc%2Fssl%2Fca.pem'
+qprof --url 'mysql://user:pass@db:3306/app?root_cert_path=%2Fetc%2Fssl%2Fca.pem'
 
 # MySQL: enable TLS with the system trust store and normal hostname validation
-db_tools --url 'mysql://user:pass@db:3306/app?danger_skip_domain_validation=false'
+qprof --url 'mysql://user:pass@db:3306/app?danger_skip_domain_validation=false'
 ```
 
 - PostgreSQL accepts
@@ -361,9 +379,9 @@ SELECT NAME, ENABLED
 FROM performance_schema.setup_consumers
 WHERE NAME LIKE 'statements%';                      -- statements_digest must be ON
 
-CREATE USER 'dbtools'@'%' IDENTIFIED BY '…';
-GRANT SELECT ON performance_schema.* TO 'dbtools'@'%';
-GRANT SELECT ON `app`.* TO 'dbtools'@'%';           -- table metadata + EXPLAIN
+CREATE USER 'qprof'@'%' IDENTIFIED BY '…';
+GRANT SELECT ON performance_schema.* TO 'qprof'@'%';
+GRANT SELECT ON `app`.* TO 'qprof'@'%';             -- table metadata + EXPLAIN
 ```
 
 Use a dedicated read-only monitoring account. `SELECT` on the application
@@ -379,9 +397,9 @@ ALTER SYSTEM SET shared_preload_libraries = 'pg_stat_statements';
 -- restart PostgreSQL
 
 CREATE EXTENSION IF NOT EXISTS pg_stat_statements;  -- in the database you connect to
-CREATE ROLE dbtools LOGIN PASSWORD '…';
-GRANT CONNECT ON DATABASE app TO dbtools;
-GRANT pg_monitor TO dbtools;                        -- all sessions + unmasked SQL
+CREATE ROLE qprof LOGIN PASSWORD '…';
+GRANT CONNECT ON DATABASE app TO qprof;
+GRANT pg_monitor TO qprof;                          -- all sessions + unmasked SQL
 ```
 
 The extension must exist in the database named in the URL; the counters are
@@ -546,7 +564,7 @@ window of metric columns:
 - **Sticky columns** are always visible while the rest slides. `Calls` and
   `Total time` are pinned by default; `Space` in the sort popup (`s`) pins or
   unpins the highlighted column and `W` saves the set to
-  `[queries] sticky_columns` in `db_tools.toml`. At the left edge the sticky
+  `[queries] sticky_columns` in `config.toml` / `qprof.toml`. At the left edge the sticky
   columns sit immediately after Query. The **active sort column is always the
   first sticky column** — sorting by an unpinned column pins it first for the
   session without changing `sticky_columns`.
@@ -617,7 +635,7 @@ immediately, so the list reorders and that column moves to the first pinned
 slot. Moving the highlight with `↑`/`↓` afterwards does **not** change the sort;
 it only selects the row that `Space` (pin) or `h` (hide) acts on. `Enter` (or
 `W`) applies the highlighted column when you are done, and `Esc` reverts the
-sort chosen with `d`. Press `W` (or run `db_tools settings save`) to persist
+sort chosen with `d`. Press `W` (or run `qprof settings save`) to persist
 both the sort column and direction; they are stored as `[queries] sort_by` and
 `descending`.
 
@@ -878,7 +896,7 @@ Caveats:
 
 While the TUI is running, refreshes automatically record coalesced per-digest
 metric history into the unified local SQLite database (`[store].path`, default
-`./db_tools.sqlite3`, or `--store`).
+`~/.local/share/qprof/qprof.sqlite3`, or `--store`).
 
 - **Change-based coalescing**: consecutive refreshes with steady performance
   are folded into a single segment by summing exact counter deltas (exact
@@ -927,20 +945,20 @@ A saved view stores the filter set **and** the sort column/direction. In the
 Headless equivalents:
 
 ```sh
-db_tools views export --out slow-queries.json
-db_tools views export --name "slow reads" --out slow-reads.json
-db_tools views import slow-queries.json
-db_tools views import slow-queries.json --overwrite
-db_tools views list
-db_tools views list --json
+qprof views export --out slow-queries.json
+qprof views export --name "slow reads" --out slow-reads.json
+qprof views import slow-queries.json
+qprof views import slow-queries.json --overwrite
+qprof views list
+qprof views list --json
 ```
 
-File format (version 1); a bare array of views or a single view object is also
-accepted on import:
+File format (version 1); legacy `"db-tools-views"` envelopes, a bare array of
+views, or a single view object are also accepted on import:
 
 ```json
 {
-  "format": "db-tools-views",
+  "format": "qprof-views",
   "version": 1,
   "exported_at": "2026-10-27T11:18:01Z",
   "views": [
@@ -1024,12 +1042,12 @@ notes it in the status line. Views never contain credentials.
 ## Project layout
 
 Cargo workspace; the crate boundaries keep the layering one-way
-(`db_tools_core` ← `db_tools_db` ← `db_tools`). See
+(`qprof_core` ← `qprof_db` ← `qprof`). See
 [ARCHITECTURE.md](ARCHITECTURE.md) for architecture diagrams and the history
 storage schema.
 
 ```
-crates/core/      db_tools_core: no terminal or database-driver dependencies
+crates/core/      qprof_core: no terminal or database-driver dependencies
   model.rs        engine-neutral rows, filters, sorting, columns, PlanReport
   rates.rs        per-refresh interval deltas (Calls/s, Time/s)
   history.rs      coalesced metric segments, structural PlanSignature/SHA-256/diffs
@@ -1038,14 +1056,14 @@ crates/core/      db_tools_core: no terminal or database-driver dependencies
                   heuristic table extraction (sql/tables.rs)
   diagnose.rs     counter and SQL-pattern heuristics
   attribution.rs  SQL span scanning and table/clause attribution of plan steps
-crates/db/        db_tools_db: query-performance sources
+crates/db/        qprof_db: query-performance sources
   lib.rs          QuerySource trait, URL detection/redaction, target_key
   worker.rs       background DB thread (DbHandle) used by the TUI
   plan_common.rs  shared EXPLAIN cost roll-up / JSON helpers
   mysql/          performance_schema + information_schema provider, plan parsing
   postgres/       pg_stat_statements + pg_catalog provider, plan parsing
   demo.rs         synthetic dataset + seeded demo history for --demo and tests
-src/              db_tools binary (TUI)
+src/              qprof binary (TUI)
   main.rs         CLI, settings/config resolution, connection setup, event loop
   app/            application state split by concern (mod, input, columns,
                   views, details, history, settings)
@@ -1054,10 +1072,10 @@ src/              db_tools binary (TUI)
   palette.rs      terminal colors for plan-step attribution
   tab.rs          top-level tabs
   clipboard.rs    OSC 52 / native clipboard copy
-  config.rs       TOML schema, loading, validation, save/reset, CLI precedence
+  config.rs       TOML schema, XDG + local loading, validation, save/reset, CLI precedence
   store.rs        unified SQLite database (saved views + JSON import/export)
   history_store.rs history & plan-version persistence methods on Store
 ARCHITECTURE.md   workspace layering, coalescing pipeline & SQLite ER diagrams
-db_tools.toml.sample  committed settings template (all defaults)
-db_tools.toml         local active settings file (git-ignored)
+qprof.toml.sample committed settings template (all defaults)
+qprof.toml        optional project-local settings override (git-ignored)
 ```

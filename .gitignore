@@ -5,4 +5,5 @@
 *.sqlite3-wal
 *.sqlite3-shm
 *.json
+qprof.toml
 db_tools.toml

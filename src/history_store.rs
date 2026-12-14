@@ -7,12 +7,12 @@
 
 use crate::store::Store;
 use anyhow::{Context, Result};
-use db_tools_core::history::{
+use qprof_core::history::{
     DeltaOutcome, DigestIdentity, MetricSegment, PlanSignature, PlanSource, PlanVersion,
     RawCounters, diff_counters, diff_signatures, should_merge_segment,
 };
-use db_tools_core::model::{Engine, QueryRow};
-use db_tools_db::demo::DemoHistorySeed;
+use qprof_core::model::{Engine, QueryRow};
+use qprof_db::demo::DemoHistorySeed;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::HashSet;
 
@@ -1026,7 +1026,7 @@ fn map_plan(r: &rusqlite::Row<'_>) -> rusqlite::Result<PlanVersion> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use db_tools_core::history::PlanStep;
+    use qprof_core::history::PlanStep;
 
     fn sample_row(calls: u64, total_ms: f64, exam: u64, sent: u64, no_idx: u64) -> QueryRow {
         QueryRow {
@@ -1168,8 +1168,8 @@ mod tests {
             "slow",
             "desc",
             Some(Engine::MySql),
-            db_tools_core::model::FilterSet::default(),
-            db_tools_core::model::SortSpec::default(),
+            qprof_core::model::FilterSet::default(),
+            qprof_core::model::SortSpec::default(),
         );
         store.save_view(&view).unwrap();
         let target = store

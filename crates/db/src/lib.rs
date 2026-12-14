@@ -8,7 +8,7 @@ pub mod postgres;
 pub mod worker;
 
 use anyhow::{Result, bail};
-use db_tools_core::model::{Engine, PlanReport, QueryRow, SessionRow, TableSchema};
+use qprof_core::model::{Engine, PlanReport, QueryRow, SessionRow, TableSchema};
 
 /// Maximum number of aggregate rows pulled per refresh. Sorting and filtering
 /// happen client-side so that ordering is exact across all fetched rows.

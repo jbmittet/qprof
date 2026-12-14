@@ -2,8 +2,8 @@
 
 use crate::app::{App, HistoryPanel, HistoryViewState};
 use chrono::{DateTime, Local};
-use db_tools_core::fmt::{fmt_compact, fmt_ms};
-use db_tools_core::history::{
+use qprof_core::fmt::{fmt_compact, fmt_ms};
+use qprof_core::history::{
     HistoryMetric, MetricSegment, TimeRange, before_after_summary, sparkline_string,
 };
 use ratatui::Frame;

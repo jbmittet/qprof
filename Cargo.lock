@@ -485,47 +485,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "db_tools"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "clap",
- "crossterm",
- "db_tools_core",
- "db_tools_db",
- "ratatui",
- "rusqlite",
- "serde",
- "serde_json",
- "toml",
-]
-
-[[package]]
-name = "db_tools_core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "db_tools_db"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "db_tools_core",
- "mysql",
- "native-tls",
- "postgres",
- "postgres-native-tls",
- "serde_json",
-]
-
-[[package]]
 name = "derive_utils"
 version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1504,6 +1463,47 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "qprof"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "crossterm",
+ "qprof_core",
+ "qprof_db",
+ "ratatui",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "qprof_core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "qprof_db"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "mysql",
+ "native-tls",
+ "postgres",
+ "postgres-native-tls",
+ "qprof_core",
+ "serde_json",
 ]
 
 [[package]]

@@ -4,8 +4,8 @@ use super::*;
 use crate::detail::{self, Doc};
 use crate::tab::Tab;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use db_tools_core::model::{Engine, QueryRow, TableSchema};
-use db_tools_db::worker::{DbPayload, DbRequest};
+use qprof_core::model::{Engine, QueryRow, TableSchema};
+use qprof_db::worker::{DbPayload, DbRequest};
 
 impl App {
     pub(super) fn open_detail(&mut self) {

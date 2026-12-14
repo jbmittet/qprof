@@ -6,11 +6,11 @@
 use crate::config::ExplainQueryPosition;
 use crate::history_store::QueryHistory;
 use chrono::{DateTime, Local};
-use db_tools_core::attribution::{self, Segment};
-use db_tools_core::diagnose;
-use db_tools_core::fmt::{empty_dash, fmt_bytes, fmt_cost, fmt_int, fmt_ms, fmt_opt, fmt_rate};
-use db_tools_core::history::{PlanSignature, before_after_summary, diff_signatures};
-use db_tools_core::model::{Metrics, PlanReport, QueryRow, SavedView, SessionRow, TableSchema};
+use qprof_core::attribution::{self, Segment};
+use qprof_core::diagnose;
+use qprof_core::fmt::{empty_dash, fmt_bytes, fmt_cost, fmt_int, fmt_ms, fmt_opt, fmt_rate};
+use qprof_core::history::{PlanSignature, before_after_summary, diff_signatures};
+use qprof_core::model::{Metrics, PlanReport, QueryRow, SavedView, SessionRow, TableSchema};
 use std::collections::HashMap;
 
 /// A titled, scrollable text document. Each line is a sequence of segments;
@@ -660,11 +660,11 @@ pub fn plan_version_detail(history: &QueryHistory, index: usize, metrics: Metric
         "Plan source:   {} ({})",
         plan.plan_source.badge(),
         match plan.plan_source {
-            db_tools_core::history::PlanSource::SampleText =>
+            qprof_core::history::PlanSource::SampleText =>
                 "in-memory MySQL QUERY_SAMPLE_TEXT; literals not stored",
-            db_tools_core::history::PlanSource::DigestApprox =>
+            qprof_core::history::PlanSource::DigestApprox =>
                 "normalized digest text with placeholders replaced",
-            db_tools_core::history::PlanSource::Demo => "synthetic demo plan",
+            qprof_core::history::PlanSource::Demo => "synthetic demo plan",
         }
     ));
     doc.push(format!("Plan hash:     {short_hash}"));
@@ -716,7 +716,7 @@ pub fn plan_version_detail(history: &QueryHistory, index: usize, metrics: Metric
 #[cfg(test)]
 mod tests {
     use super::*;
-    use db_tools_core::model::{
+    use qprof_core::model::{
         ColumnSchema, IndexSchema, PlanCostBasis, PlanCostSource, PlanNode, PlanNodeKind,
     };
 

@@ -2,7 +2,7 @@
 //! tag text with step numbers; this module maps those numbers to ratatui
 //! styles.
 
-use db_tools_core::attribution::{STEP_PALETTE_LEN, Segment};
+use qprof_core::attribution::{STEP_PALETTE_LEN, Segment};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
