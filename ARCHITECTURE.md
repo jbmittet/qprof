@@ -9,7 +9,7 @@ domain logic stays pure and unit-testable without a database or terminal.
 flowchart LR
     CORE["db_tools_core\n(model, rates, history, sql,\ndiagnose, attribution, fmt)"]
     DB["db_tools_db\n(MySQL, PostgreSQL, Demo,\nEXPLAIN parsers, DbHandle worker)"]
-    BIN["db_tools\n(CLI, config, Store, HistoryStore,\nApp state, ratatui UI)"]
+    BIN["db_tools\n(CLI, config, Store,\nApp state, ratatui UI)"]
 
     BIN --> DB
     BIN --> CORE
@@ -24,14 +24,12 @@ flowchart LR
     UI["Main thread\n(crossterm input + ratatui draw\n+ App state)"]
     W["db-worker thread\n(owns QuerySource connection)"]
     SRV["MySQL / PostgreSQL\n(read-only SELECT + plain EXPLAIN)"]
-    VDB["db_tools_views.sqlite3\n(saved views, WAL)"]
-    HDB["db_tools_history.sqlite3\n(coalesced segments + plans, WAL)"]
+    SDB["db_tools.sqlite3\n(saved views, coalesced segments & plans, WAL)"]
 
     UI -->|"DbRequest (mpsc)"| W
     W -->|"DbResponse (mpsc)"| UI
     W <--> SRV
-    UI <--> VDB
-    UI <--> HDB
+    UI <--> SDB
 ```
 
 - Requests run one at a time in submission order; stale responses (for example
@@ -124,18 +122,31 @@ than averaging per-interval ratios:
   digest, alongside a human-readable `diff_summary` (e.g.
   `orders: ALL → range (idx_orders_created_at [created_at]); - filesort`).
 
-### Local SQLite schema (`db_tools_history.sqlite3`)
+### Local SQLite schema (`db_tools.sqlite3`)
 
-History lives in its own WAL-mode SQLite database (separate from
-`db_tools_views.sqlite3`) so saved filter views remain small and shareable.
-All data is scoped by a credential-free `target_key` (`engine://host:port/db`),
-preventing digest collisions across environments.
+Saved views, coalesced performance segments, and structural plan versions all
+live in one WAL-mode SQLite database (`[store].path`, default
+`db_tools.sqlite3`; `--demo` routes synthetic history to an ephemeral in-memory
+connection so demo runs never pollute the on-disk file). History data is scoped
+by a credential-free `target_key` (`engine://host:port/db`), preventing digest
+collisions across environments.
 
 ```mermaid
 erDiagram
     targets ||--o{ tracked_queries : "scopes (no credentials)"
     tracked_queries ||--o{ metric_segments : "coalesced intervals & resets"
     tracked_queries ||--o{ plan_versions : "stored only on hash change"
+
+    saved_views {
+        int id PK
+        text name UK
+        text description
+        text engine
+        text filters_json
+        text sort_json
+        text created_at
+        text updated_at
+    }
 
     targets {
         int id PK

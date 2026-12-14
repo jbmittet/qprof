@@ -43,8 +43,9 @@ hidden_columns = []
 max_rows = 5000
 
 [store]
-# SQLite file holding saved views. Relative paths are relative to this file.
-path = "db_tools_views.sqlite3"
+# SQLite file holding saved views, query performance history and plan versions.
+# Relative paths are relative to this file.
+path = "db_tools.sqlite3"
 
 [explain]
 # Where the colored query appears in the EXPLAIN popup:
@@ -54,9 +55,6 @@ query_position = "after"
 [history]
 # Record coalesced query-performance segments and plan changes while the TUI runs.
 enabled = true
-# SQLite file holding performance history and structural plan versions.
-# Relative paths are relative to this file.
-path = "db_tools_history.sqlite3"
 # Minimum seconds between history recordings while the TUI refreshes (at least 1).
 interval_secs = 30
 # Minimum seconds between automatic background EXPLAIN checks on active watched

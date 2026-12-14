@@ -1,6 +1,6 @@
 use crate::config::{ExplainQueryPosition, HistorySettings};
 use crate::detail::Doc;
-use crate::history_store::{HistoryStore, TrackedQuerySummary};
+use crate::history_store::TrackedQuerySummary;
 use crate::store::Store;
 use crate::tab::Tab;
 use crate::ui::Clamped;
@@ -181,7 +181,6 @@ pub struct App {
     /// whether the detail that asked for them is still the one on screen.
     detail_seq: u64,
     pub store: Store,
-    pub history_store: HistoryStore,
     pub history_target_id: i64,
     pub history_settings: HistorySettings,
     /// What we are connected to: dialect (if a server) and reported counters.
@@ -240,7 +239,6 @@ impl App {
     pub fn new(
         db: DbHandle,
         store: Store,
-        history_store: HistoryStore,
         profile: SourceProfile,
         connection: String,
         startup: StartupSettings,
@@ -272,17 +270,16 @@ impl App {
             )
         });
         let now_ts = Utc::now().timestamp();
-        let history_target_id = history_store
+        let history_target_id = store
             .ensure_target(&startup.target_key, profile.engine, &connection, now_ts)
             .unwrap_or(1);
-        let _ = history_store.prune_older_than(startup.history.retention_days, now_ts);
+        let _ = store.prune_older_than(startup.history.retention_days, now_ts);
         let mut app = Self {
             db,
             pending: Pending::default(),
             deferred_status,
             detail_seq: 0,
             store,
-            history_store,
             history_target_id,
             history_settings: startup.history,
             profile,

@@ -16,7 +16,6 @@ use clap::{Parser, Subcommand};
 use crossterm::event::{self, Event};
 use db_tools_core::model::{Engine, SourceProfile};
 use db_tools_db as db;
-use history_store::HistoryStore;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use store::Store;
@@ -41,13 +40,9 @@ struct Cli {
     #[arg(long, env = "DB_TOOLS_CONFIG", value_name = "PATH", global = true)]
     config: Option<PathBuf>,
 
-    /// SQLite file holding saved views (default: config or db_tools_views.sqlite3).
+    /// SQLite file holding saved views, query history and plans (default: config or db_tools.sqlite3).
     #[arg(long, value_name = "PATH", global = true)]
     store: Option<PathBuf>,
-
-    /// SQLite file holding query performance history (default: config or db_tools_history.sqlite3).
-    #[arg(long, value_name = "PATH", global = true)]
-    history_store: Option<PathBuf>,
 
     /// Run against a synthetic dataset (no database required).
     #[arg(long)]
@@ -124,7 +119,6 @@ fn main() -> Result<()> {
     let loaded = config::load(cli.config.as_deref()).context("loading settings")?;
     let settings = loaded.resolve(&config::Overrides {
         store: cli.store.clone(),
-        history_store: cli.history_store.clone(),
         refresh_secs: cli.refresh_secs,
         max_rows: cli.max_rows,
     })?;
@@ -132,7 +126,7 @@ fn main() -> Result<()> {
         .path()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from(config::DEFAULT_CONFIG_FILE));
-    let store = Store::open(&settings.store_path)?;
+    let mut store = Store::open(&settings.store_path)?;
 
     if let Some(Command::Views { cmd }) = command {
         return run_views(&store, cmd);
@@ -144,18 +138,17 @@ fn main() -> Result<()> {
     let demo_mode = cli.demo
         || engine_arg.is_some_and(|e| e.eq_ignore_ascii_case("demo"))
         || (engine_arg.is_none() && cli.url.as_deref().is_some_and(db::is_demo_url));
-    let (source, profile, connection_label, target_key, history_store) = if demo_mode {
+    let (source, profile, connection_label, target_key) = if demo_mode {
         let source: Box<dyn db::QuerySource> = Box::new(db::demo::DemoSource::new());
-        let mut hstore = HistoryStore::open_in_memory()?;
+        store.enable_demo_history()?;
         let now_ts = Utc::now().timestamp();
-        let tid = hstore.ensure_target("demo", None, "synthetic demo dataset", now_ts)?;
-        let _ = hstore.seed_demo(tid, &db::demo::demo_seed_history(now_ts), now_ts);
+        let tid = store.ensure_target("demo", None, "synthetic demo dataset", now_ts)?;
+        let _ = store.seed_demo(tid, &db::demo::demo_seed_history(now_ts), now_ts);
         (
             source,
             SourceProfile::DEMO,
             "synthetic demo dataset".to_string(),
             "demo".to_string(),
-            hstore,
         )
     } else {
         let url = cli.url.clone().context(
@@ -169,14 +162,12 @@ fn main() -> Result<()> {
         };
         // Connect up front so connection errors abort before the TUI starts.
         let source = db::connect(&url, engine, settings.max_rows)?;
-        let hstore = HistoryStore::open(&settings.history.path)?;
         let target_key = db::target_key(&url, engine);
         (
             source,
             SourceProfile::server(engine),
             db::redact_url(&url),
             target_key,
-            hstore,
         )
     };
 
@@ -197,7 +188,7 @@ fn main() -> Result<()> {
         target_key,
         config_path,
     };
-    let mut app = App::new(db, store, history_store, profile, connection_label, startup);
+    let mut app = App::new(db, store, profile, connection_label, startup);
 
     let mut terminal = ratatui::init();
     // Enable wheel events. The ratatui panic hook restores the screen; wrap it
@@ -323,7 +314,6 @@ fn run_settings(cli: &Cli, cmd: &SettingsCmd) -> Result<()> {
             let loaded = config::load_for_write(explicit)?;
             let settings = loaded.resolve(&config::Overrides {
                 store: cli.store.clone(),
-                history_store: cli.history_store.clone(),
                 refresh_secs: cli.refresh_secs,
                 max_rows: cli.max_rows,
             })?;

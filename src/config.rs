@@ -1,4 +1,3 @@
-use crate::history_store;
 use crate::store;
 use crate::tab::Tab;
 use anyhow::{Context, Result, bail};
@@ -39,7 +38,6 @@ struct Config {
 #[serde(default, deny_unknown_fields)]
 struct HistoryConfig {
     enabled: bool,
-    path: PathBuf,
     interval_secs: u64,
     plan_check_secs: u64,
     retention_days: u32,
@@ -49,7 +47,6 @@ impl Default for HistoryConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            path: PathBuf::from(history_store::DEFAULT_HISTORY_FILE),
             interval_secs: DEFAULT_HISTORY_INTERVAL_SECS,
             plan_check_secs: DEFAULT_HISTORY_PLAN_CHECK_SECS,
             retention_days: DEFAULT_HISTORY_RETENTION_DAYS,
@@ -61,7 +58,6 @@ impl Default for HistoryConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistorySettings {
     pub enabled: bool,
-    pub path: PathBuf,
     pub interval_secs: u64,
     pub plan_check_secs: u64,
     pub retention_days: u32,
@@ -71,7 +67,6 @@ impl Default for HistorySettings {
     fn default() -> Self {
         Self {
             enabled: true,
-            path: PathBuf::from(history_store::DEFAULT_HISTORY_FILE),
             interval_secs: DEFAULT_HISTORY_INTERVAL_SECS,
             plan_check_secs: DEFAULT_HISTORY_PLAN_CHECK_SECS,
             retention_days: DEFAULT_HISTORY_RETENTION_DAYS,
@@ -197,9 +192,6 @@ impl Config {
         if self.store.path.as_os_str().is_empty() {
             bail!("store.path must not be empty");
         }
-        if self.history.path.as_os_str().is_empty() {
-            bail!("history.path must not be empty");
-        }
         if self.history.interval_secs == 0 {
             bail!("history.interval_secs must be at least 1");
         }
@@ -221,7 +213,6 @@ pub struct LoadedConfig {
 #[derive(Debug, Clone, Default)]
 pub struct Overrides {
     pub store: Option<PathBuf>,
-    pub history_store: Option<PathBuf>,
     pub refresh_secs: Option<u64>,
     pub max_rows: Option<usize>,
 }
@@ -271,24 +262,6 @@ impl LoadedConfig {
         if store_path.as_os_str().is_empty() {
             bail!("store path must not be empty");
         }
-
-        let history_path = match &overrides.history_store {
-            Some(path) => path.clone(),
-            None => {
-                let path = &self.config.history.path;
-                if path.as_os_str().is_empty() {
-                    bail!("history.path must not be empty");
-                }
-                if path.is_absolute() || self.base_dir == Path::new(".") {
-                    path.clone()
-                } else {
-                    self.base_dir.join(path)
-                }
-            }
-        };
-        if history_path.as_os_str().is_empty() {
-            bail!("history store path must not be empty");
-        }
         if self.config.history.interval_secs == 0 {
             bail!("history.interval_secs must be at least 1");
         }
@@ -332,7 +305,6 @@ impl LoadedConfig {
             store_path,
             history: HistorySettings {
                 enabled: self.config.history.enabled,
-                path: history_path,
                 interval_secs: self.config.history.interval_secs,
                 plan_check_secs: self.config.history.plan_check_secs,
                 retention_days: self.config.history.retention_days,
@@ -403,7 +375,6 @@ pub fn write_settings(path: impl AsRef<Path>, values: &PersistedSettings) -> Res
         },
         history: HistoryConfig {
             enabled: values.history.enabled,
-            path: store_path_for_config(path, &values.history.path),
             interval_secs: values.history.interval_secs.max(1),
             plan_check_secs: values.history.plan_check_secs.max(1),
             retention_days: values.history.retention_days,
@@ -978,7 +949,7 @@ mod write_tests {
         assert!(settings.sort.desc);
         assert_eq!(
             settings.store_path,
-            dir.path().join("db_tools_views.sqlite3")
+            dir.path().join("db_tools.sqlite3")
         );
         assert_eq!(settings.startup_tab, Tab::Queries);
     }
@@ -992,7 +963,7 @@ mod write_tests {
         let settings = loaded.resolve(&Overrides::default()).unwrap();
         assert_eq!(
             settings.store_path,
-            dir.path().join("nested").join("db_tools_views.sqlite3")
+            dir.path().join("nested").join("db_tools.sqlite3")
         );
 
         let values = PersistedSettings {

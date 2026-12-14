@@ -1772,13 +1772,11 @@ mod tests {
         ));
         let config_path = store_path.with_extension("toml");
         let store = Store::open(&store_path).unwrap();
-        let history_store = crate::history_store::HistoryStore::open_in_memory().unwrap();
         let mut startup = startup;
         startup.config_path = config_path.clone();
         let app = App::new(
             db,
             store,
-            history_store,
             profile,
             "synthetic demo dataset".into(),
             startup,
@@ -2606,7 +2604,7 @@ mod tests {
         );
         assert_eq!(
             defaults.store_path,
-            fx.store_path.with_file_name("db_tools_views.sqlite3")
+            fx.store_path.with_file_name("db_tools.sqlite3")
         );
     }
 
@@ -4118,7 +4116,7 @@ mod tests {
         let now_ts = chrono::Utc::now().timestamp();
         let seeds = db_tools_db::demo::demo_seed_history(now_ts);
         fx.app
-            .history_store
+            .store
             .seed_demo(fx.app.history_target_id, &seeds, now_ts)
             .unwrap();
         fx.app.reload_history_summaries();

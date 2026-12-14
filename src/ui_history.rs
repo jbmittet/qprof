@@ -109,8 +109,8 @@ pub fn draw_history_tab(f: &mut Frame, app: &App, state: &mut TableState, area: 
     ];
 
     let store_label = app
-        .history_store
-        .path()
+        .store
+        .history_path()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "in-memory (demo)".to_string());
     let watched_count = app.history_items.iter().filter(|i| i.watched).count();

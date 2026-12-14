@@ -1,10 +1,11 @@
-//! Local SQLite persistence for query performance history and structural plan
-//! versions.
+//! Query performance history and structural plan versions stored inside the
+//! unified [`Store`] SQLite database.
 //!
 //! Only normalized digest text, aggregated numeric counter segments, and
 //! literal-free structural plan signatures are stored on disk — never raw
 //! `QUERY_SAMPLE_TEXT` literals or connection credentials.
 
+use crate::store::Store;
 use anyhow::{Context, Result};
 use db_tools_core::history::{
     DeltaOutcome, DigestIdentity, MetricSegment, PlanSignature, PlanSource, PlanVersion,
@@ -14,14 +15,6 @@ use db_tools_core::model::{Engine, QueryRow};
 use db_tools_db::demo::DemoHistorySeed;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
-
-pub const DEFAULT_HISTORY_FILE: &str = "db_tools_history.sqlite3";
-
-pub struct HistoryStore {
-    conn: Connection,
-    path: Option<PathBuf>,
-}
 
 /// Summary of what a single TUI refresh recorded into SQLite.
 #[derive(Debug, Default, Clone)]
@@ -80,35 +73,7 @@ struct StoredQueryRow {
     last_plan_check_at: Option<i64>,
 }
 
-impl HistoryStore {
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
-        }
-        let conn = Connection::open(&path)
-            .with_context(|| format!("opening history database {}", path.display()))?;
-        init_schema(&conn)?;
-        Ok(Self {
-            conn,
-            path: Some(path),
-        })
-    }
-
-    /// Ephemeral in-memory history database (used by `--demo` and unit tests).
-    pub fn open_in_memory() -> Result<Self> {
-        let conn = Connection::open_in_memory().context("opening in-memory history database")?;
-        init_schema(&conn)?;
-        Ok(Self { conn, path: None })
-    }
-
-    pub fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
-    }
-
+impl Store {
     pub fn ensure_target(
         &self,
         target_key: &str,
@@ -116,8 +81,9 @@ impl HistoryStore {
         label: &str,
         now_ts: i64,
     ) -> Result<i64> {
+        let conn = self.history_conn();
         let engine_id = engine.map(Engine::id);
-        self.conn.execute(
+        conn.execute(
             "INSERT INTO targets (target_key, engine, label, created_at)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(target_key) DO UPDATE SET
@@ -125,7 +91,7 @@ impl HistoryStore {
                label  = excluded.label",
             params![target_key, engine_id, label, now_ts],
         )?;
-        let id: i64 = self.conn.query_row(
+        let id: i64 = conn.query_row(
             "SELECT id FROM targets WHERE target_key = ?1",
             params![target_key],
             |r| r.get(0),
@@ -139,7 +105,7 @@ impl HistoryStore {
         identity: &DigestIdentity,
     ) -> Result<Option<i64>> {
         let id = self
-            .conn
+            .history_conn()
             .query_row(
                 "SELECT id FROM tracked_queries
                  WHERE target_id = ?1 AND digest = ?2
@@ -160,10 +126,11 @@ impl HistoryStore {
     /// Ensure a `tracked_queries` row exists for `row` and return its id.
     /// Never persists `row.sample_query`.
     pub fn ensure_query(&self, target_id: i64, row: &QueryRow, now_ts: i64) -> Result<i64> {
+        let conn = self.history_conn();
         let schema = row.schema.as_deref().unwrap_or("");
         let db = row.database.as_deref().unwrap_or("");
         let user = row.user.as_deref().unwrap_or("");
-        self.conn.execute(
+        conn.execute(
             "INSERT INTO tracked_queries
                 (target_id, digest, schema_name, db_name, user_name, digest_text,
                  watched, created_at, updated_at)
@@ -173,7 +140,7 @@ impl HistoryStore {
                 updated_at  = excluded.updated_at",
             params![target_id, row.digest, schema, db, user, row.query, now_ts],
         )?;
-        let id: i64 = self.conn.query_row(
+        let id: i64 = conn.query_row(
             "SELECT id FROM tracked_queries
              WHERE target_id = ?1 AND digest = ?2
                AND schema_name = ?3 AND db_name = ?4 AND user_name = ?5",
@@ -196,7 +163,7 @@ impl HistoryStore {
     }
 
     pub fn set_watched_by_id(&self, query_id: i64, watched: bool, now_ts: i64) -> Result<()> {
-        self.conn.execute(
+        self.history_conn().execute(
             "UPDATE tracked_queries SET watched = ?1, updated_at = ?2 WHERE id = ?3",
             params![i64::from(watched), now_ts, query_id],
         )?;
@@ -204,7 +171,7 @@ impl HistoryStore {
     }
 
     pub fn watched_identities(&self, target_id: i64) -> Result<HashSet<DigestIdentity>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.history_conn().prepare(
             "SELECT digest, schema_name, db_name, user_name
              FROM tracked_queries
              WHERE target_id = ?1 AND watched = 1",
@@ -234,7 +201,7 @@ impl HistoryStore {
         now_ts: i64,
         plan_check_secs: i64,
     ) -> Result<RefreshRecordResult> {
-        let tx = self.conn.transaction()?;
+        let tx = self.history_conn_mut().transaction()?;
         let mut summary = RefreshRecordResult::default();
 
         for (idx, row) in rows.iter().enumerate() {
@@ -335,7 +302,8 @@ impl HistoryStore {
         rendered_plan: &str,
         now_ts: i64,
     ) -> Result<PlanRecordOutcome> {
-        self.conn.execute(
+        let conn = self.history_conn();
+        conn.execute(
             "UPDATE tracked_queries SET last_plan_check_at = ?1, updated_at = ?1 WHERE id = ?2",
             params![now_ts, query_id],
         )?;
@@ -344,8 +312,7 @@ impl HistoryStore {
             return Ok(PlanRecordOutcome::Unchanged);
         }
         let plan_hash = signature.hash();
-        let prev: Option<(String, String)> = self
-            .conn
+        let prev: Option<(String, String)> = conn
             .query_row(
                 "SELECT plan_hash, canonical_json FROM plan_versions
                  WHERE query_id = ?1
@@ -373,7 +340,7 @@ impl HistoryStore {
 
         let summary = signature.summary();
         let canonical_json = serde_json::to_string(signature)?;
-        self.conn.execute(
+        conn.execute(
             "INSERT INTO plan_versions
                 (query_id, plan_hash, captured_at, plan_source, summary,
                  canonical_json, rendered_plan, diff_summary)
@@ -389,7 +356,7 @@ impl HistoryStore {
                 diff_summary,
             ],
         )?;
-        let id = self.conn.last_insert_rowid();
+        let id = conn.last_insert_rowid();
         let version = PlanVersion {
             id,
             plan_hash,
@@ -414,7 +381,7 @@ impl HistoryStore {
         seeds: &[DemoHistorySeed],
         now_ts: i64,
     ) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        let tx = self.history_conn_mut().transaction()?;
         for seed in seeds {
             let schema = seed.identity.schema.as_deref().unwrap_or("");
             let db = seed.identity.database.as_deref().unwrap_or("");
@@ -480,7 +447,8 @@ impl HistoryStore {
     /// List all queries for `target_id` that are watched or have recorded
     /// metric segments / plan versions.
     pub fn list_summaries(&self, target_id: i64) -> Result<Vec<TrackedQuerySummary>> {
-        let mut stmt = self.conn.prepare(
+        let conn = self.history_conn();
+        let mut stmt = conn.prepare(
             "SELECT q.id, q.digest, q.schema_name, q.db_name, q.user_name,
                     q.digest_text, q.watched, q.updated_at,
                     (SELECT COUNT(*) FROM metric_segments s WHERE s.query_id = q.id AND s.is_reset = 0) AS seg_cnt,
@@ -517,7 +485,7 @@ impl HistoryStore {
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
-        let mut seg_stmt = self.conn.prepare(
+        let mut seg_stmt = conn.prepare(
             "SELECT calls, time_ms, rows_examined, shared_blks_hit, shared_blks_read
              FROM metric_segments
              WHERE query_id = ?1 AND is_reset = 0 AND calls > 0
@@ -590,8 +558,8 @@ impl HistoryStore {
         query_id: i64,
         since_ts: Option<i64>,
     ) -> Result<Option<QueryHistory>> {
-        let info: Option<(DigestIdentity, String, bool)> = self
-            .conn
+        let conn = self.history_conn();
+        let info: Option<(DigestIdentity, String, bool)> = conn
             .query_row(
                 "SELECT digest, schema_name, db_name, user_name, digest_text, watched
                  FROM tracked_queries WHERE id = ?1",
@@ -616,7 +584,7 @@ impl HistoryStore {
 
         let segments = match since_ts {
             Some(since) => {
-                let mut stmt = self.conn.prepare(
+                let mut stmt = conn.prepare(
                     "SELECT id, started_at, ended_at, is_reset, sample_count, elapsed_secs,
                             calls, time_ms, rows_examined, rows_sent, no_index_used,
                             tmp_disk_tables, sort_merge_passes, shared_blks_hit,
@@ -630,7 +598,7 @@ impl HistoryStore {
                     .collect::<std::result::Result<Vec<_>, _>>()?
             }
             None => {
-                let mut stmt = self.conn.prepare(
+                let mut stmt = conn.prepare(
                     "SELECT id, started_at, ended_at, is_reset, sample_count, elapsed_secs,
                             calls, time_ms, rows_examined, rows_sent, no_index_used,
                             tmp_disk_tables, sort_merge_passes, shared_blks_hit,
@@ -647,7 +615,7 @@ impl HistoryStore {
 
         let plans = match since_ts {
             Some(since) => {
-                let mut stmt = self.conn.prepare(
+                let mut stmt = conn.prepare(
                     "SELECT id, plan_hash, captured_at, plan_source, summary,
                             canonical_json, rendered_plan, diff_summary
                      FROM plan_versions
@@ -658,7 +626,7 @@ impl HistoryStore {
                     .collect::<std::result::Result<Vec<_>, _>>()?
             }
             None => {
-                let mut stmt = self.conn.prepare(
+                let mut stmt = conn.prepare(
                     "SELECT id, plan_hash, captured_at, plan_source, summary,
                             canonical_json, rendered_plan, diff_summary
                      FROM plan_versions
@@ -681,7 +649,7 @@ impl HistoryStore {
 
     /// Delete recorded segments and plan versions for a query (and unwatch it).
     pub fn delete_query_history(&self, query_id: i64) -> Result<()> {
-        self.conn.execute(
+        self.history_conn().execute(
             "DELETE FROM tracked_queries WHERE id = ?1",
             params![query_id],
         )?;
@@ -695,7 +663,7 @@ impl HistoryStore {
             return Ok(0);
         }
         let cutoff = now_ts - i64::from(retention_days) * 86_400;
-        let removed = self.conn.execute(
+        let removed = self.history_conn().execute(
             "DELETE FROM metric_segments WHERE ended_at < ?1",
             params![cutoff],
         )?;
@@ -703,7 +671,7 @@ impl HistoryStore {
     }
 }
 
-fn init_schema(conn: &Connection) -> Result<()> {
+pub(crate) fn init_history_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA busy_timeout = 5000;
@@ -1080,7 +1048,7 @@ mod tests {
 
     #[test]
     fn coalesces_steady_intervals_and_splits_when_performance_improves() {
-        let mut store = HistoryStore::open_in_memory().unwrap();
+        let mut store = Store::open_in_memory().unwrap();
         let target = store
             .ensure_target("mysql://db:3306/shop", Some(Engine::MySql), "shop", 1_000)
             .unwrap();
@@ -1139,7 +1107,7 @@ mod tests {
 
     #[test]
     fn stores_new_plan_version_only_when_structural_hash_changes() {
-        let store = HistoryStore::open_in_memory().unwrap();
+        let store = Store::open_in_memory().unwrap();
         let target = store
             .ensure_target("mysql://db:3306/shop", Some(Engine::MySql), "shop", 1_000)
             .unwrap();
@@ -1191,5 +1159,31 @@ mod tests {
 
         let history = store.load_history(qid, None).unwrap().unwrap();
         assert_eq!(history.plans.len(), 2);
+    }
+
+    #[test]
+    fn views_and_history_share_one_sqlite_database_and_demo_history_is_isolated() {
+        let mut store = Store::open_in_memory().unwrap();
+        let view = crate::store::make_view(
+            "slow",
+            "desc",
+            Some(Engine::MySql),
+            db_tools_core::model::FilterSet::default(),
+            db_tools_core::model::SortSpec::default(),
+        );
+        store.save_view(&view).unwrap();
+        let target = store
+            .ensure_target("mysql://db/shop", Some(Engine::MySql), "shop", 1_000)
+            .unwrap();
+        let row = sample_row(10, 100.0, 5_000, 10, 10);
+        store.set_watched(target, &row, true, 1_000).unwrap();
+
+        assert_eq!(store.list_views().unwrap().len(), 1);
+        assert_eq!(store.list_summaries(target).unwrap().len(), 1);
+
+        // Enabling demo history isolates synthetic history without losing saved views.
+        store.enable_demo_history().unwrap();
+        assert_eq!(store.list_views().unwrap().len(), 1);
+        assert!(store.history_path().is_none());
     }
 }

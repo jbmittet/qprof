@@ -1,3 +1,4 @@
+use crate::history_store;
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use db_tools_core::model::{Engine, FilterSet, SavedView, SortSpec};
@@ -5,13 +6,17 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const DEFAULT_STORE_FILE: &str = "db_tools_views.sqlite3";
+pub const DEFAULT_STORE_FILE: &str = "db_tools.sqlite3";
 pub const EXPORT_FORMAT: &str = "db-tools-views";
 pub const EXPORT_VERSION: u32 = 1;
 
-/// Persistence for reusable filter/ordering combinations.
+/// Unified local SQLite persistence for saved filter views, coalesced query
+/// performance history, and structural EXPLAIN plan versions.
 pub struct Store {
-    conn: Connection,
+    pub(crate) conn: Connection,
+    /// In `--demo` mode, synthetic history lives in an ephemeral in-memory
+    /// database so demo runs never pollute the real SQLite file on disk.
+    pub(crate) demo_history: Option<Connection>,
     path: PathBuf,
 }
 
@@ -25,26 +30,57 @@ impl Store {
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
         let conn = Connection::open(&path)
-            .with_context(|| format!("opening saved-views database {}", path.display()))?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             CREATE TABLE IF NOT EXISTS saved_views (
-                 id           INTEGER PRIMARY KEY AUTOINCREMENT,
-                 name         TEXT NOT NULL COLLATE NOCASE UNIQUE,
-                 description  TEXT NOT NULL DEFAULT '',
-                 engine       TEXT,
-                 filters_json TEXT NOT NULL,
-                 sort_json    TEXT NOT NULL,
-                 created_at   TEXT NOT NULL,
-                 updated_at   TEXT NOT NULL
-             );",
-        )
-        .context("initializing saved-views database")?;
-        Ok(Self { conn, path })
+            .with_context(|| format!("opening database {}", path.display()))?;
+        init_views_schema(&conn)?;
+        history_store::init_history_schema(&conn)?;
+        Ok(Self {
+            conn,
+            demo_history: None,
+            path,
+        })
+    }
+
+    /// Ephemeral in-memory unified database (used in unit tests).
+    #[cfg(test)]
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory().context("opening in-memory database")?;
+        init_views_schema(&conn)?;
+        history_store::init_history_schema(&conn)?;
+        Ok(Self {
+            conn,
+            demo_history: None,
+            path: PathBuf::from(":memory:"),
+        })
+    }
+
+    /// Route history reads/writes to a fresh in-memory database while keeping
+    /// saved views backed by the real store (used by `--demo`).
+    pub fn enable_demo_history(&mut self) -> Result<()> {
+        let conn = Connection::open_in_memory().context("opening in-memory demo history")?;
+        history_store::init_history_schema(&conn)?;
+        self.demo_history = Some(conn);
+        Ok(())
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Path shown in the History tab header (`None` when using in-memory demo history).
+    pub fn history_path(&self) -> Option<&Path> {
+        if self.demo_history.is_some() || self.path == Path::new(":memory:") {
+            None
+        } else {
+            Some(&self.path)
+        }
+    }
+
+    pub(crate) fn history_conn(&self) -> &Connection {
+        self.demo_history.as_ref().unwrap_or(&self.conn)
+    }
+
+    pub(crate) fn history_conn_mut(&mut self) -> &mut Connection {
+        self.demo_history.as_mut().unwrap_or(&mut self.conn)
     }
 
     pub fn list_views(&self) -> Result<Vec<SavedView>> {
@@ -131,6 +167,26 @@ impl Store {
             .execute("DELETE FROM saved_views WHERE id = ?1", params![id])?;
         Ok(n > 0)
     }
+}
+
+fn init_views_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA foreign_keys = ON;
+         CREATE TABLE IF NOT EXISTS saved_views (
+             id           INTEGER PRIMARY KEY AUTOINCREMENT,
+             name         TEXT NOT NULL COLLATE NOCASE UNIQUE,
+             description  TEXT NOT NULL DEFAULT '',
+             engine       TEXT,
+             filters_json TEXT NOT NULL,
+             sort_json    TEXT NOT NULL,
+             created_at   TEXT NOT NULL,
+             updated_at   TEXT NOT NULL
+         );",
+    )
+    .context("initializing saved-views schema")?;
+    Ok(())
 }
 
 /// On-disk JSON envelope. Accepts a bare array of views as well, for

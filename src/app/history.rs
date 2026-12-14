@@ -53,14 +53,14 @@ impl HistoryViewState {
 
 impl App {
     pub fn reload_history_summaries(&mut self) {
-        match self.history_store.list_summaries(self.history_target_id) {
+        match self.store.list_summaries(self.history_target_id) {
             Ok(items) => {
                 self.history_items = items;
                 self.clamp_selection();
             }
             Err(e) => self.set_error(format!("History load error: {e:#}")),
         }
-        if let Ok(watched) = self.history_store.watched_identities(self.history_target_id) {
+        if let Ok(watched) = self.store.watched_identities(self.history_target_id) {
             self.watched_digests = watched;
         }
     }
@@ -85,7 +85,7 @@ impl App {
         self.last_history_record = Some(Instant::now());
         let now_ts = Utc::now().timestamp();
         let plan_check_secs = self.history_settings.plan_check_secs.max(1) as i64;
-        match self.history_store.record_refresh(
+        match self.store.record_refresh(
             self.history_target_id,
             &self.rows_all,
             now_ts,
@@ -113,12 +113,12 @@ impl App {
         let signature = report.signature.as_ref()?;
         let now_ts = Utc::now().timestamp();
         let query_id = self
-            .history_store
+            .store
             .ensure_query(self.history_target_id, row, now_ts)
             .ok()?;
         let rendered = report.lines.join("\n");
         let outcome = self
-            .history_store
+            .store
             .record_plan(query_id, signature, report.plan_source, &rendered, now_ts)
             .ok()?;
         if self.tab == Tab::History {
@@ -176,7 +176,7 @@ impl App {
             Ok(DbPayload::HistoryPlan { report, .. }) => {
                 if let Some(sig) = report.signature.as_ref() {
                     let rendered = report.lines.join("\n");
-                    match self.history_store.record_plan(
+                    match self.store.record_plan(
                         query_id,
                         sig,
                         report.plan_source,
@@ -237,7 +237,7 @@ impl App {
                 };
                 let next = !item.watched;
                 match self
-                    .history_store
+                    .store
                     .set_watched_by_id(item.query_id, next, now_ts)
                 {
                     Ok(()) => {
@@ -262,7 +262,7 @@ impl App {
     pub(super) fn toggle_watch_row(&mut self, row: &QueryRow, now_ts: i64) -> Option<bool> {
         let next = !self.is_row_watched(row);
         match self
-            .history_store
+            .store
             .set_watched(self.history_target_id, row, next, now_ts)
         {
             Ok(query_id) => {
@@ -308,7 +308,7 @@ impl App {
     pub(super) fn open_history_for_row(&mut self, row: &QueryRow, back: Option<Popup>) {
         let now_ts = Utc::now().timestamp();
         match self
-            .history_store
+            .store
             .ensure_query(self.history_target_id, row, now_ts)
         {
             Ok(query_id) => self.open_history_by_id(query_id, Some(row.clone()), back),
@@ -323,7 +323,7 @@ impl App {
         back: Option<Popup>,
     ) {
         let range = TimeRange::All;
-        match self.history_store.load_history(query_id, None) {
+        match self.store.load_history(query_id, None) {
             Ok(Some(history)) => {
                 let metrics = HistoryMetric::available_for(self.profile.metrics);
                 let panel = if history.plans.is_empty() && !history.segments.is_empty() {
@@ -366,7 +366,7 @@ impl App {
         };
         let now_ts = Utc::now().timestamp();
         let since = state.range.since_ts(now_ts);
-        if let Ok(Some(history)) = self.history_store.load_history(state.query_id, since) {
+        if let Ok(Some(history)) = self.store.load_history(state.query_id, since) {
             state.history = history;
             state.clamp_selections();
         }
@@ -386,7 +386,7 @@ impl App {
     }
 
     pub(super) fn delete_history_entry(&mut self, query_id: i64) {
-        match self.history_store.delete_query_history(query_id) {
+        match self.store.delete_query_history(query_id) {
             Ok(()) => {
                 self.reload_history_summaries();
                 self.set_status("Deleted recorded history for query");
@@ -499,7 +499,7 @@ impl App {
                 let next = !state.history.watched;
                 let now_ts = Utc::now().timestamp();
                 match self
-                    .history_store
+                    .store
                     .set_watched_by_id(state.query_id, next, now_ts)
                 {
                     Ok(()) => {
@@ -533,7 +533,7 @@ impl App {
     fn reload_history_state(&mut self, state: &mut HistoryViewState) {
         let now_ts = Utc::now().timestamp();
         let since = state.range.since_ts(now_ts);
-        match self.history_store.load_history(state.query_id, since) {
+        match self.store.load_history(state.query_id, since) {
             Ok(Some(history)) => {
                 state.history = history;
                 state.clamp_selections();
@@ -546,10 +546,10 @@ impl App {
     /// Brief one-line history badge for the Query Detail popup, if recorded.
     pub(super) fn query_history_badge(&self, row: &QueryRow) -> Option<String> {
         let id = self
-            .history_store
+            .store
             .find_query_id(self.history_target_id, &DigestIdentity::from_row(row))
             .ok()??;
-        let history = self.history_store.load_history(id, None).ok()??;
+        let history = self.store.load_history(id, None).ok()??;
         let active_segs = history.segments.iter().filter(|s| !s.is_reset).count();
         let plans = history.plans.len();
         if !history.watched && active_segs == 0 && plans == 0 {

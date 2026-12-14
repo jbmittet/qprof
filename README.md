@@ -71,7 +71,7 @@ and reusable filter views that can be shared as JSON.
    `performance_schema.threads`; PostgreSQL uses `pg_stat_activity`.
 7. **Saved views.** A view stores the filter set and sort column/direction in a
    local SQLite file (`--store` or `[store].path`, default
-   `./db_tools_views.sqlite3`, WAL mode).
+   `./db_tools.sqlite3`, WAL mode) alongside recorded query performance history.
    Views can be exported/imported as JSON from the TUI or the `views`
    subcommands, so two people can exchange them over Slack/Teams.
 
@@ -125,8 +125,7 @@ DATABASE_URL='postgres://user:pass@db.internal:5432/app' db_tools
 | `-u, --url <URL>` | Connection URL; also read from `DATABASE_URL` |
 | `--engine <mysql\|postgres\|demo>` | Force the engine instead of URL detection |
 | `--config <PATH>` | TOML settings file (default `./db_tools.toml` if present; env `DB_TOOLS_CONFIG`) |
-| `--store <PATH>` | SQLite file for saved views (default: config or `./db_tools_views.sqlite3`) |
-| `--history-store <PATH>` | SQLite file for query performance history (default: config or `./db_tools_history.sqlite3`) |
+| `--store <PATH>` | SQLite file for saved views, query history and plans (default: config or `./db_tools.sqlite3`) |
 | `--refresh-secs <SECS>` | Auto-refresh interval; `0` disables (default: config or 10) |
 | `--max-rows <N>` | Aggregates fetched per refresh (default: config or 5000) |
 | `--demo` | Synthetic dataset; no server needed |
@@ -184,7 +183,7 @@ hidden_columns = []
 max_rows = 5000
 
 [store]
-path = "db_tools_views.sqlite3" # relative to this file
+path = "db_tools.sqlite3" # relative to this file
 
 [explain]
 # Where the step-colored query appears: "after" the execution plan (default),
@@ -193,7 +192,6 @@ query_position = "after"
 
 [history]
 enabled = true
-path = "db_tools_history.sqlite3" # relative to this file
 interval_secs = 30                # throttle TUI history writes
 plan_check_secs = 300             # background EXPLAIN cadence for active watched queries
 retention_days = 30               # prune older segments on startup (0 keeps forever)
@@ -879,8 +877,8 @@ Caveats:
 ## Query performance history and plan tracking
 
 While the TUI is running, refreshes automatically record coalesced per-digest
-metric history into a local SQLite database (`[history].path`, default
-`./db_tools_history.sqlite3`, or `--history-store`).
+metric history into the unified local SQLite database (`[store].path`, default
+`./db_tools.sqlite3`, or `--store`).
 
 - **Change-based coalescing**: consecutive refreshes with steady performance
   are folded into a single segment by summing exact counter deltas (exact
@@ -1057,8 +1055,8 @@ src/              db_tools binary (TUI)
   tab.rs          top-level tabs
   clipboard.rs    OSC 52 / native clipboard copy
   config.rs       TOML schema, loading, validation, save/reset, CLI precedence
-  store.rs        SQLite saved views + JSON import/export
-  history_store.rs SQLite coalesced metric segments + plan versions
+  store.rs        unified SQLite database (saved views + JSON import/export)
+  history_store.rs history & plan-version persistence methods on Store
 ARCHITECTURE.md   workspace layering, coalescing pipeline & SQLite ER diagrams
 db_tools.toml.sample  committed settings template (all defaults)
 db_tools.toml         local active settings file (git-ignored)
