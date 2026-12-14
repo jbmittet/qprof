@@ -138,6 +138,7 @@ Headless subcommands:
 qprof views list [--json]
 qprof views export --out FILE [--name NAME]
 qprof views import FILE [--overwrite]
+qprof history clear [--target TARGET]
 qprof settings save
 qprof settings flush
 ```
@@ -926,6 +927,11 @@ metric history into the unified local SQLite database (`[store].path`, default
 - **Demo mode (`--demo`)** seeds an in-memory multi-day history (including an
   index-added improvement, a counter reset, and a regression) so you can try
   the History tab and timeline without connecting to a server.
+- **Clearing history**: run `qprof history clear` to wipe all recorded targets,
+  tracked queries, segments, and plan versions and compact (`VACUUM`) the
+  SQLite database while preserving your saved views. Pass `--target <KEY>`
+  (for example `qprof history clear --target postgres://db.internal:5432/app`)
+  to clear history for a single database target only.
 
 For diagrams of the coalescing pipeline, structural plan hashing, and SQLite
 schema, see [ARCHITECTURE.md](ARCHITECTURE.md).

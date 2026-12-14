@@ -66,6 +66,15 @@ pub struct QueryHistory {
     pub plans: Vec<PlanVersion>,
 }
 
+/// Counts of history rows removed by [`Store::clear_history`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryClearStats {
+    pub targets: usize,
+    pub queries: usize,
+    pub segments: usize,
+    pub plans: usize,
+}
+
 struct StoredQueryRow {
     id: i64,
     watched: bool,
@@ -669,6 +678,84 @@ impl Store {
         )?;
         Ok(removed)
     }
+
+    /// Delete recorded query performance history (targets, tracked queries,
+    /// metric segments, and plan versions) while leaving `saved_views` intact,
+    /// then run `VACUUM` to reclaim disk space. When `target_key` is `Some`,
+    /// only that target's history is removed.
+    pub fn clear_history(&mut self, target_key: Option<&str>) -> Result<HistoryClearStats> {
+        let stats = {
+            let conn = self.history_conn_mut();
+            let tx = conn.transaction()?;
+            let stats = match target_key {
+                Some(key) => {
+                    let target_id: Option<i64> = tx
+                        .query_row(
+                            "SELECT id FROM targets WHERE target_key = ?1",
+                            params![key],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    let Some(target_id) = target_id else {
+                        return Ok(HistoryClearStats::default());
+                    };
+                    let queries = count_rows(
+                        &tx,
+                        "SELECT COUNT(*) FROM tracked_queries WHERE target_id = ?1",
+                        params![target_id],
+                    )?;
+                    let segments = count_rows(
+                        &tx,
+                        "SELECT COUNT(*) FROM metric_segments ms
+                         JOIN tracked_queries q ON q.id = ms.query_id
+                         WHERE q.target_id = ?1",
+                        params![target_id],
+                    )?;
+                    let plans = count_rows(
+                        &tx,
+                        "SELECT COUNT(*) FROM plan_versions pv
+                         JOIN tracked_queries q ON q.id = pv.query_id
+                         WHERE q.target_id = ?1",
+                        params![target_id],
+                    )?;
+                    tx.execute("DELETE FROM targets WHERE id = ?1", params![target_id])?;
+                    HistoryClearStats {
+                        targets: 1,
+                        queries,
+                        segments,
+                        plans,
+                    }
+                }
+                None => {
+                    let targets = count_rows(&tx, "SELECT COUNT(*) FROM targets", [])?;
+                    let queries = count_rows(&tx, "SELECT COUNT(*) FROM tracked_queries", [])?;
+                    let segments = count_rows(&tx, "SELECT COUNT(*) FROM metric_segments", [])?;
+                    let plans = count_rows(&tx, "SELECT COUNT(*) FROM plan_versions", [])?;
+                    tx.execute("DELETE FROM targets", [])?;
+                    HistoryClearStats {
+                        targets,
+                        queries,
+                        segments,
+                        plans,
+                    }
+                }
+            };
+            tx.commit()?;
+            stats
+        };
+
+        if stats.targets > 0 {
+            self.history_conn()
+                .execute_batch("VACUUM;")
+                .context("compacting SQLite database after clearing history")?;
+        }
+        Ok(stats)
+    }
+}
+
+fn count_rows<P: rusqlite::Params>(tx: &Transaction<'_>, sql: &str, params: P) -> Result<usize> {
+    let count: i64 = tx.query_row(sql, params, |r| r.get(0))?;
+    Ok(count.max(0) as usize)
 }
 
 pub(crate) fn init_history_schema(conn: &Connection) -> Result<()> {
@@ -1185,5 +1272,86 @@ mod tests {
         store.enable_demo_history().unwrap();
         assert_eq!(store.list_views().unwrap().len(), 1);
         assert!(store.history_path().is_none());
+    }
+
+    #[test]
+    fn clear_history_removes_only_history_and_supports_single_target() {
+        let mut store = Store::open_in_memory().unwrap();
+        let view = crate::store::make_view(
+            "slow",
+            "keep me",
+            Some(Engine::MySql),
+            qprof_core::model::FilterSet::default(),
+            qprof_core::model::SortSpec::default(),
+        );
+        store.save_view(&view).unwrap();
+
+        let t1 = store
+            .ensure_target("mysql://db1:3306/shop", Some(Engine::MySql), "db1", 1_000)
+            .unwrap();
+        let t2 = store
+            .ensure_target("postgres://db2:5432/app", Some(Engine::Postgres), "db2", 1_000)
+            .unwrap();
+
+        let r1 = sample_row(100, 1_000.0, 10_000, 100, 0);
+        let r2 = sample_row(200, 2_000.0, 20_000, 200, 0);
+        store
+            .record_refresh(t1, std::slice::from_ref(&r1), 1_000, 300)
+            .unwrap();
+        store
+            .record_refresh(t1, std::slice::from_ref(&r2), 1_030, 300)
+            .unwrap();
+        store.record_refresh(t2, &[r1], 1_000, 300).unwrap();
+        store.record_refresh(t2, &[r2], 1_030, 300).unwrap();
+
+        let q1 = store.list_summaries(t1).unwrap()[0].query_id;
+        let sig = PlanSignature {
+            steps: vec![PlanStep {
+                depth: 0,
+                op: "table".into(),
+                table: Some("orders".into()),
+                access: Some("ALL".into()),
+                index: None,
+                key_parts: vec![],
+                flags: vec![],
+            }],
+        };
+        store
+            .record_plan(q1, &sig, PlanSource::SampleText, "ALL", 1_030)
+            .unwrap();
+
+        // Unknown target clears nothing.
+        let none = store.clear_history(Some("mysql://missing/db")).unwrap();
+        assert_eq!(none, HistoryClearStats::default());
+
+        // Clearing one target leaves the other target and saved views intact.
+        let one = store.clear_history(Some("mysql://db1:3306/shop")).unwrap();
+        assert_eq!(
+            one,
+            HistoryClearStats {
+                targets: 1,
+                queries: 1,
+                segments: 1,
+                plans: 1,
+            }
+        );
+        assert!(store.list_summaries(t1).unwrap().is_empty());
+        assert_eq!(store.list_summaries(t2).unwrap().len(), 1);
+        assert_eq!(store.list_views().unwrap().len(), 1);
+
+        // Clearing all remaining history preserves saved views.
+        let rest = store.clear_history(None).unwrap();
+        assert_eq!(
+            rest,
+            HistoryClearStats {
+                targets: 1,
+                queries: 1,
+                segments: 1,
+                plans: 0,
+            }
+        );
+        assert!(store.list_summaries(t2).unwrap().is_empty());
+        assert_eq!(store.list_views().unwrap().len(), 1);
+        assert_eq!(store.list_views().unwrap()[0].name, "slow");
     }
 }

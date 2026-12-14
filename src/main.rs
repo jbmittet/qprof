@@ -25,7 +25,7 @@ use store::Store;
     name = "qprof",
     version,
     about = "TUI query-performance profiler and explorer for MySQL (performance_schema) and PostgreSQL (pg_stat_statements)",
-    after_help = "Connection examples (quote URLs: they often contain ? and &):\n  qprof --url 'mysql://user:pass@127.0.0.1:3306/app'\n  qprof --url 'postgres://user:pass@127.0.0.1:5432/app'\n  DATABASE_URL='postgres://user:pass@db.internal:5432/app' qprof\n  qprof --url 'postgres://db/app?sslmode=verify-full&sslrootcert=%2Fetc%2Fca.pem'\n  qprof --url 'mysql://db/app?root_cert_path=%2Fetc%2Fca.pem'\n  qprof --demo\n\nSettings (XDG default ~/.config/qprof/config.toml, or project-local ./qprof.toml):\n  use --config PATH (env QPROF_CONFIG) to pick a specific file\n  qprof settings save     # write the effective settings to the file\n  qprof settings flush    # restore the commented default template\n  (--config, --store, --refresh-secs and --max-rows work after subcommands too)\n\nSaved views:\n  qprof views export --out team-views.json\n  qprof views import team-views.json\n\nServer-side grants and settings are listed in README.md."
+    after_help = "Connection examples (quote URLs: they often contain ? and &):\n  qprof --url 'mysql://user:pass@127.0.0.1:3306/app'\n  qprof --url 'postgres://user:pass@127.0.0.1:5432/app'\n  DATABASE_URL='postgres://user:pass@db.internal:5432/app' qprof\n  qprof --url 'postgres://db/app?sslmode=verify-full&sslrootcert=%2Fetc%2Fca.pem'\n  qprof --url 'mysql://db/app?root_cert_path=%2Fetc%2Fca.pem'\n  qprof --demo\n\nSettings (XDG default ~/.config/qprof/config.toml, or project-local ./qprof.toml):\n  use --config PATH (env QPROF_CONFIG) to pick a specific file\n  qprof settings save     # write the effective settings to the file\n  qprof settings flush    # restore the commented default template\n  (--config, --store, --refresh-secs and --max-rows work after subcommands too)\n\nSaved views & history:\n  qprof views export --out team-views.json\n  qprof views import team-views.json\n  qprof history clear     # delete recorded history & plans (preserves saved views)\n\nServer-side grants and settings are listed in README.md."
 )]
 struct Cli {
     /// Connection URL. Also read from DATABASE_URL.
@@ -67,10 +67,25 @@ enum Command {
         #[command(subcommand)]
         cmd: ViewsCmd,
     },
+    /// Manage recorded query performance history without starting the TUI.
+    History {
+        #[command(subcommand)]
+        cmd: HistoryCmd,
+    },
     /// Save or reset the TOML settings file without starting the TUI.
     Settings {
         #[command(subcommand)]
         cmd: SettingsCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum HistoryCmd {
+    /// Delete recorded query history and plan versions (preserves saved views) and compact the database.
+    Clear {
+        /// Only clear history for a single target key (e.g. postgres://host:5432/db).
+        #[arg(long, value_name = "TARGET")]
+        target: Option<String>,
     },
 }
 
@@ -130,6 +145,9 @@ fn main() -> Result<()> {
 
     if let Some(Command::Views { cmd }) = command {
         return run_views(&store, cmd);
+    }
+    if let Some(Command::History { cmd }) = command {
+        return run_history(&mut store, cmd);
     }
 
     // `--demo`, `--engine demo` and a `demo` URL select the synthetic dataset,
@@ -344,6 +362,36 @@ fn run_settings(cli: &Cli, cmd: &SettingsCmd) -> Result<()> {
     Ok(())
 }
 
+fn run_history(store: &mut Store, cmd: HistoryCmd) -> Result<()> {
+    match cmd {
+        HistoryCmd::Clear { target } => {
+            let stats = store.clear_history(target.as_deref())?;
+            if stats.targets == 0 {
+                if let Some(key) = target {
+                    bail!(
+                        "no recorded history for target {key:?} in {}",
+                        store.path().display()
+                    );
+                }
+                println!(
+                    "No recorded history in {} (saved views untouched).",
+                    store.path().display()
+                );
+            } else {
+                println!(
+                    "Cleared history in {} (saved views preserved): {} target(s), {} query digest(s), {} segment(s), {} plan version(s) removed; database compacted.",
+                    store.path().display(),
+                    stats.targets,
+                    stats.queries,
+                    stats.segments,
+                    stats.plans,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn run_views(store: &Store, cmd: ViewsCmd) -> Result<()> {
     match cmd {
         ViewsCmd::List { json } => {
@@ -468,5 +516,34 @@ mod settings_cli_tests {
                 cmd: SettingsCmd::Save
             })
         ));
+    }
+
+    #[test]
+    fn parses_history_clear_subcommand() {
+        let cli = Cli::try_parse_from(["qprof", "history", "clear"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::History {
+                cmd: HistoryCmd::Clear { target: None }
+            })
+        ));
+
+        let cli = Cli::try_parse_from([
+            "qprof",
+            "history",
+            "clear",
+            "--target",
+            "postgres://db:5432/app",
+            "--store",
+            "custom.sqlite3",
+        ])
+        .unwrap();
+        assert_eq!(cli.store, Some(PathBuf::from("custom.sqlite3")));
+        match cli.command {
+            Some(Command::History {
+                cmd: HistoryCmd::Clear { target },
+            }) => assert_eq!(target.as_deref(), Some("postgres://db:5432/app")),
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }
