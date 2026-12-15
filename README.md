@@ -1093,9 +1093,10 @@ notes it in the status line. Views never contain credentials.
   lookups when opening details also block briefly.
 - **Top-N fetch.** Only the top `--max-rows` aggregates by total time are
   fetched from the server (default 5000; `[fetch].max_rows`). Filtering and
-  sorting happen over that set. The Sessions tab is separately capped at 500
-  rows, saved views are not capped, and the demo always returns its fixed
-  21-row dataset without applying `--max-rows`.
+  sorting happen over that set, and `--demo` applies the same cap to its
+  21-row dataset so you can test `--max-rows` and the `⚠ capped` badge locally.
+  The Sessions tab is separately capped at 500 rows, and saved views are not
+  capped.
 - **Rates need two snapshots.** `Calls/s` and `Time/s` are empty until the
   second refresh, and they cover only the last interval; there is no longer
   history of rates.

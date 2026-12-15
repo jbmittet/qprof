@@ -64,7 +64,8 @@ fn main() -> Result<()> {
         Store::open(&settings.store_path)?
     };
     let (source, profile, connection_label, target_key) = if demo_mode {
-        let source: Box<dyn db::QuerySource> = Box::new(db::demo::DemoSource::new());
+        let source: Box<dyn db::QuerySource> =
+            Box::new(db::demo::DemoSource::with_max_rows(settings.max_rows));
         if cli.store.is_some() {
             store.enable_demo_history()?;
         }

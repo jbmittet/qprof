@@ -197,3 +197,17 @@ fn demo_plan_uses_lexer_aware_clause_scanning() {
     assert!(report.lines.iter().any(|l| l.contains("Sort")));
     assert!(report.lines.iter().any(|l| l.contains("Limit")));
 }
+
+#[test]
+fn demo_source_respects_max_rows_and_sets_truncated() {
+    let mut full = DemoSource::with_max_rows(100);
+    let all = full.fetch_queries().unwrap();
+    assert!(!all.truncated);
+    assert!(all.rows.len() > 2);
+
+    let mut capped = DemoSource::with_max_rows(2);
+    let batch = capped.fetch_queries().unwrap();
+    assert!(batch.truncated);
+    assert_eq!(batch.rows.len(), 2);
+    assert!(batch.rows[0].total_time_ms >= batch.rows[1].total_time_ms);
+}

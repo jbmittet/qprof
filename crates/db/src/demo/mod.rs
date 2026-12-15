@@ -3,8 +3,8 @@ mod schemas;
 #[cfg(test)]
 mod tests;
 
-use crate::postgres::postgres_json_plan_report;
-use crate::{QueryBatch, QuerySource};
+use crate::pg_plan::postgres_json_plan_report;
+use crate::{DEFAULT_MAX_ROWS, QueryBatch, QuerySource};
 use anyhow::Result;
 use chrono::{Duration, Utc};
 use plan::{demo_short_plan, long_demo_plan, long_demo_row};
@@ -24,13 +24,19 @@ pub struct DemoSource {
     /// Counters grow with wall time since this instant, so rates (which use
     /// the real time between refreshes) are stable whatever the interval.
     started: std::time::Instant,
+    max_rows: usize,
 }
 
 impl DemoSource {
     pub fn new() -> Self {
+        Self::with_max_rows(DEFAULT_MAX_ROWS)
+    }
+
+    pub fn with_max_rows(max_rows: usize) -> Self {
         Self {
             tick: 0,
             started: std::time::Instant::now(),
+            max_rows,
         }
     }
 }
@@ -411,10 +417,12 @@ impl QuerySource for DemoSource {
             })
             .collect();
         rows.push(long_demo_row(now, self.tick));
-        Ok(QueryBatch {
-            rows,
-            truncated: false,
-        })
+        let truncated = rows.len() > self.max_rows;
+        if truncated {
+            rows.sort_by(|a, b| b.total_time_ms.total_cmp(&a.total_time_ms));
+            rows.truncate(self.max_rows);
+        }
+        Ok(QueryBatch { rows, truncated })
     }
 
     fn fetch_sessions(&mut self) -> Result<Vec<SessionRow>> {
