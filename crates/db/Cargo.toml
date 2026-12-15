@@ -4,6 +4,7 @@ description = "MySQL / PostgreSQL / demo query-performance sources for qprof"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [dependencies]
 qprof_core.workspace = true

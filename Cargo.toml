@@ -5,6 +5,7 @@ members = ["crates/core", "crates/db"]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
+license = "GPL-3.0-only"
 
 [workspace.dependencies]
 qprof_core = { path = "crates/core" }
@@ -25,6 +26,7 @@ name = "qprof"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "TUI query-performance profiler and explorer for MySQL (performance_schema) and PostgreSQL (pg_stat_statements)"
 
 [dependencies]

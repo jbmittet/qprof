@@ -1,0 +1,31 @@
+name: CLA Check
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  check-cla:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify CLA agreement
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            if (pr.user.login === context.repo.owner) {
+              core.info('Repository owner — skipping CLA check.');
+              return;
+            }
+            const body = pr.body || '';
+            const agreed = /- \[[xX]\] I have read and agree to the \[Contributor License Agreement\]/i.test(body);
+            if (!agreed) {
+              core.setFailed(
+                'Please read CLA.md (or CLA-ENTITY.md) and check the Contributor License Agreement box in the PR description.'
+              );
+              return;
+            }
+            core.info('CLA agreement verified.');

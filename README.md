@@ -1151,3 +1151,12 @@ ARCHITECTURE.md   workspace layering, coalescing pipeline & SQLite ER diagrams
 qprof.toml.sample committed settings template (all defaults)
 qprof.toml        optional project-local settings override (git-ignored)
 ```
+
+## License
+
+Copyright (C) 2026 Jean-Baptiste Mittet
+
+This project is licensed under the [GNU General Public License v3.0](./LICENSE) (`GPL-3.0-only`).
+
+- **Use & contributions:** Free to use (including at work), modify, and share under GPLv3. Contributors agree to our [Individual CLA](./CLA.md) (or [Entity CLA](./CLA-ENTITY.md) for corporate contributions).
+- **Commercial licensing:** To use this code in a proprietary/closed-source product, contact `licensing@qprof.dev` for a commercial license.
