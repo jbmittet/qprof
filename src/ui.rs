@@ -633,6 +633,14 @@ fn draw_queries(f: &mut Frame, app: &App, state: &mut TableState, area: Rect) ->
     }
     title.push(' ');
     let mut title_spans = vec![Span::styled(title, Style::default().fg(ACCENT))];
+    if app.queries_truncated {
+        title_spans.push(Span::styled(
+            format!("· ⚠ capped at {} (--max-rows) ", app.max_rows),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
     if !hidden.is_empty() {
         title_spans.push(Span::styled(
             format!("· ⚠ {} hidden (s, h/H) ", hidden.len()),
@@ -3849,7 +3857,7 @@ mod tests {
     }
 
     impl qprof_db::QuerySource for SlowDemo {
-        fn fetch_queries(&mut self) -> anyhow::Result<Vec<QueryRow>> {
+        fn fetch_queries(&mut self) -> anyhow::Result<qprof_db::QueryBatch> {
             std::thread::sleep(self.delay);
             self.inner.fetch_queries()
         }
@@ -4183,7 +4191,7 @@ mod tests {
             inner: DemoSource,
         }
         impl qprof_db::QuerySource for FlakySource {
-            fn fetch_queries(&mut self) -> anyhow::Result<Vec<QueryRow>> {
+            fn fetch_queries(&mut self) -> anyhow::Result<qprof_db::QueryBatch> {
                 if self.fail {
                     anyhow::bail!("connection timed out");
                 }
@@ -4227,5 +4235,48 @@ mod tests {
         assert!(!fx.app.status_is_error);
         let screen = render(&mut fx, 140, 40);
         assert!(screen.contains("STALE (refresh failed)"));
+    }
+
+    #[test]
+    fn queries_title_shows_warning_when_snapshot_is_truncated() {
+        struct TruncatedSource(DemoSource);
+        impl qprof_db::QuerySource for TruncatedSource {
+            fn fetch_queries(&mut self) -> anyhow::Result<qprof_db::QueryBatch> {
+                let mut batch = self.0.fetch_queries()?;
+                batch.truncated = true;
+                Ok(batch)
+            }
+            fn fetch_sessions(
+                &mut self,
+            ) -> anyhow::Result<Vec<qprof_core::model::SessionRow>> {
+                self.0.fetch_sessions()
+            }
+            fn fetch_table_schemas(
+                &mut self,
+                tables: &[String],
+                default_schema: Option<&str>,
+            ) -> anyhow::Result<Vec<qprof_core::model::TableSchema>> {
+                self.0.fetch_table_schemas(tables, default_schema)
+            }
+            fn explain_query(
+                &mut self,
+                row: &QueryRow,
+            ) -> anyhow::Result<qprof_core::model::PlanReport> {
+                self.0.explain_query(row)
+            }
+        }
+
+        let mut fx = fixture_with(
+            DbHandle::inline(Box::new(TruncatedSource(DemoSource::new()))),
+            SourceProfile::DEMO,
+            StartupSettings {
+                max_rows: 500,
+                auto_refresh: false,
+                ..Default::default()
+            },
+        );
+        assert!(fx.app.queries_truncated);
+        let screen = render(&mut fx, 140, 40);
+        assert!(screen.contains("capped at 500 (--max-rows)"), "{screen}");
     }
 }

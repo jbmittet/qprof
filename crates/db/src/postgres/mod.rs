@@ -3,8 +3,8 @@ mod plan;
 pub use plan::{postgres_json_plan_report, postgres_json_plan_signature, postgres_plan_report};
 
 use crate::{
-    DEFAULT_CONNECT_TIMEOUT, DEFAULT_KEEPALIVE_IDLE, DEFAULT_STATEMENT_TIMEOUT_MS, QuerySource,
-    Reconnectable, with_reconnect_retry,
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_KEEPALIVE_IDLE, DEFAULT_STATEMENT_TIMEOUT_MS, QueryBatch,
+    QuerySource, Reconnectable, with_reconnect_retry,
 };
 use anyhow::{Context, Result, bail};
 use postgres::{Client, IsolationLevel, Row};
@@ -48,7 +48,7 @@ impl PostgresSource {
         Ok(())
     }
 
-    fn fetch_queries_inner(&mut self) -> Result<Vec<QueryRow>> {
+    fn fetch_queries_inner(&mut self) -> Result<QueryBatch> {
         let (total, max) = if self.modern_timing {
             ("total_exec_time", "max_exec_time")
         } else {
@@ -71,16 +71,18 @@ impl PostgresSource {
              ORDER BY s.{total} DESC
              LIMIT $1"
         );
+        let fetch_limit = i64::try_from(self.max_rows.saturating_add(1)).unwrap_or(i64::MAX);
         let rows = self
             .client
-            .query(&sql, &[&(self.max_rows as i64)])
+            .query(&sql, &[&fetch_limit])
             .context(
                 "reading pg_stat_statements (install it with CREATE EXTENSION pg_stat_statements, \
              and make sure it is in shared_preload_libraries)",
             )?;
 
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
+        let truncated = rows.len() > self.max_rows;
+        let mut out = Vec::with_capacity(rows.len().min(self.max_rows));
+        for row in rows.into_iter().take(self.max_rows) {
             let query = opt_string(&row, 1).unwrap_or_default();
             if query.trim().is_empty() {
                 continue;
@@ -125,7 +127,10 @@ impl PostgresSource {
                 interval: None,
             });
         }
-        Ok(out)
+        Ok(QueryBatch {
+            rows: out,
+            truncated,
+        })
     }
 
     fn fetch_sessions_inner(&mut self) -> Result<Vec<SessionRow>> {
@@ -437,7 +442,7 @@ impl Reconnectable for PostgresSource {
 }
 
 impl QuerySource for PostgresSource {
-    fn fetch_queries(&mut self) -> Result<Vec<QueryRow>> {
+    fn fetch_queries(&mut self) -> Result<QueryBatch> {
         with_reconnect_retry(self, "query refresh", Self::fetch_queries_inner)
     }
 

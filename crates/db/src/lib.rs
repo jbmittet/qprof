@@ -54,6 +54,14 @@ where
     }
 }
 
+/// One fetched snapshot of aggregated query rows plus whether the server had
+/// additional rows beyond `max_rows`.
+#[derive(Debug, Clone, Default)]
+pub struct QueryBatch {
+    pub rows: Vec<QueryRow>,
+    pub truncated: bool,
+}
+
 /// A connected database that can expose query-performance aggregates and live
 /// sessions. `Send` so it can be moved to the background worker
 /// (see [`worker::DbHandle`]).
@@ -61,7 +69,7 @@ pub trait QuerySource: Send {
     /// Aggregated statement statistics. MySQL:
     /// `performance_schema.events_statements_summary_by_digest`;
     /// PostgreSQL: `pg_stat_statements`.
-    fn fetch_queries(&mut self) -> Result<Vec<QueryRow>>;
+    fn fetch_queries(&mut self) -> Result<QueryBatch>;
 
     /// Live sessions. MySQL: `performance_schema.threads`;
     /// PostgreSQL: `pg_stat_activity`.

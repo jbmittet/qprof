@@ -6,7 +6,7 @@ pub use plan::{
 
 use crate::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_IO_TIMEOUT, DEFAULT_KEEPALIVE_IDLE,
-    DEFAULT_STATEMENT_TIMEOUT_MS, QuerySource, Reconnectable, with_reconnect_retry,
+    DEFAULT_STATEMENT_TIMEOUT_MS, QueryBatch, QuerySource, Reconnectable, with_reconnect_retry,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
@@ -88,12 +88,13 @@ impl MySqlSource {
         }
     }
 
-    fn fetch_queries_inner(&mut self) -> Result<Vec<QueryRow>> {
+    fn fetch_queries_inner(&mut self) -> Result<QueryBatch> {
         let sample_col = if self.has_sample_text {
             ", QUERY_SAMPLE_TEXT"
         } else {
             ""
         };
+        let fetch_limit = self.max_rows.saturating_add(1);
         let sql = format!(
             "SELECT SCHEMA_NAME, DIGEST, DIGEST_TEXT, COUNT_STAR, SUM_TIMER_WAIT,
                     SUM_ROWS_SENT, SUM_ROWS_EXAMINED, SUM_NO_INDEX_USED,
@@ -103,16 +104,16 @@ impl MySqlSource {
              FROM performance_schema.events_statements_summary_by_digest
              WHERE DIGEST IS NOT NULL AND DIGEST_TEXT IS NOT NULL
              ORDER BY SUM_TIMER_WAIT DESC
-             LIMIT {}",
-            self.max_rows
+             LIMIT {fetch_limit}"
         );
         let rows: Vec<Row> = self.conn.query(sql).context(
             "reading performance_schema.events_statements_summary_by_digest \
                       (is performance_schema enabled and do you have SELECT on it?)",
         )?;
 
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
+        let truncated = rows.len() > self.max_rows;
+        let mut out = Vec::with_capacity(rows.len().min(self.max_rows));
+        for row in rows.into_iter().take(self.max_rows) {
             let v = row.unwrap();
             let ctx = "reading digest summary";
             let query = as_string(row_cell(&v, 2, ctx)?).unwrap_or_default();
@@ -168,7 +169,10 @@ impl MySqlSource {
                 interval: None,
             });
         }
-        Ok(out)
+        Ok(QueryBatch {
+            rows: out,
+            truncated,
+        })
     }
 
     fn fetch_sessions_inner(&mut self) -> Result<Vec<SessionRow>> {
@@ -445,16 +449,24 @@ impl MySqlSource {
         let result = self.explain_any_format(&sql);
         // When TREE succeeded, also fetch the lightweight JSON signature so
         // plan hashes match background history checks 100% consistently.
-        let json_sig = match &result {
-            Ok((report, _)) if report.signature.is_none() => self
+        // Surface transport errors instead of swallowing them so reconnect-retry
+        // runs and the connection is never left out of sync.
+        let json_sig_result: Result<Option<qprof_core::history::PlanSignature>> = match &result {
+            Ok((report, _)) if report.signature.is_none() => match self
                 .conn
                 .query::<Row, _>(format!("EXPLAIN FORMAT=JSON {sql}"))
-                .ok()
-                .and_then(|rows| mysql_json_plan_signature(&mysql_rows_text(rows)).ok()),
-            _ => None,
+            {
+                Ok(rows) => Ok(mysql_json_plan_signature(&mysql_rows_text(rows)).ok()),
+                Err(err) if is_mysql_driver_transport_error(&err) => {
+                    Err(err).context("fetching EXPLAIN FORMAT=JSON signature")
+                }
+                Err(_) => Ok(None),
+            },
+            _ => Ok(None),
         };
         self.restore_initial_db(switched);
         let (mut report, format) = result?;
+        let json_sig = json_sig_result?;
         if report.signature.is_none() {
             report.signature = json_sig;
         }
@@ -685,7 +697,7 @@ impl Reconnectable for MySqlSource {
 }
 
 impl QuerySource for MySqlSource {
-    fn fetch_queries(&mut self) -> Result<Vec<QueryRow>> {
+    fn fetch_queries(&mut self) -> Result<QueryBatch> {
         with_reconnect_retry(self, "query refresh", Self::fetch_queries_inner)
     }
 

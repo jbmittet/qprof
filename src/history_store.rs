@@ -8,8 +8,8 @@
 use crate::store::Store;
 use anyhow::{Context, Result};
 use qprof_core::history::{
-    DeltaOutcome, DigestIdentity, MetricSegment, PlanSignature, PlanSource, PlanVersion,
-    RawCounters, diff_counters, diff_signatures, should_merge_segment,
+    DeltaOutcome, DigestIdentity, MAX_COALESCE_GAP_SECS, MetricSegment, PlanSignature, PlanSource,
+    PlanVersion, RawCounters, diff_counters, diff_signatures, should_merge_segment,
 };
 use qprof_core::model::{Engine, QueryRow};
 use qprof_db::demo::DemoHistorySeed;
@@ -231,35 +231,52 @@ impl Store {
                 if now_ts < prev.captured_at {
                     continue;
                 }
-                match diff_counters(&prev, &curr) {
-                    DeltaOutcome::Idle => {
-                        update_last_raw(&tx, stored.id, row, &curr)?;
-                    }
-                    DeltaOutcome::Reset => {
-                        insert_segment(&tx, stored.id, &MetricSegment::reset_marker(now_ts))?;
-                        update_last_raw(&tx, stored.id, row, &curr)?;
-                        summary.resets += 1;
-                        regime_changed = true;
-                    }
-                    DeltaOutcome::Active(delta) => {
+                // After an unobserved gap longer than MAX_COALESCE_GAP_SECS
+                // (e.g. app closed overnight, network partition, or top-N
+                // eviction), re-baseline `last_raw` rather than smearing an
+                // hours-long delta into a flat segment with misleading rates.
+                if now_ts.saturating_sub(prev.captured_at) > MAX_COALESCE_GAP_SECS {
+                    update_last_raw(&tx, stored.id, row, &curr)?;
+                    if curr.calls != prev.calls {
                         active_now = true;
-                        let latest_seg = load_latest_segment(&tx, stored.id)?;
-                        let latest_plan_ts: Option<i64> = tx
-                            .query_row(
-                                "SELECT MAX(captured_at) FROM plan_versions WHERE query_id = ?1",
-                                params![stored.id],
-                                |r| r.get(0),
-                            )
-                            .optional()?
-                            .flatten();
+                    }
+                } else {
+                    match diff_counters(&prev, &curr) {
+                        DeltaOutcome::Idle => {
+                            update_last_raw(&tx, stored.id, row, &curr)?;
+                        }
+                        DeltaOutcome::Reset => {
+                            insert_segment(&tx, stored.id, &MetricSegment::reset_marker(now_ts))?;
+                            update_last_raw(&tx, stored.id, row, &curr)?;
+                            summary.resets += 1;
+                            regime_changed = true;
+                        }
+                        DeltaOutcome::Active(delta) => {
+                            active_now = true;
+                            let latest_seg = load_latest_segment(&tx, stored.id)?;
+                            let latest_plan_ts: Option<i64> = tx
+                                .query_row(
+                                    "SELECT MAX(captured_at) FROM plan_versions WHERE query_id = ?1",
+                                    params![stored.id],
+                                    |r| r.get(0),
+                                )
+                                .optional()?
+                                .flatten();
 
-                        if let Some(mut open) = latest_seg {
-                            let plan_changed_since = latest_plan_ts
-                                .is_some_and(|pt| pt > open.started_at && pt >= open.ended_at);
-                            if should_merge_segment(&open, &delta, now_ts, plan_changed_since) {
-                                open.merge_delta(&delta, now_ts);
-                                update_segment(&tx, &open)?;
-                                summary.merged_segments += 1;
+                            if let Some(mut open) = latest_seg {
+                                let plan_changed_since = latest_plan_ts
+                                    .is_some_and(|pt| pt > open.started_at && pt >= open.ended_at);
+                                if should_merge_segment(&open, &delta, now_ts, plan_changed_since) {
+                                    open.merge_delta(&delta, now_ts);
+                                    update_segment(&tx, &open)?;
+                                    summary.merged_segments += 1;
+                                } else {
+                                    let seg =
+                                        MetricSegment::from_delta(prev.captured_at, now_ts, &delta);
+                                    insert_segment(&tx, stored.id, &seg)?;
+                                    summary.new_segments += 1;
+                                    regime_changed = true;
+                                }
                             } else {
                                 let seg =
                                     MetricSegment::from_delta(prev.captured_at, now_ts, &delta);
@@ -267,13 +284,8 @@ impl Store {
                                 summary.new_segments += 1;
                                 regime_changed = true;
                             }
-                        } else {
-                            let seg = MetricSegment::from_delta(prev.captured_at, now_ts, &delta);
-                            insert_segment(&tx, stored.id, &seg)?;
-                            summary.new_segments += 1;
-                            regime_changed = true;
+                            update_last_raw(&tx, stored.id, row, &curr)?;
                         }
-                        update_last_raw(&tx, stored.id, row, &curr)?;
                     }
                 }
             } else {
@@ -1495,5 +1507,40 @@ mod tests {
 
         // Unwatched orphan query and its old plan were completely pruned.
         assert!(store.load_history(q_orphan, None).unwrap().is_none());
+    }
+
+    #[test]
+    fn record_refresh_rebaselines_after_long_unobserved_gap_without_smearing() {
+        let mut store = Store::open_in_memory().unwrap();
+        let target = store
+            .ensure_target("mysql://db:3306/shop", Some(Engine::MySql), "shop", 1_000)
+            .unwrap();
+        let r0 = sample_row(100, 1_000.0, 10_000, 100, 0);
+        store.set_watched(target, &r0, true, 1_000).unwrap();
+        store.record_refresh(target, &[r0], 1_000, 300).unwrap();
+
+        // 4 hours later: counters grew heavily while unobserved; must re-baseline
+        // instead of creating a 4-hour smeared segment, while still scheduling a
+        // plan check for watched queries whose calls advanced.
+        let r1 = sample_row(5_100, 501_000.0, 500_010_000, 5_100, 5_000);
+        let after_gap = 1_000 + 4 * 3_600;
+        let res = store.record_refresh(target, &[r1], after_gap, 300).unwrap();
+        assert_eq!(res.new_segments, 0);
+        assert_eq!(res.merged_segments, 0);
+        assert_eq!(res.plan_check_candidates.len(), 1);
+
+        // The next normal 30-second interval records cleanly from the new baseline.
+        let r2 = sample_row(5_200, 502_000.0, 500_020_000, 5_200, 5_000);
+        let res2 = store
+            .record_refresh(target, &[r2], after_gap + 30, 300)
+            .unwrap();
+        assert_eq!(res2.new_segments, 1);
+
+        let qid = store.list_summaries(target).unwrap()[0].query_id;
+        let hist = store.load_history(qid, None).unwrap().unwrap();
+        assert_eq!(hist.segments.len(), 1);
+        assert_eq!(hist.segments[0].started_at, after_gap);
+        assert_eq!(hist.segments[0].ended_at, after_gap + 30);
+        assert_eq!(hist.segments[0].calls, 100);
     }
 }

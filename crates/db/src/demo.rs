@@ -1,4 +1,4 @@
-use crate::QuerySource;
+use crate::{QueryBatch, QuerySource};
 use crate::postgres::postgres_json_plan_report;
 use anyhow::Result;
 use chrono::{Duration, Utc};
@@ -335,7 +335,7 @@ const DEMO_QUERIES: &[DemoStat] = &[
 ];
 
 impl QuerySource for DemoSource {
-    fn fetch_queries(&mut self) -> Result<Vec<QueryRow>> {
+    fn fetch_queries(&mut self) -> Result<QueryBatch> {
         self.tick = self.tick.wrapping_add(1);
         let now = Utc::now();
         let running_secs = self.started.elapsed().as_secs_f64();
@@ -410,7 +410,10 @@ impl QuerySource for DemoSource {
             })
             .collect();
         rows.push(long_demo_row(now, self.tick));
-        Ok(rows)
+        Ok(QueryBatch {
+            rows,
+            truncated: false,
+        })
     }
 
     fn fetch_sessions(&mut self) -> Result<Vec<SessionRow>> {
@@ -1904,7 +1907,7 @@ mod tests {
     #[test]
     fn demo_explain_accepts_select_and_rejects_ddl() {
         let mut source = DemoSource::new();
-        let rows = source.fetch_queries().unwrap();
+        let rows = source.fetch_queries().unwrap().rows;
         let select = rows
             .iter()
             .find(|r| r.query.starts_with("SELECT"))
@@ -1932,7 +1935,7 @@ mod tests {
     #[test]
     fn long_demo_plan_has_estimated_cost_breakdown() {
         let mut source = DemoSource::new();
-        let rows = source.fetch_queries().unwrap();
+        let rows = source.fetch_queries().unwrap().rows;
         let long = rows
             .iter()
             .find(|row| row.query.contains("warehouse.fact_sales"))
@@ -2003,7 +2006,7 @@ mod tests {
     #[test]
     fn demo_plan_filter_reflects_the_query() {
         let mut source = DemoSource::new();
-        let rows = source.fetch_queries().unwrap();
+        let rows = source.fetch_queries().unwrap().rows;
         let payments = rows
             .iter()
             .find(|r| r.query.contains("payments.charges"))
@@ -2025,9 +2028,9 @@ mod tests {
     #[test]
     fn demo_counters_never_decrease_and_some_grow() {
         let mut source = DemoSource::new();
-        let first = source.fetch_queries().unwrap();
+        let first = source.fetch_queries().unwrap().rows;
         std::thread::sleep(std::time::Duration::from_millis(400));
-        let second = source.fetch_queries().unwrap();
+        let second = source.fetch_queries().unwrap().rows;
         assert_eq!(first.len(), second.len());
         for (a, b) in first.iter().zip(&second) {
             assert_eq!(a.digest, b.digest);

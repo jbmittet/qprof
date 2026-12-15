@@ -204,6 +204,9 @@ pub struct App {
     pub tab: Tab,
     pub rows_all: Vec<QueryRow>,
     pub rows: Vec<QueryRow>,
+    /// True when the latest snapshot hit `max_rows` and additional digests exist
+    /// on the server beyond the fetched cap.
+    pub queries_truncated: bool,
     pub sessions: Vec<SessionRow>,
     pub views: Vec<SavedView>,
     pub history_items: Vec<TrackedQuerySummary>,
@@ -321,6 +324,7 @@ impl App {
             tab: startup.tab,
             rows_all: Vec::new(),
             rows: Vec::new(),
+            queries_truncated: false,
             sessions: Vec::new(),
             views: Vec::new(),
             history_items: Vec::new(),
@@ -451,7 +455,9 @@ impl App {
         if self.pending.queries == Some(id) {
             self.pending.queries = None;
             match result {
-                Ok(DbPayload::Queries(mut rows)) => {
+                Ok(DbPayload::Queries(batch)) => {
+                    let mut rows = batch.rows;
+                    self.queries_truncated = batch.truncated;
                     let n = rows.len();
                     // Rates use the real time between snapshots, which differs
                     // from the configured interval after `r` or a pause.

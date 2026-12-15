@@ -2,18 +2,24 @@
 //!
 //! The TUI sends a [`DbRequest`] and later drains [`DbResponse`]s from
 //! [`DbHandle::try_recv`]; every request gets exactly one response, matched by
-//! its [`RequestId`]. The background worker owns the connection, so requests
-//! are executed one at a time in submission order.
+//! its [`RequestId`]. The background worker owns the connection and executes
+//! requests one at a time using a bounded two-tier priority queue:
+//! - Interactive requests (`Queries`, `Sessions`, `Explain`, `Schemas`) always
+//!   run ahead of queued background `ExplainForHistory` requests (FIFO within
+//!   each tier).
+//! - Duplicate queued `Queries` or `Sessions` refreshes coalesce so only the
+//!   latest pending refresh executes.
 //!
 //! [`DbHandle::inline`] executes each request synchronously inside `send`
 //! (the response is ready on the next `try_recv`). Tests use it to stay
 //! deterministic without a thread.
 
-use crate::QuerySource;
+use crate::{QueryBatch, QuerySource};
 use anyhow::{Result, anyhow};
 use qprof_core::model::{PlanReport, QueryRow, SessionRow, TableSchema};
 use std::collections::{HashSet, VecDeque};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -32,9 +38,15 @@ pub enum DbRequest {
     },
 }
 
+impl DbRequest {
+    fn is_background(&self) -> bool {
+        matches!(self, DbRequest::ExplainForHistory(_))
+    }
+}
+
 #[derive(Debug)]
 pub enum DbPayload {
-    Queries(Vec<QueryRow>),
+    Queries(QueryBatch),
     Sessions(Vec<SessionRow>),
     Plan(Box<PlanReport>),
     HistoryPlan(Box<PlanReport>),
@@ -54,14 +66,53 @@ pub struct DbHandle {
     mode: Mode,
 }
 
+/// Hard cap on pending queued requests so a slow or wedged server cannot grow
+/// the worker queue without bound.
+const MAX_QUEUED_REQUESTS: usize = 64;
+
+#[derive(Default)]
+struct QueueState {
+    interactive: VecDeque<(RequestId, DbRequest)>,
+    background: VecDeque<(RequestId, DbRequest)>,
+    closed: bool,
+    dead: bool,
+}
+
+impl QueueState {
+    fn len(&self) -> usize {
+        self.interactive.len() + self.background.len()
+    }
+
+    fn pop_next(&mut self) -> Option<(RequestId, DbRequest)> {
+        self.interactive
+            .pop_front()
+            .or_else(|| self.background.pop_front())
+    }
+}
+
+/// Marks the queue dead when the worker thread exits (normally or via panic)
+/// so subsequent `send()` calls fail immediately instead of enqueueing forever.
+struct WorkerExitGuard(Arc<(Mutex<QueueState>, Condvar)>);
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.0.lock() {
+            state.dead = true;
+            self.0.1.notify_all();
+        }
+    }
+}
+
 enum Mode {
     Thread {
-        tx: Sender<(RequestId, DbRequest)>,
+        queue: Arc<(Mutex<QueueState>, Condvar)>,
         rx: Receiver<DbResponse>,
         /// Requests sent but not yet answered; answered with an error if the
         /// worker disappears.
         outstanding: HashSet<RequestId>,
-        failed: VecDeque<RequestId>,
+        /// Responses generated locally without running on the worker (worker
+        /// gone, coalesced duplicate refresh, or queue full).
+        immediate: VecDeque<DbResponse>,
     },
     Inline {
         source: Box<dyn QuerySource>,
@@ -70,18 +121,55 @@ enum Mode {
 }
 
 const WORKER_GONE: &str = "database worker stopped unexpectedly";
+const REQUEST_SUPERSEDED: &str = "superseded by a newer refresh request";
+const QUEUE_FULL: &str = "database worker queue is full";
+
+impl Drop for DbHandle {
+    fn drop(&mut self) {
+        if let Mode::Thread { queue, .. } = &self.mode
+            && let Ok(mut state) = queue.0.lock()
+        {
+            state.closed = true;
+            queue.1.notify_all();
+        }
+    }
+}
 
 impl DbHandle {
-    /// Move `source` to a background thread. Dropping the handle closes the
-    /// request channel; the thread exits after finishing its current request
-    /// and is never joined, so quitting is not blocked by a slow query.
+    /// Move `source` to a background thread. Dropping the handle signals the
+    /// queue closed; the thread exits after finishing its current request and
+    /// is never joined, so quitting is not blocked by a slow query.
     pub fn spawn(mut source: Box<dyn QuerySource>) -> Result<Self> {
-        let (tx, req_rx) = mpsc::channel::<(RequestId, DbRequest)>();
+        let queue = Arc::new((Mutex::new(QueueState::default()), Condvar::new()));
+        let worker_queue = Arc::clone(&queue);
         let (resp_tx, rx) = mpsc::channel::<DbResponse>();
         thread::Builder::new()
             .name("db-worker".into())
             .spawn(move || {
-                for (id, request) in req_rx {
+                let _guard = WorkerExitGuard(Arc::clone(&worker_queue));
+                loop {
+                    let next = {
+                        let (lock, cvar) = &*worker_queue;
+                        let Ok(mut state) = lock.lock() else {
+                            break;
+                        };
+                        while state.interactive.is_empty()
+                            && state.background.is_empty()
+                            && !state.closed
+                        {
+                            let Ok(guard) = cvar.wait(state) else {
+                                return;
+                            };
+                            state = guard;
+                        }
+                        if state.closed {
+                            break;
+                        }
+                        state.pop_next()
+                    };
+                    let Some((id, request)) = next else {
+                        continue;
+                    };
                     let response = execute(source.as_mut(), id, request);
                     if resp_tx.send(response).is_err() {
                         break;
@@ -92,10 +180,10 @@ impl DbHandle {
         Ok(Self {
             next_id: 0,
             mode: Mode::Thread {
-                tx,
+                queue,
                 rx,
                 outstanding: HashSet::new(),
-                failed: VecDeque::new(),
+                immediate: VecDeque::new(),
             },
         })
     }
@@ -116,16 +204,54 @@ impl DbHandle {
         let id = RequestId(self.next_id);
         match &mut self.mode {
             Mode::Thread {
-                tx,
+                queue,
                 outstanding,
-                failed,
+                immediate,
                 ..
             } => {
-                if tx.send((id, request)).is_ok() {
-                    outstanding.insert(id);
-                } else {
-                    failed.push_back(id);
+                let (lock, cvar) = &**queue;
+                let Ok(mut state) = lock.lock() else {
+                    immediate.push_back(error_response(id, WORKER_GONE));
+                    return id;
+                };
+                if state.closed || state.dead {
+                    immediate.push_back(error_response(id, WORKER_GONE));
+                    return id;
                 }
+
+                // Coalesce duplicate queued Queries/Sessions refreshes so stale
+                // polls never pile up behind a slow server.
+                if matches!(request, DbRequest::Queries | DbRequest::Sessions)
+                    && let Some(pos) = state.interactive.iter().position(|(_, queued)| {
+                        std::mem::discriminant(queued) == std::mem::discriminant(&request)
+                    })
+                    && let Some((old_id, _)) = state.interactive.remove(pos)
+                {
+                    outstanding.remove(&old_id);
+                    immediate.push_back(error_response(old_id, REQUEST_SUPERSEDED));
+                }
+
+                // Enforce bounded queue capacity; interactive requests may evict
+                // the oldest queued background history EXPLAIN to stay responsive.
+                if state.len() >= MAX_QUEUED_REQUESTS {
+                    if !request.is_background()
+                        && let Some((evicted_id, _)) = state.background.pop_front()
+                    {
+                        outstanding.remove(&evicted_id);
+                        immediate.push_back(error_response(evicted_id, QUEUE_FULL));
+                    } else {
+                        immediate.push_back(error_response(id, QUEUE_FULL));
+                        return id;
+                    }
+                }
+
+                if request.is_background() {
+                    state.background.push_back((id, request));
+                } else {
+                    state.interactive.push_back((id, request));
+                }
+                outstanding.insert(id);
+                cvar.notify_one();
             }
             Mode::Inline { source, ready } => {
                 ready.push_back(execute(source.as_mut(), id, request));
@@ -141,11 +267,11 @@ impl DbHandle {
             Mode::Thread {
                 rx,
                 outstanding,
-                failed,
+                immediate,
                 ..
             } => {
-                if let Some(id) = failed.pop_front() {
-                    return Some(gone(id));
+                if let Some(resp) = immediate.pop_front() {
+                    return Some(resp);
                 }
                 match rx.try_recv() {
                     Ok(response) => {
@@ -156,7 +282,7 @@ impl DbHandle {
                     Err(TryRecvError::Disconnected) => {
                         let id = *outstanding.iter().min_by_key(|id| id.0)?;
                         outstanding.remove(&id);
-                        Some(gone(id))
+                        Some(error_response(id, WORKER_GONE))
                     }
                 }
             }
@@ -164,11 +290,11 @@ impl DbHandle {
     }
 }
 
-fn gone(id: RequestId) -> DbResponse {
+fn error_response(id: RequestId, message: &'static str) -> DbResponse {
     DbResponse {
         id,
         elapsed: Duration::ZERO,
-        result: Err(anyhow!(WORKER_GONE)),
+        result: Err(anyhow!(message)),
     }
 }
 
@@ -210,7 +336,7 @@ mod tests {
     }
 
     impl QuerySource for SlowSource {
-        fn fetch_queries(&mut self) -> Result<Vec<QueryRow>> {
+        fn fetch_queries(&mut self) -> Result<QueryBatch> {
             thread::sleep(self.delay);
             self.inner.fetch_queries()
         }
@@ -227,6 +353,10 @@ mod tests {
         fn explain_query(&mut self, row: &QueryRow) -> Result<PlanReport> {
             thread::sleep(self.delay);
             self.inner.explain_query(row)
+        }
+        fn explain_for_history(&mut self, row: &QueryRow) -> Result<PlanReport> {
+            thread::sleep(self.delay);
+            self.inner.explain_for_history(row)
         }
     }
 
@@ -255,7 +385,9 @@ mod tests {
         let id = handle.send(DbRequest::Queries);
         let response = handle.try_recv().expect("inline response");
         assert_eq!(response.id, id);
-        assert!(matches!(response.result, Ok(DbPayload::Queries(ref rows)) if !rows.is_empty()));
+        assert!(
+            matches!(response.result, Ok(DbPayload::Queries(ref batch)) if !batch.rows.is_empty())
+        );
         assert!(handle.try_recv().is_none());
     }
 
@@ -279,6 +411,62 @@ mod tests {
         let response = wait(&mut handle);
         assert_eq!(response.id, second);
         assert!(response.result.is_err());
+    }
+
+    #[test]
+    fn interactive_requests_preempt_queued_background_history_explains() {
+        let mut handle = DbHandle::spawn(slow(150)).unwrap();
+        let row = QueryRow {
+            digest: "d1".into(),
+            query: "SELECT id FROM orders WHERE id = ?".into(),
+            ..Default::default()
+        };
+        // Occupy the worker with one in-flight Queries request, then queue two
+        // background ExplainForHistory requests and an interactive Schemas lookup.
+        let in_flight = handle.send(DbRequest::Queries);
+        thread::sleep(Duration::from_millis(30));
+        let bg1 = handle.send(DbRequest::ExplainForHistory(Box::new(row.clone())));
+        let bg2 = handle.send(DbRequest::ExplainForHistory(Box::new(row)));
+        let interactive = handle.send(DbRequest::Schemas {
+            tables: vec!["orders".into()],
+            default_schema: None,
+        });
+
+        let r0 = wait(&mut handle);
+        assert_eq!(r0.id, in_flight);
+        // Interactive request must run BEFORE the two queued background EXPLAINs.
+        let r1 = wait(&mut handle);
+        assert_eq!(r1.id, interactive);
+        let r2 = wait(&mut handle);
+        assert_eq!(r2.id, bg1);
+        let r3 = wait(&mut handle);
+        assert_eq!(r3.id, bg2);
+    }
+
+    #[test]
+    fn duplicate_queued_refreshes_coalesce() {
+        let mut handle = DbHandle::spawn(slow(150)).unwrap();
+        let row = QueryRow {
+            digest: "d1".into(),
+            query: "SELECT id FROM orders WHERE id = ?".into(),
+            ..Default::default()
+        };
+        // Block the worker on an Explain so two queued Queries requests wait together.
+        let blocker = handle.send(DbRequest::Explain(Box::new(row)));
+        thread::sleep(Duration::from_millis(30));
+        let stale_q = handle.send(DbRequest::Queries);
+        let fresh_q = handle.send(DbRequest::Queries);
+
+        // The superseded refresh fails immediately without hitting the worker.
+        let superseded = handle.try_recv().expect("superseded response immediately");
+        assert_eq!(superseded.id, stale_q);
+        assert!(format!("{:#}", superseded.result.unwrap_err()).contains(REQUEST_SUPERSEDED));
+
+        let r_blocker = wait(&mut handle);
+        assert_eq!(r_blocker.id, blocker);
+        let r_fresh = wait(&mut handle);
+        assert_eq!(r_fresh.id, fresh_q);
+        assert!(matches!(r_fresh.result, Ok(DbPayload::Queries(_))));
     }
 
     #[test]
