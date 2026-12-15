@@ -1075,8 +1075,8 @@ src/              qprof binary (TUI)
   main.rs         CLI, settings/config resolution, connection setup, event loop
   app/            application state split by concern (mod, input, columns,
                   views, details, history, settings)
-  ui.rs           ratatui rendering (tables, popups, details)
-  ui_history.rs   History tab and interactive Query timeline Braille chart
+  ui/             ratatui rendering split by concern (mod, tables, popups,
+                  history + HistoryChartModel, tests)
   palette.rs      terminal colors for plan-step attribution
   tab.rs          top-level tabs
   clipboard.rs    OSC 52 / native clipboard copy

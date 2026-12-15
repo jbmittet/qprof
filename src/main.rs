@@ -7,7 +7,6 @@ mod palette;
 mod store;
 mod tab;
 mod ui;
-mod ui_history;
 
 use anyhow::{Context, Result, bail};
 use app::App;

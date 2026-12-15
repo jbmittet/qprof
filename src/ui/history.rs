@@ -1,7 +1,7 @@
 //! Rendering for the History tab and the interactive Query Timeline & Graph modal.
 
 use crate::app::{App, HistoryPanel, HistoryViewState};
-use crate::ui::{
+use super::{
     ACCENT, ERROR, MUTED, OK, SELECTED_BG, centered, overlay_message, right, single_line, truncate,
 };
 use chrono::{DateTime, Local};
@@ -9,6 +9,7 @@ use qprof_core::fmt::{fmt_compact, fmt_ms};
 use qprof_core::history::{
     HistoryMetric, MetricSegment, TimeRange, before_after_summary, sparkline_string,
 };
+use qprof_core::model::Metrics;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -255,42 +256,298 @@ fn draw_history_header(f: &mut Frame, state: &HistoryViewState, area: Rect) {
     f.render_widget(Paragraph::new(lines), area);
 }
 
-fn draw_history_chart(f: &mut Frame, app: &App, state: &HistoryViewState, area: Rect) {
-    let metric = state.active_metric();
+/// One vertical guide marker (plan version `P1`/`P2` or counter reset `R`) on
+/// the history chart.
+#[derive(Debug, Clone)]
+struct ChartMarker {
+    x: f64,
+    label: String,
+    selected: bool,
+    guide: Vec<(f64, f64)>,
+}
 
-    // Assign sequential `S1`, `S2`, … tags to active segments so the chart
-    // callout and bottom list share the exact same labels.
-    let mut seg_labels: Vec<String> = Vec::with_capacity(state.history.segments.len());
-    let mut active_num = 0usize;
-    for seg in &state.history.segments {
-        if seg.is_reset {
-            seg_labels.push("R".to_string());
-        } else {
-            active_num += 1;
-            seg_labels.push(format!("S{active_num}"));
+/// Pure, widget-independent view model for the History timeline chart:
+/// bounds, axis labels, step-plateau series, selection highlights, and markers.
+#[derive(Debug, Clone)]
+struct HistoryChartModel {
+    metric: HistoryMetric,
+    active_count: usize,
+    plan_count: usize,
+    callout: Option<String>,
+    x_bounds: [f64; 2],
+    y_bounds: [f64; 2],
+    x_labels: [String; 3],
+    y_labels: [String; 3],
+    line_pts: Vec<(f64, f64)>,
+    highlight_pts: Vec<(f64, f64)>,
+    bracket_guides: Vec<Vec<(f64, f64)>>,
+    plan_markers: Vec<ChartMarker>,
+    reset_markers: Vec<ChartMarker>,
+    floating_label: Option<(f64, f64, String)>,
+}
+
+impl HistoryChartModel {
+    fn build(state: &HistoryViewState, metrics: Metrics) -> Self {
+        let metric = state.active_metric();
+
+        // Assign sequential `S1`, `S2`, … tags to active segments so the chart
+        // callout and bottom list share the exact same labels.
+        let mut seg_labels: Vec<String> = Vec::with_capacity(state.history.segments.len());
+        let mut active_num = 0usize;
+        for seg in &state.history.segments {
+            if seg.is_reset {
+                seg_labels.push("R".to_string());
+            } else {
+                active_num += 1;
+                seg_labels.push(format!("S{active_num}"));
+            }
+        }
+
+        let active_points: Vec<(usize, &MetricSegment, f64)> = state
+            .history
+            .segments
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.is_reset)
+            .filter_map(|(i, s)| s.metric_value(metric).map(|v| (i, s, v)))
+            .collect();
+
+        let callout = selected_chart_callout(metrics, state, &seg_labels, metric);
+        let plan_count = state.history.plans.len();
+
+        if active_points.is_empty() {
+            return Self {
+                metric,
+                active_count: 0,
+                plan_count,
+                callout,
+                x_bounds: [0.0, 1.0],
+                y_bounds: [0.0, 1.0],
+                x_labels: [String::new(), String::new(), String::new()],
+                y_labels: [String::new(), String::new(), String::new()],
+                line_pts: Vec::new(),
+                highlight_pts: Vec::new(),
+                bracket_guides: Vec::new(),
+                plan_markers: Vec::new(),
+                reset_markers: Vec::new(),
+                floating_label: None,
+            };
+        }
+
+        // Collect X bounds across active segments, resets, and plan markers, then
+        // add ~4% horizontal padding so P1 and the latest segment stay off the axes.
+        let mut data_min = i64::MAX;
+        let mut data_max = i64::MIN;
+        let mut y_max = 0.0f64;
+        for (_, seg, val) in &active_points {
+            data_min = data_min.min(seg.started_at);
+            data_max = data_max.max(seg.ended_at);
+            if val.is_finite() {
+                y_max = y_max.max(*val);
+            }
+        }
+        for seg in &state.history.segments {
+            if seg.is_reset {
+                data_min = data_min.min(seg.started_at);
+                data_max = data_max.max(seg.ended_at);
+            }
+        }
+        for plan in &state.history.plans {
+            data_min = data_min.min(plan.captured_at);
+            data_max = data_max.max(plan.captured_at);
+        }
+        if data_min >= data_max {
+            data_min -= 30;
+            data_max += 30;
+        }
+        let span_secs = data_max - data_min;
+        let x_pad = (span_secs as f64 * 0.04).max(1.0);
+        let x_lo = data_min as f64 - x_pad;
+        let x_hi = data_max as f64 + x_pad;
+
+        let y_min = 0.0f64;
+        let y_top = match metric {
+            HistoryMetric::NoIndexPct | HistoryMetric::CacheHitPct => 100.0,
+            _ => {
+                if y_max <= 0.0 {
+                    1.0
+                } else {
+                    y_max * 1.22
+                }
+            }
+        };
+
+        // Build step-plateau coordinates for the full metric curve.
+        let mut line_pts: Vec<(f64, f64)> = Vec::with_capacity(active_points.len() * 2);
+        for (_, seg, val) in &active_points {
+            line_pts.push((seg.started_at as f64, *val));
+            if seg.ended_at > seg.started_at {
+                line_pts.push((seg.ended_at as f64, *val));
+            }
+        }
+
+        // Build highlighted curve & edge guides for the currently selected item.
+        let mut highlight_pts: Vec<(f64, f64)> = Vec::new();
+        let mut bracket_guides: Vec<Vec<(f64, f64)>> = Vec::new();
+        let mut floating_label: Option<(f64, f64, String)> = None;
+
+        match state.panel {
+            HistoryPanel::Plans => {
+                if let Some(plan) = state.history.plans.get(state.plan_selected) {
+                    let win_start = plan.captured_at;
+                    let win_end = state
+                        .history
+                        .plans
+                        .get(state.plan_selected + 1)
+                        .map(|next| next.captured_at)
+                        .unwrap_or(data_max);
+                    for (_, seg, val) in &active_points {
+                        let s = seg.started_at.max(win_start);
+                        let e = seg.ended_at.min(win_end);
+                        if e >= s {
+                            highlight_pts.push((s as f64, *val));
+                            if e > s {
+                                highlight_pts.push((e as f64, *val));
+                            }
+                        }
+                    }
+                }
+            }
+            HistoryPanel::Segments => {
+                if let Some(seg) = state.history.segments.get(state.segment_selected)
+                    && !seg.is_reset
+                {
+                    let tag = &seg_labels[state.segment_selected];
+                    if let Some(val) = seg.metric_value(metric) {
+                        highlight_pts.push((seg.started_at as f64, val));
+                        if seg.ended_at > seg.started_at {
+                            highlight_pts.push((seg.ended_at as f64, val));
+                        }
+                        bracket_guides.push(vec![
+                            (seg.started_at as f64, y_min),
+                            (seg.started_at as f64, val),
+                        ]);
+                        if seg.ended_at > seg.started_at {
+                            bracket_guides.push(vec![
+                                (seg.ended_at as f64, y_min),
+                                (seg.ended_at as f64, val),
+                            ]);
+                        }
+                        let mid_x = (seg.started_at as f64 + seg.ended_at as f64) / 2.0;
+                        floating_label =
+                            Some((mid_x, val, format!(" {tag}: {} ", metric.format_value(val))));
+                    } else {
+                        bracket_guides.push(vec![
+                            (seg.started_at as f64, y_min),
+                            (seg.started_at as f64, y_top),
+                        ]);
+                        if seg.ended_at > seg.started_at {
+                            bracket_guides.push(vec![
+                                (seg.ended_at as f64, y_min),
+                                (seg.ended_at as f64, y_top),
+                            ]);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Build vertical marker lines for plan versions and counter resets.
+        let plan_markers = state
+            .history
+            .plans
+            .iter()
+            .enumerate()
+            .map(|(idx, plan)| {
+                let x = plan.captured_at as f64;
+                ChartMarker {
+                    x,
+                    label: format!("P{}", idx + 1),
+                    selected: state.panel == HistoryPanel::Plans && idx == state.plan_selected,
+                    guide: vec![(x, y_min), (x, y_top)],
+                }
+            })
+            .collect();
+
+        let reset_markers = state
+            .history
+            .segments
+            .iter()
+            .enumerate()
+            .filter(|(_, seg)| seg.is_reset)
+            .map(|(idx, seg)| {
+                let x = seg.started_at as f64;
+                ChartMarker {
+                    x,
+                    label: "R".to_string(),
+                    selected: state.panel == HistoryPanel::Segments
+                        && idx == state.segment_selected,
+                    guide: vec![(x, y_min), (x, y_top)],
+                }
+            })
+            .collect();
+
+        let x_mid = data_min + span_secs / 2;
+        let x_labels = [
+            fmt_axis_time(data_min, span_secs),
+            fmt_axis_time(x_mid, span_secs),
+            fmt_axis_time(data_max, span_secs),
+        ];
+        let y_labels = [
+            metric.format_value(y_min),
+            metric.format_value((y_min + y_top) / 2.0),
+            metric.format_value(y_top),
+        ];
+
+        Self {
+            metric,
+            active_count: active_points.len(),
+            plan_count,
+            callout,
+            x_bounds: [x_lo, x_hi],
+            y_bounds: [y_min, y_top],
+            x_labels,
+            y_labels,
+            line_pts,
+            highlight_pts,
+            bracket_guides,
+            plan_markers,
+            reset_markers,
+            floating_label,
         }
     }
 
-    let active_points: Vec<(usize, &MetricSegment, f64)> = state
-        .history
-        .segments
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| !s.is_reset)
-        .filter_map(|(i, s)| s.metric_value(metric).map(|v| (i, s, v)))
-        .collect();
+    fn is_empty(&self) -> bool {
+        self.active_count == 0
+    }
 
-    let callout = selected_chart_callout(app, state, &seg_labels, metric);
+    fn map_x(&self, x: f64, plot: Rect) -> u16 {
+        let [lo, hi] = self.x_bounds;
+        let frac = ((x - lo) / (hi - lo)).clamp(0.0, 1.0);
+        plot.x + (frac * plot.width.saturating_sub(1) as f64).round() as u16
+    }
+
+    fn map_y(&self, y: f64, plot: Rect) -> u16 {
+        let [lo, hi] = self.y_bounds;
+        let frac = ((y - lo) / (hi - lo)).clamp(0.0, 1.0);
+        plot.bottom().saturating_sub(1)
+            - (frac * plot.height.saturating_sub(1) as f64).round() as u16
+    }
+}
+
+fn draw_history_chart(f: &mut Frame, app: &App, state: &HistoryViewState, area: Rect) {
+    let model = HistoryChartModel::build(state, app.profile.metrics);
+
     let mut title_spans = vec![Span::styled(
         format!(
             " {} · {} segment(s) · {} plan(s) ",
-            metric.label(),
-            active_points.len(),
-            state.history.plans.len()
+            model.metric.label(),
+            model.active_count,
+            model.plan_count
         ),
         Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
     )];
-    if let Some(text) = callout {
+    if let Some(text) = &model.callout {
         title_spans.push(Span::styled(
             format!("· ▸ {text} "),
             Style::default()
@@ -304,7 +561,7 @@ fn draw_history_chart(f: &mut Frame, app: &App, state: &HistoryViewState, area: 
         .border_style(Style::default().fg(MUTED))
         .title(Line::from(title_spans));
 
-    if active_points.is_empty() {
+    if model.is_empty() {
         f.render_widget(block, area);
         overlay_message(
             f,
@@ -314,147 +571,30 @@ fn draw_history_chart(f: &mut Frame, app: &App, state: &HistoryViewState, area: 
         return;
     }
 
-    // Collect X bounds across active segments, resets, and plan markers, then
-    // add ~4% horizontal padding so P1 and the latest segment stay off the axes.
-    let mut data_min = i64::MAX;
-    let mut data_max = i64::MIN;
-    let mut y_max = 0.0f64;
-    for (_, seg, val) in &active_points {
-        data_min = data_min.min(seg.started_at);
-        data_max = data_max.max(seg.ended_at);
-        if val.is_finite() {
-            y_max = y_max.max(*val);
-        }
-    }
-    for seg in &state.history.segments {
-        if seg.is_reset {
-            data_min = data_min.min(seg.started_at);
-            data_max = data_max.max(seg.ended_at);
-        }
-    }
-    for plan in &state.history.plans {
-        data_min = data_min.min(plan.captured_at);
-        data_max = data_max.max(plan.captured_at);
-    }
-    if data_min >= data_max {
-        data_min -= 30;
-        data_max += 30;
-    }
-    let span_secs = data_max - data_min;
-    let x_pad = (span_secs as f64 * 0.04).max(1.0);
-    let x_lo = data_min as f64 - x_pad;
-    let x_hi = data_max as f64 + x_pad;
-
-    let y_min = 0.0f64;
-    let y_top = match metric {
-        HistoryMetric::NoIndexPct | HistoryMetric::CacheHitPct => 100.0,
-        _ => {
-            if y_max <= 0.0 {
-                1.0
-            } else {
-                y_max * 1.22
-            }
-        }
-    };
-
-    // Build step-plateau coordinates for the full metric curve.
-    let mut line_pts: Vec<(f64, f64)> = Vec::with_capacity(active_points.len() * 2);
-    for (_, seg, val) in &active_points {
-        line_pts.push((seg.started_at as f64, *val));
-        if seg.ended_at > seg.started_at {
-            line_pts.push((seg.ended_at as f64, *val));
-        }
-    }
-
-    // Build highlighted curve & edge guides for the currently selected item.
-    let mut highlight_pts: Vec<(f64, f64)> = Vec::new();
-    let mut bracket_guides: Vec<Vec<(f64, f64)>> = Vec::new();
-    let mut floating_label: Option<(f64, f64, String)> = None;
-
-    match state.panel {
-        HistoryPanel::Plans => {
-            if let Some(plan) = state.history.plans.get(state.plan_selected) {
-                let win_start = plan.captured_at;
-                let win_end = state
-                    .history
-                    .plans
-                    .get(state.plan_selected + 1)
-                    .map(|next| next.captured_at)
-                    .unwrap_or(data_max);
-                for (_, seg, val) in &active_points {
-                    let s = seg.started_at.max(win_start);
-                    let e = seg.ended_at.min(win_end);
-                    if e >= s {
-                        highlight_pts.push((s as f64, *val));
-                        if e > s {
-                            highlight_pts.push((e as f64, *val));
-                        }
-                    }
-                }
-            }
-        }
-        HistoryPanel::Segments => {
-            if let Some(seg) = state.history.segments.get(state.segment_selected)
-                && !seg.is_reset
-            {
-                let tag = &seg_labels[state.segment_selected];
-                if let Some(val) = seg.metric_value(metric) {
-                    highlight_pts.push((seg.started_at as f64, val));
-                    if seg.ended_at > seg.started_at {
-                        highlight_pts.push((seg.ended_at as f64, val));
-                    }
-                    bracket_guides.push(vec![(seg.started_at as f64, y_min), (seg.started_at as f64, val)]);
-                    if seg.ended_at > seg.started_at {
-                        bracket_guides.push(vec![(seg.ended_at as f64, y_min), (seg.ended_at as f64, val)]);
-                    }
-                    let mid_x = (seg.started_at as f64 + seg.ended_at as f64) / 2.0;
-                    floating_label = Some((mid_x, val, format!(" {tag}: {} ", metric.format_value(val))));
-                } else {
-                    bracket_guides.push(vec![(seg.started_at as f64, y_min), (seg.started_at as f64, y_top)]);
-                    if seg.ended_at > seg.started_at {
-                        bracket_guides.push(vec![(seg.ended_at as f64, y_min), (seg.ended_at as f64, y_top)]);
-                    }
-                }
-            }
-        }
-    }
-
-    // Build vertical marker lines for plan versions and counter resets.
-    let mut plan_guides: Vec<(Vec<(f64, f64)>, bool)> = Vec::new();
-    for (idx, plan) in state.history.plans.iter().enumerate() {
-        let x = plan.captured_at as f64;
-        let selected = state.panel == HistoryPanel::Plans && idx == state.plan_selected;
-        plan_guides.push((vec![(x, y_min), (x, y_top)], selected));
-    }
-    let mut reset_guides: Vec<(Vec<(f64, f64)>, bool)> = Vec::new();
-    for (idx, seg) in state.history.segments.iter().enumerate() {
-        if seg.is_reset {
-            let x = seg.started_at as f64;
-            let selected = state.panel == HistoryPanel::Segments && idx == state.segment_selected;
-            reset_guides.push((vec![(x, y_min), (x, y_top)], selected));
-        }
-    }
-
     let mut datasets: Vec<Dataset> = Vec::new();
-    for (guide, selected) in &reset_guides {
+    for marker in &model.reset_markers {
         datasets.push(
             Dataset::default()
                 .marker(Marker::Braille)
                 .graph_type(GraphType::Line)
-                .style(Style::default().fg(if *selected { PLAN_SELECTED } else { ERROR }))
-                .data(guide),
+                .style(Style::default().fg(if marker.selected { PLAN_SELECTED } else { ERROR }))
+                .data(&marker.guide),
         );
     }
-    for (guide, selected) in &plan_guides {
+    for marker in &model.plan_markers {
         datasets.push(
             Dataset::default()
                 .marker(Marker::Braille)
                 .graph_type(GraphType::Line)
-                .style(Style::default().fg(if *selected { PLAN_SELECTED } else { PLAN_COLOR }))
-                .data(guide),
+                .style(Style::default().fg(if marker.selected {
+                    PLAN_SELECTED
+                } else {
+                    PLAN_COLOR
+                }))
+                .data(&marker.guide),
         );
     }
-    for guide in &bracket_guides {
+    for guide in &model.bracket_guides {
         datasets.push(
             Dataset::default()
                 .marker(Marker::Braille)
@@ -466,54 +606,50 @@ fn draw_history_chart(f: &mut Frame, app: &App, state: &HistoryViewState, area: 
     datasets.push(
         Dataset::default()
             .marker(Marker::Braille)
-            .graph_type(if line_pts.len() == 1 {
+            .graph_type(if model.line_pts.len() == 1 {
                 GraphType::Scatter
             } else {
                 GraphType::Line
             })
             .style(Style::default().fg(ACCENT))
-            .data(&line_pts),
+            .data(&model.line_pts),
     );
-    if !highlight_pts.is_empty() {
+    if !model.highlight_pts.is_empty() {
         datasets.push(
             Dataset::default()
                 .marker(Marker::HalfBlock)
-                .graph_type(if highlight_pts.len() == 1 {
+                .graph_type(if model.highlight_pts.len() == 1 {
                     GraphType::Scatter
                 } else {
                     GraphType::Line
                 })
                 .style(Style::default().fg(PLAN_SELECTED))
-                .data(&highlight_pts),
+                .data(&model.highlight_pts),
         );
     }
 
-    let x_mid = data_min + span_secs / 2;
-    let x_labels = vec![
-        Span::styled(fmt_axis_time(data_min, span_secs), Style::default().fg(MUTED)),
-        Span::styled(fmt_axis_time(x_mid, span_secs), Style::default().fg(MUTED)),
-        Span::styled(fmt_axis_time(data_max, span_secs), Style::default().fg(MUTED)),
-    ];
-    let y_labels = vec![
-        Span::styled(metric.format_value(y_min), Style::default().fg(MUTED)),
-        Span::styled(
-            metric.format_value((y_min + y_top) / 2.0),
-            Style::default().fg(MUTED),
-        ),
-        Span::styled(metric.format_value(y_top), Style::default().fg(MUTED)),
-    ];
+    let x_labels: Vec<Span> = model
+        .x_labels
+        .iter()
+        .map(|s| Span::styled(s.clone(), Style::default().fg(MUTED)))
+        .collect();
+    let y_labels: Vec<Span> = model
+        .y_labels
+        .iter()
+        .map(|s| Span::styled(s.clone(), Style::default().fg(MUTED)))
+        .collect();
 
     let chart = Chart::new(datasets)
         .block(block)
         .x_axis(
             Axis::default()
-                .bounds([x_lo, x_hi])
+                .bounds(model.x_bounds)
                 .labels(x_labels)
                 .style(Style::default().fg(MUTED)),
         )
         .y_axis(
             Axis::default()
-                .bounds([y_min, y_top])
+                .bounds(model.y_bounds)
                 .labels(y_labels)
                 .style(Style::default().fg(MUTED)),
         );
@@ -524,29 +660,15 @@ fn draw_history_chart(f: &mut Frame, app: &App, state: &HistoryViewState, area: 
     // inline value tag next to the highlighted segment using the exact plot
     // geometry discovered from the rendered axis corner.
     if let Some(plot) = find_chart_plot_area(f.buffer_mut(), area) {
-        let map_x = |x: f64| -> u16 {
-            let frac = ((x - x_lo) / (x_hi - x_lo)).clamp(0.0, 1.0);
-            plot.x + (frac * plot.width.saturating_sub(1) as f64).round() as u16
-        };
-        let map_y = |y: f64| -> u16 {
-            let frac = ((y - y_min) / (y_top - y_min)).clamp(0.0, 1.0);
-            plot.bottom().saturating_sub(1)
-                - (frac * plot.height.saturating_sub(1) as f64).round() as u16
-        };
-
         let buf = f.buffer_mut();
         // Paint unselected markers first so selected badges always stay visible on top.
         let mut selected_top_badge: Option<(u16, String, Style)> = None;
-        for (idx, seg) in state.history.segments.iter().enumerate() {
-            if !seg.is_reset {
-                continue;
-            }
-            let col = map_x(seg.started_at as f64);
-            let selected = state.panel == HistoryPanel::Segments && idx == state.segment_selected;
-            if selected {
+        for marker in &model.reset_markers {
+            let col = model.map_x(marker.x, plot);
+            if marker.selected {
                 selected_top_badge = Some((
                     col,
-                    "▸R".to_string(),
+                    format!("▸{}", marker.label),
                     Style::default()
                         .bg(ERROR)
                         .fg(Color::White)
@@ -558,19 +680,17 @@ fn draw_history_chart(f: &mut Frame, app: &App, state: &HistoryViewState, area: 
                     plot,
                     col,
                     plot.y,
-                    "R",
+                    &marker.label,
                     Style::default().fg(ERROR).add_modifier(Modifier::BOLD),
                 );
             }
         }
-        for (idx, plan) in state.history.plans.iter().enumerate() {
-            let col = map_x(plan.captured_at as f64);
-            let selected = state.panel == HistoryPanel::Plans && idx == state.plan_selected;
-            let tag = format!("P{}", idx + 1);
-            if selected {
+        for marker in &model.plan_markers {
+            let col = model.map_x(marker.x, plot);
+            if marker.selected {
                 selected_top_badge = Some((
                     col,
-                    format!("▸{tag}"),
+                    format!("▸{}", marker.label),
                     Style::default()
                         .bg(PLAN_SELECTED)
                         .fg(Color::Black)
@@ -582,7 +702,7 @@ fn draw_history_chart(f: &mut Frame, app: &App, state: &HistoryViewState, area: 
                     plot,
                     col,
                     plot.y,
-                    &tag,
+                    &marker.label,
                     Style::default().fg(PLAN_COLOR).add_modifier(Modifier::BOLD),
                 );
             }
@@ -591,9 +711,9 @@ fn draw_history_chart(f: &mut Frame, app: &App, state: &HistoryViewState, area: 
             paint_badge(buf, plot, col, plot.y, &text, style);
         }
 
-        if let Some((mid_x, val, label)) = floating_label {
-            let col = map_x(mid_x);
-            let val_row = map_y(val);
+        if let Some((mid_x, val, label)) = &model.floating_label {
+            let col = model.map_x(*mid_x, plot);
+            let val_row = model.map_y(*val, plot);
             // Place above the plateau unless that would collide with the top
             // row of P#/R badges, in which case place just below the plateau.
             let label_row = if val_row >= plot.y + 2 {
@@ -606,7 +726,7 @@ fn draw_history_chart(f: &mut Frame, app: &App, state: &HistoryViewState, area: 
                 plot,
                 col,
                 label_row,
-                &label,
+                label,
                 Style::default()
                     .bg(PLAN_SELECTED)
                     .fg(Color::Black)
@@ -617,7 +737,7 @@ fn draw_history_chart(f: &mut Frame, app: &App, state: &HistoryViewState, area: 
 }
 
 fn selected_chart_callout(
-    app: &App,
+    metrics: Metrics,
     state: &HistoryViewState,
     seg_labels: &[String],
     metric: HistoryMetric,
@@ -628,11 +748,8 @@ fn selected_chart_callout(
             let tag = format!("P{}", state.plan_selected + 1);
             let ts = fmt_epoch_short(plan.captured_at);
             if state.plan_selected > 0
-                && let Some(impact) = before_after_summary(
-                    &state.history.segments,
-                    plan.captured_at,
-                    app.profile.metrics,
-                )
+                && let Some(impact) =
+                    before_after_summary(&state.history.segments, plan.captured_at, metrics)
             {
                 return Some(format!("{tag} ({ts}) · {impact}"));
             }
@@ -952,5 +1069,130 @@ fn format_segment_span(start: i64, end: i64) -> String {
             format!("{}–{}", s.format("%m-%d %H:%M"), e.format("%m-%d %H:%M"))
         }
         _ => format!("{start}–{end}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history_store::QueryHistory;
+    use qprof_core::history::{CounterDelta, DigestIdentity, PlanSource, PlanVersion};
+
+    fn sample_state(panel: HistoryPanel) -> HistoryViewState {
+        let seg1 = MetricSegment::from_delta(
+            1_000,
+            2_000,
+            &CounterDelta {
+                elapsed_secs: 1_000.0,
+                calls: 100,
+                time_ms: 10_000.0,
+                rows_examined: Some(500_000),
+                rows_sent: Some(1_000),
+                ..Default::default()
+            },
+        );
+        let reset = MetricSegment::reset_marker(2_050);
+        let seg2 = MetricSegment::from_delta(
+            2_100,
+            3_100,
+            &CounterDelta {
+                elapsed_secs: 1_000.0,
+                calls: 100,
+                time_ms: 500.0,
+                rows_examined: Some(1_000),
+                rows_sent: Some(1_000),
+                ..Default::default()
+            },
+        );
+        let plan1 = PlanVersion {
+            id: 1,
+            plan_hash: "h1".into(),
+            captured_at: 1_000,
+            plan_source: PlanSource::Demo,
+            summary: "orders: ALL".into(),
+            canonical_json: "{}".into(),
+            rendered_plan: "ALL".into(),
+            diff_summary: "initial plan".into(),
+        };
+        let plan2 = PlanVersion {
+            id: 2,
+            plan_hash: "h2".into(),
+            captured_at: 2_050,
+            plan_source: PlanSource::Demo,
+            summary: "orders: range".into(),
+            canonical_json: "{}".into(),
+            rendered_plan: "range".into(),
+            diff_summary: "orders: ALL → range".into(),
+        };
+        HistoryViewState {
+            query_id: 1,
+            history: QueryHistory {
+                identity: DigestIdentity {
+                    digest: "d1".into(),
+                    schema: Some("shop".into()),
+                    database: None,
+                    user: None,
+                },
+                digest_text: "SELECT * FROM orders WHERE id = ?".into(),
+                watched: true,
+                segments: vec![seg1, reset, seg2],
+                plans: vec![plan1, plan2],
+            },
+            metrics: vec![HistoryMetric::MeanLatency, HistoryMetric::CacheHitPct],
+            metric_idx: 0,
+            range: TimeRange::All,
+            panel,
+            plan_selected: 1,
+            segment_selected: 2,
+            live_row: None,
+        }
+    }
+
+    #[test]
+    fn chart_model_builds_bounds_markers_and_plan_highlight() {
+        let state = sample_state(HistoryPanel::Plans);
+        let model = HistoryChartModel::build(&state, Metrics::MYSQL);
+        assert!(!model.is_empty());
+        assert_eq!(model.active_count, 2);
+        assert_eq!(model.plan_count, 2);
+        assert_eq!(model.plan_markers.len(), 2);
+        assert!(!model.plan_markers[0].selected);
+        assert!(model.plan_markers[1].selected);
+        assert_eq!(model.reset_markers.len(), 1);
+        // X bounds include 4% horizontal padding around [1000, 3100].
+        assert!(model.x_bounds[0] < 1_000.0);
+        assert!(model.x_bounds[1] > 3_100.0);
+        // Y top is 122% of max mean latency (100 ms).
+        assert!((model.y_bounds[1] - 122.0).abs() < 1e-6);
+        // Selected plan P2 covers seg2 ([2100, 3100]) only.
+        assert_eq!(model.highlight_pts, vec![(2_100.0, 5.0), (3_100.0, 5.0)]);
+        assert!(model.callout.as_deref().unwrap().contains("P2"));
+    }
+
+    #[test]
+    fn chart_model_builds_segment_brackets_floating_label_and_coord_mapping() {
+        let state = sample_state(HistoryPanel::Segments);
+        let model = HistoryChartModel::build(&state, Metrics::MYSQL);
+        assert_eq!(model.bracket_guides.len(), 2);
+        let (mid_x, val, label) = model.floating_label.as_ref().expect("floating label");
+        assert!((*mid_x - 2_600.0).abs() < 1e-6);
+        assert!((*val - 5.0).abs() < 1e-6);
+        assert!(label.contains("S2:"), "{label}");
+
+        let plot = Rect::new(10, 5, 41, 11);
+        assert_eq!(model.map_x(model.x_bounds[0], plot), 10);
+        assert_eq!(model.map_x(model.x_bounds[1], plot), 50);
+        assert_eq!(model.map_y(model.y_bounds[0], plot), 15);
+        assert_eq!(model.map_y(model.y_bounds[1], plot), 5);
+    }
+
+    #[test]
+    fn chart_model_handles_empty_metric_gracefully() {
+        let mut state = sample_state(HistoryPanel::Plans);
+        // CacheHitPct is None on MySQL-only segments.
+        state.metric_idx = 1;
+        let model = HistoryChartModel::build(&state, Metrics::MYSQL);
+        assert!(model.is_empty());
+        assert!(model.line_pts.is_empty());
     }
 }
