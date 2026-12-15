@@ -1,4 +1,5 @@
 use super::{ByteSpan, ClauseKind, ClauseRange, MAX_REGIONS, MAX_SQL_BYTES, QueryScan};
+use crate::sql::POST_WHERE_CLAUSE_STOPS;
 use crate::sql::lexer::{Token, TokenKind, tokenize};
 use crate::sql::tables::{cte_names, find_tables};
 
@@ -25,65 +26,42 @@ pub fn scan_query(sql: &str) -> QueryScan {
     result
 }
 
-fn scan_clauses(sql: &str, tokens: &[Token]) -> Vec<ClauseRange> {
-    const MAJOR_STOPS: &[&str] = &[
-        "WHERE",
-        "GROUP",
-        "HAVING",
-        "ORDER",
-        "LIMIT",
-        "OFFSET",
-        "UNION",
-        "EXCEPT",
-        "INTERSECT",
-        "RETURNING",
-        "WINDOW",
-        "FOR",
-    ];
-    const JOIN_STOPS: &[&str] = &[
-        "JOIN",
-        "STRAIGHT_JOIN",
-        "WHERE",
-        "GROUP",
-        "HAVING",
-        "ORDER",
-        "LIMIT",
-        "OFFSET",
-        "UNION",
-        "EXCEPT",
-        "INTERSECT",
-        "RETURNING",
-        "WINDOW",
-        "FOR",
-    ];
+fn is_major_stop(upper: &str) -> bool {
+    upper == "WHERE" || POST_WHERE_CLAUSE_STOPS.contains(&upper)
+}
 
+fn is_join_stop(upper: &str) -> bool {
+    matches!(upper, "JOIN" | "STRAIGHT_JOIN") || is_major_stop(upper)
+}
+
+fn scan_clauses(sql: &str, tokens: &[Token]) -> Vec<ClauseRange> {
     let mut clauses = Vec::new();
     for (index, token) in tokens.iter().enumerate() {
         if token.depth != 0 || token.kind != TokenKind::Word {
             continue;
         }
         let upper = token.upper.as_deref().unwrap_or("");
-        let (kind, stops, start_index) = match upper {
-            "WHERE" => (ClauseKind::Where, MAJOR_STOPS, index + 1),
+        let (kind, stop_pred, start_index): (ClauseKind, fn(&str) -> bool, usize) = match upper {
+            "WHERE" => (ClauseKind::Where, is_major_stop, index + 1),
             "HAVING" => (
                 ClauseKind::Having,
-                &["ORDER", "LIMIT", "OFFSET", "UNION"][..],
+                |w| matches!(w, "ORDER" | "LIMIT" | "OFFSET" | "UNION"),
                 index + 1,
             ),
-            "LIMIT" => (ClauseKind::Limit, &["OFFSET"][..], index + 1),
-            "OFFSET" => (ClauseKind::Offset, &[][..], index + 1),
+            "LIMIT" => (ClauseKind::Limit, |w| w == "OFFSET", index + 1),
+            "OFFSET" => (ClauseKind::Offset, |_| false, index + 1),
             "GROUP" if next_word(tokens, index, "BY") => {
-                (ClauseKind::GroupBy, MAJOR_STOPS, index + 2)
+                (ClauseKind::GroupBy, is_major_stop, index + 2)
             }
             "ORDER" if next_word(tokens, index, "BY") => (
                 ClauseKind::OrderBy,
-                &["LIMIT", "OFFSET", "FOR"][..],
+                |w| matches!(w, "LIMIT" | "OFFSET" | "FOR"),
                 index + 2,
             ),
-            "JOIN" | "STRAIGHT_JOIN" => (ClauseKind::JoinOn, JOIN_STOPS, index + 1),
+            "JOIN" | "STRAIGHT_JOIN" => (ClauseKind::JoinOn, is_join_stop, index + 1),
             _ => continue,
         };
-        let end = next_stop(tokens, start_index, stops).unwrap_or(sql.len());
+        let end = next_stop(tokens, start_index, stop_pred).unwrap_or(sql.len());
         let span = trim_span(
             sql,
             ByteSpan {
@@ -118,13 +96,13 @@ fn next_word(tokens: &[Token], index: usize, upper: &str) -> bool {
         .is_some_and(|token| token.depth == 0 && token.is_word(upper))
 }
 
-fn next_stop(tokens: &[Token], start: usize, stops: &[&str]) -> Option<usize> {
+fn next_stop(tokens: &[Token], start: usize, is_stop: fn(&str) -> bool) -> Option<usize> {
     for token in &tokens[start.min(tokens.len())..] {
         if token.depth != 0 || token.kind != TokenKind::Word {
             continue;
         }
         let upper = token.upper.as_deref().unwrap_or("");
-        if stops.contains(&upper) {
+        if is_stop(upper) {
             return Some(token.start);
         }
     }

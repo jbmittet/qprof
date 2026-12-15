@@ -24,6 +24,31 @@ impl fmt::Display for ExplainError {
 
 impl std::error::Error for ExplainError {}
 
+pub(crate) const POST_WHERE_CLAUSE_STOPS: &[&str] = &[
+    "GROUP",
+    "HAVING",
+    "ORDER",
+    "LIMIT",
+    "OFFSET",
+    "UNION",
+    "EXCEPT",
+    "INTERSECT",
+    "RETURNING",
+    "WINDOW",
+    "FOR",
+];
+
+pub(crate) const JOIN_MODIFIER_KEYWORDS: &[&str] = &[
+    "JOIN",
+    "STRAIGHT_JOIN",
+    "INNER",
+    "LEFT",
+    "RIGHT",
+    "FULL",
+    "CROSS",
+    "NATURAL",
+];
+
 pub(crate) const FUNCTION_NAMES: &[&str] = &[
     "DATE",
     "LOWER",

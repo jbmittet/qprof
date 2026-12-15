@@ -7,6 +7,8 @@ mod palette;
 mod store;
 mod tab;
 mod terminal;
+#[cfg(test)]
+mod test_util;
 mod ui;
 
 use anyhow::{Context, Result};

@@ -252,42 +252,27 @@ fn is_noise_table(name: &str) -> bool {
 
 /// Keywords that can follow a table reference, so they are never an alias.
 pub(crate) fn is_clause_keyword(value: &str) -> bool {
-    matches!(
-        value.to_ascii_uppercase().as_str(),
-        "WHERE"
-            | "GROUP"
-            | "ORDER"
-            | "HAVING"
-            | "LIMIT"
-            | "OFFSET"
-            | "UNION"
-            | "EXCEPT"
-            | "INTERSECT"
-            | "RETURNING"
-            | "WINDOW"
-            | "FOR"
-            | "ON"
-            | "USING"
-            | "JOIN"
-            | "STRAIGHT_JOIN"
-            | "INNER"
-            | "LEFT"
-            | "RIGHT"
-            | "FULL"
-            | "CROSS"
-            | "NATURAL"
-            | "OUTER"
-            | "SET"
-            | "VALUES"
-            | "CONFLICT"
-            | "DO"
-            | "UPDATE"
-            | "DELETE"
-            | "INSERT"
-            | "INTO"
-            | "FROM"
-            | "AS"
-    )
+    let upper = value.to_ascii_uppercase();
+    let u = upper.as_str();
+    super::POST_WHERE_CLAUSE_STOPS.contains(&u)
+        || super::JOIN_MODIFIER_KEYWORDS.contains(&u)
+        || matches!(
+            u,
+            "WHERE"
+                | "ON"
+                | "USING"
+                | "OUTER"
+                | "SET"
+                | "VALUES"
+                | "CONFLICT"
+                | "DO"
+                | "UPDATE"
+                | "DELETE"
+                | "INSERT"
+                | "INTO"
+                | "FROM"
+                | "AS"
+        )
 }
 
 #[cfg(test)]

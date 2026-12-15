@@ -456,44 +456,13 @@ pub fn make_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::TempDir;
     use qprof_core::model::{SortColumn, SortSpec};
 
-    fn tmp_store() -> (Store, tempdir::TempDir) {
-        let dir = tempdir::TempDir::new("qprof_store");
+    fn tmp_store() -> (Store, TempDir) {
+        let dir = TempDir::new("qprof_store");
         let store = Store::open(dir.path().join("qprof.sqlite3")).unwrap();
         (store, dir)
-    }
-
-    mod tempdir {
-        use std::path::{Path, PathBuf};
-        use std::sync::atomic::{AtomicU64, Ordering};
-
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-
-        pub struct TempDir(PathBuf);
-        impl TempDir {
-            pub fn new(prefix: &str) -> Self {
-                let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-                let p = std::env::temp_dir().join(format!(
-                    "{prefix}-{}-{}-{seq}",
-                    std::process::id(),
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_nanos()
-                ));
-                std::fs::create_dir_all(&p).unwrap();
-                Self(p)
-            }
-            pub fn path(&self) -> &Path {
-                &self.0
-            }
-        }
-        impl Drop for TempDir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
     }
 
     #[test]
@@ -602,7 +571,7 @@ mod tests {
 
     #[test]
     fn schema_version_is_recorded_and_future_versions_are_rejected() {
-        let dir = tempdir::TempDir::new("schema_ver");
+        let dir = TempDir::new("schema_ver");
         let path = dir.path().join("qprof.sqlite3");
         {
             let store = Store::open(&path).unwrap();

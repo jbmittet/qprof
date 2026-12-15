@@ -6,8 +6,8 @@
 use crate::fmt::{fmt_int, fmt_ms};
 use crate::model::{Metrics, QueryRow};
 use crate::sql::{
-    Word, contains_word_in, first_keyword, functions_wrapping_columns, lex_words_and_mask,
-    operator_in_mask, read_word,
+    JOIN_MODIFIER_KEYWORDS, POST_WHERE_CLAUSE_STOPS, Word, contains_word_in, first_keyword,
+    functions_wrapping_columns, lex_words_and_mask, operator_in_mask, read_word,
 };
 use std::collections::HashSet;
 
@@ -233,30 +233,14 @@ pub fn sql_findings(sql: &str) -> Vec<String> {
 
 // --------------------------------------------------------- SQL pattern helpers
 
+fn is_predicate_stop(upper: &str) -> bool {
+    POST_WHERE_CLAUSE_STOPS.contains(&upper)
+        || JOIN_MODIFIER_KEYWORDS.contains(&upper)
+        || matches!(upper, "SET" | "VALUES")
+}
+
 fn predicate_ranges(sql: &str, words: &[Word]) -> Vec<(usize, usize)> {
     const START: &[&str] = &["WHERE", "ON", "HAVING"];
-    const STOP: &[&str] = &[
-        "GROUP",
-        "ORDER",
-        "LIMIT",
-        "OFFSET",
-        "UNION",
-        "EXCEPT",
-        "INTERSECT",
-        "RETURNING",
-        "WINDOW",
-        "FOR",
-        "SET",
-        "VALUES",
-        "JOIN",
-        "LEFT",
-        "RIGHT",
-        "INNER",
-        "FULL",
-        "CROSS",
-        "NATURAL",
-        "STRAIGHT_JOIN",
-    ];
     let mut out = Vec::new();
     let mut start: Option<usize> = None;
     for word in words {
@@ -267,7 +251,7 @@ fn predicate_ranges(sql: &str, words: &[Word]) -> Vec<(usize, usize)> {
                 out.push((s, word.start));
             }
             start = Some(word.end);
-        } else if STOP.contains(&word.upper.as_str())
+        } else if is_predicate_stop(&word.upper)
             && let Some(s) = start.take()
             && !sql[s..word.start].trim().is_empty()
         {
