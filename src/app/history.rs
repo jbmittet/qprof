@@ -578,7 +578,7 @@ impl App {
             .find_query_id(target_id, &DigestIdentity::from_row(row))
             .ok()??;
         let history = self.store.load_history(id, None).ok()??;
-        let active_segs = history.segments.iter().filter(|s| !s.is_reset).count();
+        let active_segs = history.segments.iter().filter(|s| !s.is_reset()).count();
         let plans = history.plans.len();
         if !history.watched && active_segs == 0 && plans == 0 {
             return None;

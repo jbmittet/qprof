@@ -7,7 +7,7 @@ use super::{
 use chrono::{DateTime, Local};
 use qprof_core::fmt::{fmt_compact, fmt_ms};
 use qprof_core::history::{
-    HistoryMetric, MetricSegment, TimeRange, before_after_summary, sparkline_string,
+    HistoryMetric, MetricSegment, SegmentKind, TimeRange, before_after_summary, sparkline_string,
 };
 use qprof_core::model::Metrics;
 use ratatui::Frame;
@@ -299,7 +299,7 @@ impl HistoryChartModel {
         let mut seg_labels: Vec<String> = Vec::with_capacity(state.history.segments.len());
         let mut active_num = 0usize;
         for seg in &state.history.segments {
-            if seg.is_reset {
+            if seg.is_reset() {
                 seg_labels.push("R".to_string());
             } else {
                 active_num += 1;
@@ -312,7 +312,7 @@ impl HistoryChartModel {
             .segments
             .iter()
             .enumerate()
-            .filter(|(_, s)| !s.is_reset)
+            .filter(|(_, s)| !s.is_reset())
             .filter_map(|(i, s)| s.metric_value(metric).map(|v| (i, s, v)))
             .collect();
 
@@ -351,7 +351,7 @@ impl HistoryChartModel {
             }
         }
         for seg in &state.history.segments {
-            if seg.is_reset {
+            if seg.is_reset() {
                 data_min = data_min.min(seg.started_at);
                 data_max = data_max.max(seg.ended_at);
             }
@@ -419,7 +419,7 @@ impl HistoryChartModel {
             }
             HistoryPanel::Segments => {
                 if let Some(seg) = state.history.segments.get(state.segment_selected)
-                    && !seg.is_reset
+                    && !seg.is_reset()
                 {
                     let tag = &seg_labels[state.segment_selected];
                     if let Some(val) = seg.metric_value(metric) {
@@ -478,7 +478,7 @@ impl HistoryChartModel {
             .segments
             .iter()
             .enumerate()
-            .filter(|(_, seg)| seg.is_reset)
+            .filter(|(_, seg)| seg.is_reset())
             .map(|(idx, seg)| {
                 let x = seg.started_at as f64;
                 ChartMarker {
@@ -761,19 +761,19 @@ fn selected_chart_callout(
         }
         HistoryPanel::Segments => {
             let seg = state.history.segments.get(state.segment_selected)?;
-            if seg.is_reset {
+            let SegmentKind::Active(active) = &seg.kind else {
                 return Some(format!(
                     "R · Counter reset ({})",
                     fmt_epoch_short(seg.started_at)
                 ));
-            }
+            };
             let tag = &seg_labels[state.segment_selected];
             let span = format_segment_span(seg.started_at, seg.ended_at);
             let val = seg
                 .metric_value(metric)
                 .map(|v| metric.format_value(v))
                 .unwrap_or_else(|| "n/a".to_string());
-            Some(format!("{tag} ({span}) · {val} ({}×)", seg.sample_count))
+            Some(format!("{tag} ({span}) · {val} ({}×)", active.sample_count))
         }
     }
 }
@@ -946,7 +946,7 @@ fn draw_history_bottom(f: &mut Frame, metrics: Metrics, state: &HistoryViewState
             .segments
             .iter()
             .map(|seg| {
-                if seg.is_reset {
+                let SegmentKind::Active(active) = &seg.kind else {
                     return ListItem::new(Line::from(vec![
                         Span::styled(
                             "R   ",
@@ -961,7 +961,7 @@ fn draw_history_bottom(f: &mut Frame, metrics: Metrics, state: &HistoryViewState
                             Style::default().fg(ERROR).add_modifier(Modifier::BOLD),
                         ),
                     ]));
-                }
+                };
                 active_num += 1;
                 let tag = format!("S{active_num}");
                 let span = format_segment_span(seg.started_at, seg.ended_at);
@@ -1003,7 +1003,11 @@ fn draw_history_bottom(f: &mut Frame, metrics: Metrics, state: &HistoryViewState
                     ),
                     Span::styled(format!("{span} "), Style::default().fg(MUTED)),
                     Span::styled(
-                        format!("({}×, {} calls) ", seg.sample_count, fmt_compact(seg.calls)),
+                        format!(
+                            "({}×, {} calls) ",
+                            active.sample_count,
+                            fmt_compact(active.calls)
+                        ),
                         Style::default().fg(Color::Gray),
                     ),
                     Span::styled(

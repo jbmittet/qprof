@@ -167,11 +167,12 @@ impl PostgresSource {
     fn fetch_table_schemas_inner(
         &mut self,
         tables: &[String],
-        _default_schema: Option<&str>,
+        default_schema: Option<&str>,
     ) -> Result<Vec<TableSchema>> {
         if tables.is_empty() {
             return Ok(Vec::new());
         }
+        let preferred_schema = default_schema.map(str::trim).filter(|s| !s.is_empty());
         // Snapshot all catalog lookups in a single REPEATABLE READ READ ONLY
         // transaction and resolve columns/indexes by `c.oid` so concurrent DDL
         // cannot produce torn metadata across queries.
@@ -197,15 +198,18 @@ impl PostgresSource {
                      WHERE c.relname = $1
                        AND ($2::text IS NULL OR n.nspname = $2)
                        AND c.relkind IN ('r', 'p', 'm', 'v', 'f')
-                     ORDER BY pg_table_is_visible(c.oid) DESC,
+                     ORDER BY ($3::text IS NOT NULL AND n.nspname = $3) DESC,
+                              pg_table_is_visible(c.oid) DESC,
                               (n.nspname = 'public') DESC
                      LIMIT 1",
-                    &[&name, &schema_opt],
+                    &[&name, &schema_opt, &preferred_schema],
                 )
                 .with_context(|| format!("reading pg_class for {requested}"))?;
             let Some(row) = info.first() else {
                 out.push(TableSchema {
-                    schema: schema_opt.unwrap_or_default(),
+                    schema: schema_opt
+                        .or_else(|| preferred_schema.map(str::to_string))
+                        .unwrap_or_default(),
                     name,
                     kind: None,
                     row_estimate: None,
@@ -469,17 +473,95 @@ impl QuerySource for PostgresSource {
     }
 }
 
+/// Extract `(access_method, key_columns)` from a PostgreSQL `pg_get_indexdef`
+/// statement such as:
+/// `CREATE UNIQUE INDEX idx ON public.orders USING btree (customer_id, created_at DESC) INCLUDE (status) WHERE (active)`
+fn parse_pg_indexdef(definition: &str) -> (Option<String>, Vec<String>) {
+    let upper = definition.to_ascii_uppercase();
+    let Some(using_idx) = upper.find(" USING ") else {
+        return (None, Vec::new());
+    };
+    let after_using = definition[using_idx + " USING ".len()..].trim_start();
+    let Some(open_rel) = after_using.find('(') else {
+        return (None, Vec::new());
+    };
+    let method_raw = after_using[..open_rel].trim();
+    let kind = (!method_raw.is_empty()).then(|| method_raw.to_ascii_uppercase());
+    let rest = &after_using[open_rel + 1..];
+
+    // Walk balanced parentheses (respecting single/double-quoted literals) to
+    // split top-level key expressions inside the index column list.
+    let mut columns = Vec::new();
+    let mut depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut start = 0usize;
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 1;
+                } else {
+                    in_single = false;
+                }
+            }
+        } else if in_double {
+            if b == b'"' {
+                if bytes.get(i + 1) == Some(&b'"') {
+                    i += 1;
+                } else {
+                    in_double = false;
+                }
+            }
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'(' => depth += 1,
+                b')' => {
+                    if depth == 0 {
+                        let part = rest[start..i].trim();
+                        if !part.is_empty() {
+                            columns.push(part.to_string());
+                        }
+                        break;
+                    }
+                    depth -= 1;
+                }
+                b',' if depth == 0 => {
+                    let part = rest[start..i].trim();
+                    if !part.is_empty() {
+                        columns.push(part.to_string());
+                    }
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+
+    (kind, columns)
+}
+
 fn pg_index_schema(
     name: Option<String>,
     definition: Option<String>,
     unique: Option<bool>,
     size: Option<i64>,
 ) -> IndexSchema {
+    let (kind, columns) = definition
+        .as_deref()
+        .map(parse_pg_indexdef)
+        .unwrap_or_default();
     IndexSchema {
         name: name.unwrap_or_default(),
-        columns: Vec::new(),
+        columns,
         unique: unique.unwrap_or(false),
-        kind: None,
+        kind,
         definition,
         // Partitioned indexes report 0 for pg_relation_size on the parent;
         // omit the size instead of rendering "0 B".
@@ -535,7 +617,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pg_index_metadata_maps_uniqueness_and_size() {
+    fn pg_index_metadata_maps_uniqueness_size_kind_and_columns() {
         let index = pg_index_schema(
             Some("orders_pkey".into()),
             Some("CREATE UNIQUE INDEX orders_pkey ON public.orders USING btree (id)".into()),
@@ -544,11 +626,45 @@ mod tests {
         );
         assert_eq!(index.name, "orders_pkey");
         assert!(index.unique);
+        assert_eq!(index.kind.as_deref(), Some("BTREE"));
+        assert_eq!(index.columns, vec!["id"]);
         assert_eq!(index.size_bytes, Some(123_456_789));
         assert!(index.definition.is_some());
 
+        let composite = pg_index_schema(
+            Some("idx_orders_expr".into()),
+            Some(
+                "CREATE INDEX idx_orders_expr ON app.orders USING btree (customer_id, lower(email), created_at DESC) INCLUDE (status) WHERE (deleted_at IS NULL)"
+                    .into(),
+            ),
+            Some(false),
+            Some(4096),
+        );
+        assert_eq!(composite.kind.as_deref(), Some("BTREE"));
+        assert_eq!(
+            composite.columns,
+            vec!["customer_id", "lower(email)", "created_at DESC"]
+        );
+
+        let gin = pg_index_schema(
+            Some("idx_docs_body".into()),
+            Some(
+                "CREATE INDEX idx_docs_body ON search.docs USING gin (to_tsvector('english'::regconfig, body))"
+                    .into(),
+            ),
+            Some(false),
+            Some(8192),
+        );
+        assert_eq!(gin.kind.as_deref(), Some("GIN"));
+        assert_eq!(
+            gin.columns,
+            vec!["to_tsvector('english'::regconfig, body)"]
+        );
+
         let partitioned = pg_index_schema(Some("idx".into()), None, Some(false), Some(0));
         assert_eq!(partitioned.size_bytes, None);
+        assert!(partitioned.columns.is_empty());
+        assert_eq!(partitioned.kind, None);
         assert!(!partitioned.unique);
     }
 

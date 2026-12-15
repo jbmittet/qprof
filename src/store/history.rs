@@ -8,8 +8,9 @@
 use super::Store;
 use anyhow::{Context, Result};
 use qprof_core::history::{
-    DeltaOutcome, DigestIdentity, MAX_COALESCE_GAP_SECS, MetricSegment, PlanSignature, PlanSource,
-    PlanVersion, RawCounters, diff_counters, diff_signatures, should_merge_segment,
+    ActiveSegment, DeltaOutcome, DigestIdentity, MAX_COALESCE_GAP_SECS, MetricSegment,
+    PlanSignature, PlanSource, PlanVersion, RawCounters, SegmentKind, diff_counters,
+    diff_signatures, should_merge_segment,
 };
 use qprof_core::model::{Engine, QueryRow};
 use qprof_db::demo::DemoHistorySeed;
@@ -1070,6 +1071,44 @@ fn load_latest_segment(tx: &Transaction<'_>, query_id: i64) -> Result<Option<Met
 }
 
 fn insert_segment(tx: &Transaction<'_>, query_id: i64, seg: &MetricSegment) -> Result<i64> {
+    let (
+        is_reset,
+        sample_count,
+        elapsed_secs,
+        calls,
+        time_ms,
+        rows_examined,
+        rows_sent,
+        no_index_used,
+        tmp_disk_tables,
+        sort_merge_passes,
+        shared_blks_hit,
+        shared_blks_read,
+        temp_blks_written,
+        anchor_mean_ms,
+        anchor_work_per_call,
+    ) = match &seg.kind {
+        SegmentKind::Active(a) => (
+            0i64,
+            a.sample_count.min(i64::MAX as u64) as i64,
+            a.elapsed_secs,
+            a.calls.min(i64::MAX as u64) as i64,
+            a.time_ms,
+            to_opt_i64(a.rows_examined),
+            to_opt_i64(a.rows_sent),
+            to_opt_i64(a.no_index_used),
+            to_opt_i64(a.tmp_disk_tables),
+            to_opt_i64(a.sort_merge_passes),
+            to_opt_i64(a.shared_blks_hit),
+            to_opt_i64(a.shared_blks_read),
+            to_opt_i64(a.temp_blks_written),
+            a.anchor_mean_ms,
+            a.anchor_work_per_call,
+        ),
+        SegmentKind::Reset => (
+            1i64, 0, 0.0, 0, 0.0, None, None, None, None, None, None, None, None, 0.0, None,
+        ),
+    };
     tx.execute(
         "INSERT INTO metric_segments
             (query_id, started_at, ended_at, is_reset, sample_count, elapsed_secs,
@@ -1081,27 +1120,31 @@ fn insert_segment(tx: &Transaction<'_>, query_id: i64, seg: &MetricSegment) -> R
             query_id,
             seg.started_at,
             seg.ended_at,
-            i64::from(seg.is_reset),
-            seg.sample_count.min(i64::MAX as u64) as i64,
-            seg.elapsed_secs,
-            seg.calls.min(i64::MAX as u64) as i64,
-            seg.time_ms,
-            to_opt_i64(seg.rows_examined),
-            to_opt_i64(seg.rows_sent),
-            to_opt_i64(seg.no_index_used),
-            to_opt_i64(seg.tmp_disk_tables),
-            to_opt_i64(seg.sort_merge_passes),
-            to_opt_i64(seg.shared_blks_hit),
-            to_opt_i64(seg.shared_blks_read),
-            to_opt_i64(seg.temp_blks_written),
-            seg.anchor_mean_ms,
-            seg.anchor_work_per_call,
+            is_reset,
+            sample_count,
+            elapsed_secs,
+            calls,
+            time_ms,
+            rows_examined,
+            rows_sent,
+            no_index_used,
+            tmp_disk_tables,
+            sort_merge_passes,
+            shared_blks_hit,
+            shared_blks_read,
+            temp_blks_written,
+            anchor_mean_ms,
+            anchor_work_per_call,
         ],
     )?;
     Ok(tx.last_insert_rowid())
 }
 
 fn update_segment(tx: &Transaction<'_>, seg: &MetricSegment) -> Result<()> {
+    let Some(a) = seg.active() else {
+        debug_assert!(false, "cannot update counters on a reset marker");
+        return Ok(());
+    };
     tx.execute(
         "UPDATE metric_segments SET
             ended_at          = ?1,
@@ -1120,18 +1163,18 @@ fn update_segment(tx: &Transaction<'_>, seg: &MetricSegment) -> Result<()> {
          WHERE id = ?14",
         params![
             seg.ended_at,
-            seg.sample_count.min(i64::MAX as u64) as i64,
-            seg.elapsed_secs,
-            seg.calls.min(i64::MAX as u64) as i64,
-            seg.time_ms,
-            to_opt_i64(seg.rows_examined),
-            to_opt_i64(seg.rows_sent),
-            to_opt_i64(seg.no_index_used),
-            to_opt_i64(seg.tmp_disk_tables),
-            to_opt_i64(seg.sort_merge_passes),
-            to_opt_i64(seg.shared_blks_hit),
-            to_opt_i64(seg.shared_blks_read),
-            to_opt_i64(seg.temp_blks_written),
+            a.sample_count.min(i64::MAX as u64) as i64,
+            a.elapsed_secs,
+            a.calls.min(i64::MAX as u64) as i64,
+            a.time_ms,
+            to_opt_i64(a.rows_examined),
+            to_opt_i64(a.rows_sent),
+            to_opt_i64(a.no_index_used),
+            to_opt_i64(a.tmp_disk_tables),
+            to_opt_i64(a.sort_merge_passes),
+            to_opt_i64(a.shared_blks_hit),
+            to_opt_i64(a.shared_blks_read),
+            to_opt_i64(a.temp_blks_written),
             seg.id,
         ],
     )?;
@@ -1139,25 +1182,32 @@ fn update_segment(tx: &Transaction<'_>, seg: &MetricSegment) -> Result<()> {
 }
 
 fn map_segment(r: &rusqlite::Row<'_>) -> rusqlite::Result<MetricSegment> {
+    let is_reset = r.get::<_, i64>(3)? != 0;
+    let kind = if is_reset {
+        SegmentKind::Reset
+    } else {
+        SegmentKind::Active(ActiveSegment {
+            sample_count: r.get::<_, i64>(4)?.max(0) as u64,
+            elapsed_secs: r.get(5)?,
+            calls: r.get::<_, i64>(6)?.max(0) as u64,
+            time_ms: r.get(7)?,
+            rows_examined: opt_u64(r.get(8)?),
+            rows_sent: opt_u64(r.get(9)?),
+            no_index_used: opt_u64(r.get(10)?),
+            tmp_disk_tables: opt_u64(r.get(11)?),
+            sort_merge_passes: opt_u64(r.get(12)?),
+            shared_blks_hit: opt_u64(r.get(13)?),
+            shared_blks_read: opt_u64(r.get(14)?),
+            temp_blks_written: opt_u64(r.get(15)?),
+            anchor_mean_ms: r.get(16)?,
+            anchor_work_per_call: r.get(17)?,
+        })
+    };
     Ok(MetricSegment {
         id: r.get(0)?,
         started_at: r.get(1)?,
         ended_at: r.get(2)?,
-        is_reset: r.get::<_, i64>(3)? != 0,
-        sample_count: r.get::<_, i64>(4)?.max(0) as u64,
-        elapsed_secs: r.get(5)?,
-        calls: r.get::<_, i64>(6)?.max(0) as u64,
-        time_ms: r.get(7)?,
-        rows_examined: opt_u64(r.get(8)?),
-        rows_sent: opt_u64(r.get(9)?),
-        no_index_used: opt_u64(r.get(10)?),
-        tmp_disk_tables: opt_u64(r.get(11)?),
-        sort_merge_passes: opt_u64(r.get(12)?),
-        shared_blks_hit: opt_u64(r.get(13)?),
-        shared_blks_read: opt_u64(r.get(14)?),
-        temp_blks_written: opt_u64(r.get(15)?),
-        anchor_mean_ms: r.get(16)?,
-        anchor_work_per_call: r.get(17)?,
+        kind,
     })
 }
 
@@ -1246,12 +1296,12 @@ mod tests {
             .unwrap();
         let history = store.load_history(qid, None).unwrap().unwrap();
         assert_eq!(history.segments.len(), 3);
-        assert_eq!(history.segments[0].sample_count, 2);
+        assert_eq!(history.segments[0].active().unwrap().sample_count, 2);
         assert!((history.segments[0].mean_latency_ms().unwrap() - 122.5).abs() < 1e-6);
-        assert_eq!(history.segments[1].sample_count, 1);
+        assert_eq!(history.segments[1].active().unwrap().sample_count, 1);
         assert!((history.segments[1].mean_latency_ms().unwrap() - 2.0).abs() < 1e-6);
         assert!((history.segments[1].rows_examined_per_call().unwrap() - 12.0).abs() < 1e-6);
-        assert!(history.segments[2].is_reset);
+        assert!(history.segments[2].is_reset());
 
         // Verify sample_query literals were never stored in SQLite.
         assert!(!history.digest_text.contains("pii"));
@@ -1447,7 +1497,7 @@ mod tests {
         let qid = store.list_summaries(target).unwrap()[0].query_id;
         let hist = store.load_history(qid, None).unwrap().unwrap();
         assert_eq!(hist.segments.len(), 1);
-        assert!(!hist.segments[0].is_reset);
+        assert!(!hist.segments[0].is_reset());
     }
 
     #[test]
@@ -1541,6 +1591,6 @@ mod tests {
         assert_eq!(hist.segments.len(), 1);
         assert_eq!(hist.segments[0].started_at, after_gap);
         assert_eq!(hist.segments[0].ended_at, after_gap + 30);
-        assert_eq!(hist.segments[0].calls, 100);
+        assert_eq!(hist.segments[0].active().unwrap().calls, 100);
     }
 }

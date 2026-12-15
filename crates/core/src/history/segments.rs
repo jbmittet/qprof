@@ -2,17 +2,9 @@ use super::{CounterDelta, CounterTotals, MAX_COALESCE_GAP_SECS, MIN_ELAPSED_SECS
 use crate::fmt::{fmt_compact, fmt_ms, fmt_rate};
 use crate::model::Metrics;
 
-/// One coalesced steady-state period (or a counter-reset marker) stored in
-/// SQLite. Merging consecutive similar intervals simply adds their exact
-/// counter deltas, so every derived metric (`mean_latency_ms`,
-/// `rows_examined_per_sent`, `cache_hit_pct`, …) is an exact weighted mean with
-/// zero "average of averages" distortion.
+/// Coalesced counter totals and baseline anchors for an active metric segment.
 #[derive(Debug, Clone, PartialEq)]
-pub struct MetricSegment {
-    pub id: i64,
-    pub started_at: i64,
-    pub ended_at: i64,
-    pub is_reset: bool,
+pub struct ActiveSegment {
     pub sample_count: u64,
     pub elapsed_secs: f64,
     pub calls: u64,
@@ -32,18 +24,9 @@ pub struct MetricSegment {
     pub anchor_work_per_call: Option<f64>,
 }
 
-fn counter_presence_matches(open: &MetricSegment, delta: &CounterDelta) -> bool {
-    open.totals().presence_matches(&delta.totals())
-}
-
-impl MetricSegment {
-    /// Start a new active metric segment from one interval delta.
-    pub fn from_delta(started_at: i64, ended_at: i64, delta: &CounterDelta) -> Self {
+impl ActiveSegment {
+    pub fn from_delta(delta: &CounterDelta) -> Self {
         Self {
-            id: 0,
-            started_at,
-            ended_at,
-            is_reset: false,
             sample_count: 1,
             elapsed_secs: delta.elapsed_secs,
             calls: delta.calls,
@@ -61,31 +44,7 @@ impl MetricSegment {
         }
     }
 
-    /// Create an explicit counter-reset marker at `at_ts`.
-    pub fn reset_marker(at_ts: i64) -> Self {
-        Self {
-            id: 0,
-            started_at: at_ts,
-            ended_at: at_ts,
-            is_reset: true,
-            sample_count: 0,
-            elapsed_secs: 0.0,
-            calls: 0,
-            time_ms: 0.0,
-            rows_examined: None,
-            rows_sent: None,
-            no_index_used: None,
-            tmp_disk_tables: None,
-            sort_merge_passes: None,
-            shared_blks_hit: None,
-            shared_blks_read: None,
-            temp_blks_written: None,
-            anchor_mean_ms: 0.0,
-            anchor_work_per_call: None,
-        }
-    }
-
-    fn totals(&self) -> CounterTotals {
+    pub(crate) fn totals(&self) -> CounterTotals {
         CounterTotals {
             calls: self.calls,
             time_ms: self.time_ms,
@@ -113,17 +72,7 @@ impl MetricSegment {
         self.temp_blks_written = totals.temp_blks_written;
     }
 
-    fn active_totals(&self) -> Option<CounterTotals> {
-        (!self.is_reset).then(|| self.totals())
-    }
-
-    /// Fold another similar interval into this segment losslessly.
-    pub fn merge_delta(&mut self, delta: &CounterDelta, ended_at: i64) {
-        debug_assert!(!self.is_reset, "cannot merge a delta into a reset marker");
-        if self.is_reset {
-            return;
-        }
-        self.ended_at = self.ended_at.max(ended_at);
+    fn merge_delta(&mut self, delta: &CounterDelta) {
         self.sample_count = self.sample_count.saturating_add(1);
         self.elapsed_secs += delta.elapsed_secs;
         let mut totals = self.totals();
@@ -131,13 +80,97 @@ impl MetricSegment {
         self.apply_totals(totals);
     }
 
+    fn merge_active(&mut self, other: &ActiveSegment) {
+        self.sample_count = self.sample_count.saturating_add(other.sample_count);
+        self.elapsed_secs += other.elapsed_secs;
+        let mut totals = self.totals();
+        totals.add_assign(&other.totals());
+        self.apply_totals(totals);
+    }
+}
+
+/// Discriminated payload of a [`MetricSegment`]: either coalesced counter
+/// deltas (`Active`) or an explicit server counter-reset marker (`Reset`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum SegmentKind {
+    Active(ActiveSegment),
+    Reset,
+}
+
+/// One coalesced steady-state period (or a counter-reset marker) stored in
+/// SQLite. Merging consecutive similar intervals simply adds their exact
+/// counter deltas, so every derived metric (`mean_latency_ms`,
+/// `rows_examined_per_sent`, `cache_hit_pct`, …) is an exact weighted mean with
+/// zero "average of averages" distortion.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MetricSegment {
+    pub id: i64,
+    pub started_at: i64,
+    pub ended_at: i64,
+    pub kind: SegmentKind,
+}
+
+impl MetricSegment {
+    /// Start a new active metric segment from one interval delta.
+    pub fn from_delta(started_at: i64, ended_at: i64, delta: &CounterDelta) -> Self {
+        Self {
+            id: 0,
+            started_at,
+            ended_at,
+            kind: SegmentKind::Active(ActiveSegment::from_delta(delta)),
+        }
+    }
+
+    /// Create an explicit counter-reset marker at `at_ts`.
+    pub fn reset_marker(at_ts: i64) -> Self {
+        Self {
+            id: 0,
+            started_at: at_ts,
+            ended_at: at_ts,
+            kind: SegmentKind::Reset,
+        }
+    }
+
+    pub fn is_reset(&self) -> bool {
+        matches!(self.kind, SegmentKind::Reset)
+    }
+
+    pub fn active(&self) -> Option<&ActiveSegment> {
+        match &self.kind {
+            SegmentKind::Active(active) => Some(active),
+            SegmentKind::Reset => None,
+        }
+    }
+
+    pub fn active_mut(&mut self) -> Option<&mut ActiveSegment> {
+        match &mut self.kind {
+            SegmentKind::Active(active) => Some(active),
+            SegmentKind::Reset => None,
+        }
+    }
+
+    fn active_totals(&self) -> Option<CounterTotals> {
+        self.active().map(ActiveSegment::totals)
+    }
+
+    /// Fold another similar interval into this segment losslessly.
+    pub fn merge_delta(&mut self, delta: &CounterDelta, ended_at: i64) {
+        let SegmentKind::Active(active) = &mut self.kind else {
+            debug_assert!(false, "cannot merge a delta into a reset marker");
+            return;
+        };
+        self.ended_at = self.ended_at.max(ended_at);
+        active.merge_delta(delta);
+    }
+
     pub fn mean_latency_ms(&self) -> Option<f64> {
         self.active_totals()?.mean_latency_ms()
     }
 
     pub fn calls_per_sec(&self) -> Option<f64> {
-        (!self.is_reset && self.elapsed_secs >= MIN_ELAPSED_SECS)
-            .then_some(self.calls as f64 / self.elapsed_secs)
+        let active = self.active()?;
+        (active.elapsed_secs >= MIN_ELAPSED_SECS)
+            .then_some(active.calls as f64 / active.elapsed_secs)
     }
 
     pub fn rows_examined_per_call(&self) -> Option<f64> {
@@ -223,10 +256,12 @@ pub fn should_merge_segment(
     now_ts: i64,
     plan_changed_since_segment: bool,
 ) -> bool {
-    if open.is_reset
-        || open.calls == 0
+    let Some(active) = open.active() else {
+        return false;
+    };
+    if active.calls == 0
         || plan_changed_since_segment
-        || !counter_presence_matches(open, delta)
+        || !active.totals().presence_matches(&delta.totals())
     {
         return false;
     }
@@ -239,7 +274,7 @@ pub fn should_merge_segment(
         return false;
     };
     if !approx_equal(open_mean, new_mean, 0.20, 0.5)
-        || !approx_equal(open.anchor_mean_ms, new_mean, 0.20, 0.5)
+        || !approx_equal(active.anchor_mean_ms, new_mean, 0.20, 0.5)
     {
         return false;
     }
@@ -249,7 +284,7 @@ pub fn should_merge_segment(
     {
         return false;
     }
-    if let (Some(anchor), Some(b)) = (open.anchor_work_per_call, delta.primary_work_per_call())
+    if let (Some(anchor), Some(b)) = (active.anchor_work_per_call, delta.primary_work_per_call())
         && !approx_equal(anchor, b, 0.20, 5.0)
     {
         return false;
@@ -464,18 +499,19 @@ fn aggregate_segments<'a>(
 ) -> Option<MetricSegment> {
     let mut acc: Option<MetricSegment> = None;
     for seg in iter {
-        if seg.is_reset || seg.calls == 0 {
+        let Some(active) = seg.active() else {
+            continue;
+        };
+        if active.calls == 0 {
             continue;
         }
         match &mut acc {
             None => acc = Some(seg.clone()),
             Some(total) => {
                 total.ended_at = total.ended_at.max(seg.ended_at);
-                total.sample_count = total.sample_count.saturating_add(seg.sample_count);
-                total.elapsed_secs += seg.elapsed_secs;
-                let mut totals = total.totals();
-                totals.add_assign(&seg.totals());
-                total.apply_totals(totals);
+                if let Some(total_active) = total.active_mut() {
+                    total_active.merge_active(active);
+                }
             }
         }
     }

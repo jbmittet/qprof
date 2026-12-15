@@ -688,7 +688,9 @@ pub fn demo_seed_history(now_ts: i64) -> Vec<DemoHistorySeed> {
                 temp_blks_written: Some(tmp * 32),
             },
         );
-        s.sample_count = samples;
+        if let Some(active) = s.active_mut() {
+            active.sample_count = samples;
+        }
         s
     };
 

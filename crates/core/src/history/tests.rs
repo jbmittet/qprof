@@ -75,8 +75,9 @@ fn steady_state_deltas_coalesce_and_real_changes_split() {
     };
     assert!(should_merge_segment(&seg, &d2, 1_060, false));
     seg.merge_delta(&d2, 1_060);
-    assert_eq!(seg.sample_count, 2);
-    assert_eq!(seg.calls, 200);
+    let active = seg.active().expect("active segment");
+    assert_eq!(active.sample_count, 2);
+    assert_eq!(active.calls, 200);
     assert!((seg.mean_latency_ms().unwrap() - 123.0).abs() < 1e-6);
     assert!((seg.rows_examined_per_call().unwrap() - 51_000.0).abs() < 1e-6);
 

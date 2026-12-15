@@ -11,8 +11,8 @@ mod tests;
 
 pub use plan_sig::{PlanSignature, PlanSource, PlanStep, PlanVersion, diff_signatures};
 pub use segments::{
-    HistoryMetric, MetricSegment, TimeRange, before_after_summary, should_merge_segment,
-    sparkline_string,
+    ActiveSegment, HistoryMetric, MetricSegment, SegmentKind, TimeRange, before_after_summary,
+    should_merge_segment, sparkline_string,
 };
 pub use sha256::sha256_hex;
 

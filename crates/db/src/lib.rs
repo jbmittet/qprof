@@ -78,7 +78,8 @@ pub trait QuerySource: Send {
     /// Columns and indexes for tables referenced by a query. The result is
     /// positionally aligned with `tables` (one entry per requested name, with
     /// a `note` when a table cannot be resolved). `default_schema` resolves
-    /// unqualified names; PostgreSQL ignores it and uses `search_path`.
+    /// unqualified names when provided (PostgreSQL falls back to `search_path`
+    /// when `None` or if the table is not in `default_schema`).
     fn fetch_table_schemas(
         &mut self,
         tables: &[String],
