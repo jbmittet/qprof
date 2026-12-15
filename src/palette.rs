@@ -2,9 +2,12 @@
 //! tag text with step numbers; this module maps those numbers to ratatui
 //! styles.
 
-use qprof_core::attribution::{STEP_PALETTE_LEN, Segment};
+use qprof_core::attribution::Segment;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
+
+/// Number of distinct background colors available for plan-step attribution.
+pub const STEP_PALETTE_LEN: usize = 12;
 
 const STEP_COLORS: [Color; STEP_PALETTE_LEN] = [
     Color::Rgb(24, 62, 96),  // blue

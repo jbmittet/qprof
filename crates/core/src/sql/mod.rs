@@ -9,7 +9,20 @@ pub use lexer::ByteSpan;
 pub use tables::{TableRef, extract_tables};
 
 use crate::model::Engine;
-use anyhow::{Result, bail};
+use std::fmt;
+
+/// Rejection reason returned by [`normalize_for_explain`] when a SQL string
+/// cannot be safely passed to `EXPLAIN`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExplainError(String);
+
+impl fmt::Display for ExplainError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ExplainError {}
 
 pub(crate) const FUNCTION_NAMES: &[&str] = &[
     "DATE",
@@ -65,35 +78,40 @@ pub fn line_has_function(line: &str) -> bool {
     !functions_wrapping_columns(line, &words).is_empty()
 }
 
-pub fn normalize_for_explain(sql: &str, engine: Engine) -> Result<String> {
+pub fn normalize_for_explain(sql: &str, engine: Engine) -> Result<String, ExplainError> {
     let mut text = sql.trim().to_string();
     if text.is_empty() {
-        bail!("the query text is empty");
+        return Err(ExplainError("the query text is empty".to_string()));
     }
     if let Some(stripped) = text.strip_suffix(';') {
         text = stripped.trim_end().to_string();
     }
     if text.is_empty() {
-        bail!("the query text is empty");
+        return Err(ExplainError("the query text is empty".to_string()));
     }
     if has_semicolon_outside_quotes(&text) {
-        bail!("EXPLAIN safety check: multiple statements are not allowed");
+        return Err(ExplainError(
+            "EXPLAIN safety check: multiple statements are not allowed".to_string(),
+        ));
     }
     let keyword = first_keyword(&text).unwrap_or_default();
     if keyword == "EXPLAIN" {
-        bail!("the query is already an EXPLAIN; EXPLAIN ANALYZE is never used by this tool");
+        return Err(ExplainError(
+            "the query is already an EXPLAIN; EXPLAIN ANALYZE is never used by this tool"
+                .to_string(),
+        ));
     }
     let allowed: &[&str] = match engine {
         Engine::MySql => &["SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "REPLACE"],
         Engine::Postgres => &["SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "MERGE"],
     };
     if !allowed.contains(&keyword.as_str()) {
-        bail!(
+        return Err(ExplainError(format!(
             "EXPLAIN is not attempted for this statement (first keyword: {}); \
              allowed data statements are {}",
             if keyword.is_empty() { "?" } else { &keyword },
             allowed.join(", ")
-        );
+        )));
     }
     Ok(text)
 }

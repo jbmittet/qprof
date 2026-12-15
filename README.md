@@ -1056,9 +1056,10 @@ storage schema.
 
 ```
 crates/core/      qprof_core: no terminal or database-driver dependencies
-  model/          engine-neutral rows, columns/sorting, filters/views, PlanReport
+  model/          engine-neutral rows, Interval, columns/sorting, filters/views, PlanReport, PlanSignature/diffs
   rates.rs        per-refresh interval deltas (Calls/s, Time/s)
-  history/        counter deltas, coalesced segments, PlanSignature/diffs, SHA-256
+  history/        counter deltas and coalesced metric segments
+  sha256.rs       pure-Rust SHA-256 helper
   fmt.rs          number/duration/byte/cost formatting
   sql/            SQL lexing helpers, EXPLAIN validation, placeholders,
                   heuristic table extraction (sql/tables.rs)
@@ -1068,8 +1069,9 @@ crates/db/        qprof_db: query-performance sources
   lib.rs          QuerySource trait, URL detection/redaction, target_key
   worker.rs       background DB thread (DbHandle) used by the TUI
   plan_common.rs  shared EXPLAIN cost roll-up / JSON helpers
+  pg_plan.rs      driver-free PostgreSQL JSON/TEXT EXPLAIN parser (shared by postgres and demo)
   mysql/          performance_schema provider (mod, conn, plan/{mod,json})
-  postgres/       pg_stat_statements provider (mod, tls, plan)
+  postgres/       pg_stat_statements provider (mod, tls)
   demo/           synthetic dataset, schemas, EXPLAIN generator, and seeded history for --demo and tests
 src/              qprof binary (TUI)
   main.rs         startup orchestration (config resolution, connection, app wiring)

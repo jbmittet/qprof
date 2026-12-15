@@ -1,7 +1,6 @@
-mod plan;
 mod tls;
 
-pub use plan::{postgres_json_plan_report, postgres_plan_report};
+pub use crate::pg_plan::{postgres_json_plan_report, postgres_plan_report};
 
 use crate::{QueryBatch, QuerySource, Reconnectable, with_reconnect_retry};
 use anyhow::{Context, Result, bail};

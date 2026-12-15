@@ -4,6 +4,7 @@
 //! (`palette::styled_lines`), so this module has no terminal dependency.
 
 use crate::config::ExplainQueryPosition;
+use crate::palette::STEP_PALETTE_LEN;
 use crate::store::QueryHistory;
 use chrono::{DateTime, Local};
 use qprof_core::attribution::{self, Segment};
@@ -368,7 +369,7 @@ fn push_step_legend(body: &mut Doc, attribution: &attribution::Attribution) {
         return;
     }
     body.push("Step colors (▌N = plan step N; estimated planner cost, NOT time):");
-    for step in attribution.steps.iter().take(attribution::STEP_PALETTE_LEN) {
+    for step in attribution.steps.iter().take(STEP_PALETTE_LEN) {
         let label = shorten_step_label(&step.label, 56);
         body.push_segments(vec![
             Segment::plain("  "),
@@ -376,10 +377,10 @@ fn push_step_legend(body: &mut Doc, attribution: &attribution::Attribution) {
             Segment::plain(format!("  ~{:5.1}%  {label}", step.percent)),
         ]);
     }
-    if attribution.steps.len() > attribution::STEP_PALETTE_LEN {
+    if attribution.steps.len() > STEP_PALETTE_LEN {
         body.push(format!(
             "  … {} more step(s); the ▌N markers in the plan identify them.",
-            attribution.steps.len() - attribution::STEP_PALETTE_LEN
+            attribution.steps.len() - STEP_PALETTE_LEN
         ));
     }
 }

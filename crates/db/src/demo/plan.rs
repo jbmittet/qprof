@@ -3,7 +3,7 @@
 //! Uses `qprof_core::attribution::scan_query` instead of a bespoke SQL parser
 //! so synthetic filters, group/sort keys, and limits mirror the inspected query.
 
-use crate::postgres::postgres_json_plan_report;
+use crate::pg_plan::postgres_json_plan_report;
 use anyhow::Result;
 use chrono::{Duration, Utc};
 use qprof_core::attribution::{ClauseKind, QueryScan, scan_query};

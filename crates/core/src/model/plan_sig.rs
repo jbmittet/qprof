@@ -1,4 +1,4 @@
-use super::sha256_hex;
+use crate::sha256::sha256_hex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 

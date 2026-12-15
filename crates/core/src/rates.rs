@@ -7,31 +7,10 @@
 //! without changing how the data is collected.
 
 use crate::history::{DigestKey, MIN_ELAPSED_SECS};
+pub use crate::model::Interval;
 use crate::model::QueryRow;
 use std::collections::HashMap;
 use std::time::Duration;
-
-/// Counter growth for one statement between two snapshots.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Interval {
-    pub calls: u64,
-    pub time_ms: f64,
-    /// Wall time between the two snapshots (not the configured interval:
-    /// manual refreshes and pauses make it vary).
-    pub elapsed: Duration,
-}
-
-impl Interval {
-    pub fn calls_per_sec(&self) -> f64 {
-        self.calls as f64 / self.elapsed.as_secs_f64()
-    }
-
-    /// Seconds of execution per second of wall time: roughly how many
-    /// connections this statement kept busy on average.
-    pub fn time_per_sec(&self) -> f64 {
-        self.time_ms / 1_000.0 / self.elapsed.as_secs_f64()
-    }
-}
 
 /// Set `interval` on each row of `current` from the matching row of
 /// `previous`, taken `elapsed` earlier. Rows without a previous match (first

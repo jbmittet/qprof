@@ -7,7 +7,6 @@ rust-version.workspace = true
 
 # Keep this crate free of terminal and database driver dependencies.
 [dependencies]
-anyhow.workspace = true
 chrono.workspace = true
 serde.workspace = true
 

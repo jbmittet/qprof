@@ -3,6 +3,7 @@
 
 pub mod demo;
 pub mod mysql;
+pub(crate) mod pg_plan;
 pub(crate) mod plan_common;
 pub mod postgres;
 pub mod worker;

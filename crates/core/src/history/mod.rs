@@ -3,18 +3,16 @@
 //!
 //! Pure domain logic with no SQLite, database driver, or terminal dependencies.
 
-mod plan_sig;
 mod segments;
-mod sha256;
 #[cfg(test)]
 mod tests;
 
-pub use plan_sig::{PlanSignature, PlanSource, PlanStep, PlanVersion, diff_signatures};
+pub use crate::model::{PlanSignature, PlanSource, PlanStep, PlanVersion, diff_signatures};
+pub use crate::sha256::sha256_hex;
 pub use segments::{
     ActiveSegment, HistoryMetric, MetricSegment, SegmentKind, TimeRange, before_after_summary,
     should_merge_segment, sparkline_string,
 };
-pub use sha256::sha256_hex;
 
 use crate::model::QueryRow;
 use serde::{Deserialize, Serialize};

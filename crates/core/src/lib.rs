@@ -8,4 +8,5 @@ pub mod fmt;
 pub mod history;
 pub mod model;
 pub mod rates;
+pub(crate) mod sha256;
 pub mod sql;

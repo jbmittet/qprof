@@ -1,5 +1,6 @@
 mod columns;
 mod filters;
+mod plan_sig;
 #[cfg(test)]
 mod tests;
 
@@ -9,11 +10,33 @@ pub use columns::{
     sanitize_weights, scroll_columns_for, sort_columns_for, sort_rows, sticky_columns_for,
 };
 pub use filters::{FilterSet, SavedView};
+pub use plan_sig::{PlanSignature, PlanSource, PlanStep, PlanVersion, diff_signatures};
 
-use crate::history::{PlanSignature, PlanSource};
-use crate::rates::Interval;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+/// Counter growth for one statement between two snapshots.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Interval {
+    pub calls: u64,
+    pub time_ms: f64,
+    /// Wall time between the two snapshots (not the configured interval:
+    /// manual refreshes and pauses make it vary).
+    pub elapsed: Duration,
+}
+
+impl Interval {
+    pub fn calls_per_sec(&self) -> f64 {
+        self.calls as f64 / self.elapsed.as_secs_f64()
+    }
+
+    /// Seconds of execution per second of wall time: roughly how many
+    /// connections this statement kept busy on average.
+    pub fn time_per_sec(&self) -> f64 {
+        self.time_ms / 1_000.0 / self.elapsed.as_secs_f64()
+    }
+}
 
 /// A database server's SQL dialect and catalogs. Which counters are
 /// available is a separate question, answered by [`Metrics`].

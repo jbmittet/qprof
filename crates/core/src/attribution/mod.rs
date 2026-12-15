@@ -70,8 +70,6 @@ pub struct QueryScan {
     pub notes: Vec<String>,
 }
 
-pub const STEP_PALETTE_LEN: usize = 12;
-
 #[derive(Debug, Clone)]
 pub struct AttributionStep {
     /// 1-based, in plan order (root first).

@@ -1486,7 +1486,6 @@ dependencies = [
 name = "qprof_core"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "chrono",
  "serde",
  "serde_json",
