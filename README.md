@@ -85,19 +85,46 @@ refresh interval. `Calls/s` and `Time/s` show recent activity instead, computed
 from the last two refreshes. See [What is measured](#what-is-measured) for the
 exact per-engine window and how rates are computed.
 
-## Build and run
+## Install and run
+
+### Homebrew (macOS & Linux)
+
+```sh
+brew install jbmittet/tap/qprof
+```
+
+To upgrade later:
+
+```sh
+brew upgrade qprof
+```
+
+### Prebuilt binaries
+
+Download a `.tar.gz` archive (macOS arm64/x86_64 or Linux x86_64/arm64) and
+`SHA256SUMS.txt` from the
+[GitHub Releases](https://github.com/jbmittet/qprof/releases) page, extract
+`qprof`, and place it on your `PATH`.
+
+### Build from source
 
 Requires Rust 1.88 or newer (edition 2024 and let-chains); developed and tested
-with Rust 1.99.
+with Rust 1.99+.
 
 ```sh
 cargo build --release
+# Binary is at ./target/release/qprof (or install into ~/.cargo/bin with `cargo install --path .`)
+```
 
-./target/release/qprof --url 'mysql://user:pass@127.0.0.1:3306/app'
-./target/release/qprof --url 'postgres://user:pass@127.0.0.1:5432/app'
+### Quick start
 
-# No database required:
-./target/release/qprof --demo
+```sh
+# Try it right away (no database required):
+qprof --demo
+
+# Connect to MySQL or PostgreSQL:
+qprof --url 'mysql://user:pass@127.0.0.1:3306/app'
+qprof --url 'postgres://user:pass@127.0.0.1:5432/app'
 ```
 
 The demo’s counters grow while it runs (some statements idle, one recently
