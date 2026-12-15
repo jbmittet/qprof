@@ -52,16 +52,25 @@ impl HistoryViewState {
 }
 
 impl App {
-    pub fn reload_history_summaries(&mut self) {
-        match self.store.list_summaries(self.history_target_id) {
+    pub fn reload_history_summaries(&mut self) -> bool {
+        let Some(target_id) = self.history_target_id else {
+            return true;
+        };
+        match self.store.list_summaries(target_id) {
             Ok(items) => {
+                self.watched_digests = items
+                    .iter()
+                    .filter(|item| item.watched)
+                    .map(|item| item.identity.clone())
+                    .collect();
                 self.history_items = items;
                 self.clamp_selection();
+                true
             }
-            Err(e) => self.set_error(format!("History load error: {e:#}")),
-        }
-        if let Ok(watched) = self.store.watched_identities(self.history_target_id) {
-            self.watched_digests = watched;
+            Err(e) => {
+                self.set_error(format!("History load error: {e:#}"));
+                false
+            }
         }
     }
 
@@ -71,27 +80,29 @@ impl App {
 
     /// Persist freshly fetched query counters into the coalesced history store
     /// (throttled to `history_settings.interval_secs`), and queue background
-    /// EXPLAIN checks for watched queries that changed or are due.
-    pub(super) fn record_queries_for_history(&mut self) {
+    /// EXPLAIN checks for watched queries that changed or are due. Returns an
+    /// error message when persistence fails so callers do not clobber it.
+    pub(super) fn record_queries_for_history(&mut self) -> Option<String> {
+        let target_id = self.history_target_id?;
         if !self.history_settings.enabled || self.rows_all.is_empty() {
-            return;
+            return None;
         }
         let interval = Duration::from_secs(self.history_settings.interval_secs.max(1));
         if let Some(last) = self.last_history_record
             && last.elapsed() < interval
         {
-            return;
+            return None;
         }
-        self.last_history_record = Some(Instant::now());
         let now_ts = Utc::now().timestamp();
         let plan_check_secs = self.history_settings.plan_check_secs.max(1) as i64;
         match self.store.record_refresh(
-            self.history_target_id,
+            target_id,
             &self.rows_all,
             now_ts,
             plan_check_secs,
         ) {
             Ok(res) => {
+                self.last_history_record = Some(Instant::now());
                 for (query_id, row_idx, _priority) in res.plan_check_candidates {
                     if let Some(row) = self.rows_all.get(row_idx) {
                         self.enqueue_history_plan_check(query_id, row.clone());
@@ -102,40 +113,50 @@ impl App {
                     self.reload_history_summaries();
                 }
                 self.refresh_open_history_popup();
+                None
             }
-            Err(e) => self.set_error(format!("History write failed: {e:#}")),
+            Err(e) => Some(format!("History write failed: {e:#}")),
         }
     }
 
     /// Record a plan captured during an interactive EXPLAIN (`x`) so the user
     /// gets automatic plan-change detection with zero extra server round-trips.
-    pub(super) fn record_interactive_plan(&mut self, row: &QueryRow, report: &PlanReport) -> Option<String> {
-        let signature = report.signature.as_ref()?;
+    pub(super) fn record_interactive_plan(
+        &mut self,
+        row: &QueryRow,
+        report: &PlanReport,
+    ) -> Result<Option<String>, String> {
+        let Some(target_id) = self.history_target_id else {
+            return Ok(None);
+        };
+        let Some(signature) = report.signature.as_ref() else {
+            return Ok(None);
+        };
         let now_ts = Utc::now().timestamp();
         let query_id = self
             .store
-            .ensure_query(self.history_target_id, row, now_ts)
-            .ok()?;
+            .ensure_query(target_id, row, now_ts)
+            .map_err(|e| format!("Saving plan failed: {e:#}"))?;
         let rendered = report.lines.join("\n");
         let outcome = self
             .store
             .record_plan(query_id, signature, report.plan_source, &rendered, now_ts)
-            .ok()?;
+            .map_err(|e| format!("Saving plan failed: {e:#}"))?;
         if self.tab == Tab::History {
             self.reload_history_summaries();
         }
         self.refresh_open_history_popup();
         match outcome {
-            PlanRecordOutcome::Changed(v) => Some(format!(
+            PlanRecordOutcome::Changed(v) => Ok(Some(format!(
                 "Plan change detected: {}",
                 if v.diff_summary.is_empty() {
                     v.summary
                 } else {
                     v.diff_summary
                 }
-            )),
-            PlanRecordOutcome::Initial => Some("Initial plan baseline recorded".to_string()),
-            PlanRecordOutcome::Unchanged => None,
+            ))),
+            PlanRecordOutcome::Initial => Ok(Some("Initial plan baseline recorded".to_string())),
+            PlanRecordOutcome::Unchanged => Ok(None),
         }
     }
 
@@ -241,14 +262,16 @@ impl App {
                     .set_watched_by_id(item.query_id, next, now_ts)
                 {
                     Ok(()) => {
-                        self.reload_history_summaries();
+                        let reloaded = self.reload_history_summaries();
                         if next {
                             if let Some(row) = self.find_live_row(&item.identity) {
                                 self.enqueue_history_plan_check(item.query_id, row);
                                 self.pump_history_plan_queue();
                             }
-                            self.set_status("Watching query (metrics + plan changes tracked)");
-                        } else {
+                            if reloaded {
+                                self.set_status("Watching query (metrics + plan changes tracked)");
+                            }
+                        } else if reloaded {
                             self.set_status("Stopped watching query (stored history kept)");
                         }
                     }
@@ -260,20 +283,23 @@ impl App {
     }
 
     pub(super) fn toggle_watch_row(&mut self, row: &QueryRow, now_ts: i64) -> Option<bool> {
+        let Some(target_id) = self.history_target_id else {
+            self.set_error("History store is unavailable for this session");
+            return None;
+        };
         let next = !self.is_row_watched(row);
-        match self
-            .store
-            .set_watched(self.history_target_id, row, next, now_ts)
-        {
+        match self.store.set_watched(target_id, row, next, now_ts) {
             Ok(query_id) => {
-                self.reload_history_summaries();
+                let reloaded = self.reload_history_summaries();
                 if next {
                     self.enqueue_history_plan_check(query_id, row.clone());
                     self.pump_history_plan_queue();
-                    self.set_status(
-                        "Watching query ★ (tracking metric changes & EXPLAIN plan versions)",
-                    );
-                } else {
+                    if reloaded {
+                        self.set_status(
+                            "Watching query ★ (tracking metric changes & EXPLAIN plan versions)",
+                        );
+                    }
+                } else if reloaded {
                     self.set_status("Stopped watching query (existing history kept)");
                 }
                 Some(next)
@@ -306,11 +332,12 @@ impl App {
     }
 
     pub(super) fn open_history_for_row(&mut self, row: &QueryRow, back: Option<Popup>) {
+        let Some(target_id) = self.history_target_id else {
+            self.set_error("History store is unavailable for this session");
+            return;
+        };
         let now_ts = Utc::now().timestamp();
-        match self
-            .store
-            .ensure_query(self.history_target_id, row, now_ts)
-        {
+        match self.store.ensure_query(target_id, row, now_ts) {
             Ok(query_id) => self.open_history_by_id(query_id, Some(row.clone()), back),
             Err(e) => self.set_error(format!("Could not open history: {e:#}")),
         }
@@ -388,8 +415,9 @@ impl App {
     pub(super) fn delete_history_entry(&mut self, query_id: i64) {
         match self.store.delete_query_history(query_id) {
             Ok(()) => {
-                self.reload_history_summaries();
-                self.set_status("Deleted recorded history for query");
+                if self.reload_history_summaries() {
+                    self.set_status("Deleted recorded history for query");
+                }
             }
             Err(e) => self.set_error(format!("Could not delete history: {e:#}")),
         }
@@ -478,7 +506,7 @@ impl App {
                 Some(Popup::Detail {
                     doc,
                     scroll: 0,
-                    plan_query: None,
+                    kind: DetailKind::HistoryPlan,
                 })
             }
             KeyCode::Char('x') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -504,12 +532,13 @@ impl App {
                 {
                     Ok(()) => {
                         state.history.watched = next;
-                        self.reload_history_summaries();
-                        self.set_status(if next {
-                            "Watching query ★"
-                        } else {
-                            "Stopped watching query"
-                        });
+                        if self.reload_history_summaries() {
+                            self.set_status(if next {
+                                "Watching query ★"
+                            } else {
+                                "Stopped watching query"
+                            });
+                        }
                     }
                     Err(e) => self.set_error(format!("Could not toggle watch: {e:#}")),
                 }
@@ -545,9 +574,10 @@ impl App {
 
     /// Brief one-line history badge for the Query Detail popup, if recorded.
     pub(super) fn query_history_badge(&self, row: &QueryRow) -> Option<String> {
+        let target_id = self.history_target_id?;
         let id = self
             .store
-            .find_query_id(self.history_target_id, &DigestIdentity::from_row(row))
+            .find_query_id(target_id, &DigestIdentity::from_row(row))
             .ok()??;
         let history = self.store.load_history(id, None).ok()??;
         let active_segs = history.segments.iter().filter(|s| !s.is_reset).count();

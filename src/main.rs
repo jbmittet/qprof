@@ -144,7 +144,7 @@ fn main() -> Result<()> {
     let mut store = Store::open(&settings.store_path)?;
 
     if let Some(Command::Views { cmd }) = command {
-        return run_views(&store, cmd);
+        return run_views(&mut store, cmd);
     }
     if let Some(Command::History { cmd }) = command {
         return run_history(&mut store, cmd);
@@ -378,8 +378,13 @@ fn run_history(store: &mut Store, cmd: HistoryCmd) -> Result<()> {
                     store.path().display()
                 );
             } else {
+                let compaction = if stats.compacted {
+                    "database compacted"
+                } else {
+                    "skipped compaction (database in use by another process)"
+                };
                 println!(
-                    "Cleared history in {} (saved views preserved): {} target(s), {} query digest(s), {} segment(s), {} plan version(s) removed; database compacted.",
+                    "Cleared history in {} (saved views preserved): {} target(s), {} query digest(s), {} segment(s), {} plan version(s) removed; {compaction}.",
                     store.path().display(),
                     stats.targets,
                     stats.queries,
@@ -392,7 +397,7 @@ fn run_history(store: &mut Store, cmd: HistoryCmd) -> Result<()> {
     Ok(())
 }
 
-fn run_views(store: &Store, cmd: ViewsCmd) -> Result<()> {
+fn run_views(store: &mut Store, cmd: ViewsCmd) -> Result<()> {
     match cmd {
         ViewsCmd::List { json } => {
             let views = store.list_views()?;

@@ -16,16 +16,15 @@ pub enum CopyOutcome {
 }
 
 pub fn copy(text: &str) -> Result<CopyOutcome> {
-    let native = native_copy(text);
+    if native_copy(text) {
+        return Ok(CopyOutcome::Native);
+    }
 
     let mut stdout = std::io::stdout();
     let terminal = stdout
         .write_all(osc52_sequence(text).as_bytes())
         .and_then(|_| stdout.flush());
 
-    if native {
-        return Ok(CopyOutcome::Native);
-    }
     match terminal {
         Ok(()) => Ok(CopyOutcome::Terminal),
         Err(error) => Err(anyhow!("writing OSC 52 clipboard sequence: {error}")),
@@ -123,9 +122,14 @@ fn pipe_to(program: &str, args: &[&str], text: &str) -> bool {
         return false;
     };
     let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
         return false;
     };
     if stdin.write_all(text.as_bytes()).is_err() {
+        drop(stdin);
+        let _ = child.kill();
+        let _ = child.wait();
         return false;
     }
     drop(stdin);

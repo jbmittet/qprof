@@ -2,8 +2,13 @@ mod plan;
 
 pub use plan::{postgres_json_plan_report, postgres_json_plan_signature, postgres_plan_report};
 
-use crate::QuerySource;
+use crate::{
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_KEEPALIVE_IDLE, DEFAULT_STATEMENT_TIMEOUT_MS, QuerySource,
+    Reconnectable, with_reconnect_retry,
+};
 use anyhow::{Context, Result, bail};
+use postgres::{Client, IsolationLevel, Row};
+use postgres_native_tls::MakeTlsConnector;
 use qprof_core::history::PlanSource;
 use qprof_core::model::{
     ColumnSchema, Engine, IndexSchema, PlanReport, QueryRow, SessionRow, TableSchema,
@@ -11,8 +16,6 @@ use qprof_core::model::{
 use qprof_core::sql::{
     extract_tables, first_keyword, normalize_for_explain, replace_pg_placeholders,
 };
-use postgres::{Client, Row};
-use postgres_native_tls::MakeTlsConnector;
 
 pub struct PostgresSource {
     url: String,
@@ -38,7 +41,7 @@ impl PostgresSource {
         })
     }
 
-    fn reconnect(&mut self) -> Result<()> {
+    fn reconnect_inner(&mut self) -> Result<()> {
         self.client = connect_client(&self.url).context("reconnecting to PostgreSQL")?;
         self.modern_timing = detect_modern_timing(&mut self.client);
         self.current_db = current_database(&mut self.client);
@@ -163,13 +166,25 @@ impl PostgresSource {
         tables: &[String],
         _default_schema: Option<&str>,
     ) -> Result<Vec<TableSchema>> {
+        if tables.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Snapshot all catalog lookups in a single REPEATABLE READ READ ONLY
+        // transaction and resolve columns/indexes by `c.oid` so concurrent DDL
+        // cannot produce torn metadata across queries.
+        let mut tx = self
+            .client
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .context("starting read-only catalog transaction")?;
         let mut out = Vec::with_capacity(tables.len());
         for requested in tables {
             let (schema_opt, name) = split_pg_name(requested);
-            let info = self
-                .client
+            let info = tx
                 .query(
-                    "SELECT n.nspname, c.relname, c.relkind::text,
+                    "SELECT c.oid, n.nspname, c.relname, c.relkind::text,
                             c.reltuples::bigint,
                             (CASE WHEN c.relkind IN ('r', 'p', 'm', 'f')
                                   THEN pg_total_relation_size(c.oid)
@@ -200,11 +215,14 @@ impl PostgresSource {
                 });
                 continue;
             };
-            let schema = opt_string(row, 0).unwrap_or_default();
-            let actual_name = opt_string(row, 1).unwrap_or(name);
-            let relkind = opt_string(row, 2).unwrap_or_default();
-            let row_estimate = opt_i64(row, 3).filter(|v| *v >= 0).map(|v| v as u64);
-            let size_bytes = opt_i64(row, 4).filter(|v| *v >= 0).map(|v| v as u64);
+            let rel_oid: u32 = row
+                .try_get(0)
+                .with_context(|| format!("reading pg_class.oid for {requested}"))?;
+            let schema = opt_string(row, 1).unwrap_or_default();
+            let actual_name = opt_string(row, 2).unwrap_or(name);
+            let relkind = opt_string(row, 3).unwrap_or_default();
+            let row_estimate = opt_i64(row, 4).filter(|v| *v >= 0).map(|v| v as u64);
+            let size_bytes = opt_i64(row, 5).filter(|v| *v >= 0).map(|v| v as u64);
             let kind = Some(
                 match relkind.as_str() {
                     "r" => "table",
@@ -217,22 +235,19 @@ impl PostgresSource {
                 .to_string(),
             );
 
-            let column_rows = self
-                .client
+            let column_rows = tx
                 .query(
                     "SELECT a.attname,
                             format_type(a.atttypid, a.atttypmod),
                             NOT a.attnotnull,
                             COALESCE(pg_get_expr(d.adbin, d.adrelid), '')
                      FROM pg_attribute a
-                     JOIN pg_class c ON c.oid = a.attrelid
-                     JOIN pg_namespace n ON n.oid = c.relnamespace
                      LEFT JOIN pg_attrdef d
                             ON d.adrelid = a.attrelid AND d.adnum = a.attnum
-                     WHERE n.nspname = $1 AND c.relname = $2
+                     WHERE a.attrelid = $1
                        AND a.attnum > 0 AND NOT a.attisdropped
                      ORDER BY a.attnum",
-                    &[&schema, &actual_name],
+                    &[&rel_oid],
                 )
                 .with_context(|| format!("reading pg_attribute for {requested}"))?;
             let columns = column_rows
@@ -247,22 +262,19 @@ impl PostgresSource {
                 })
                 .collect();
 
-            let index_rows = self
-                .client
+            let index_rows = tx
                 .query(
                     "SELECT i.relname,
                             pg_get_indexdef(i.oid),
                             ix.indisunique,
-                            (CASE WHEN has_table_privilege(t.oid, 'SELECT')
+                            (CASE WHEN has_table_privilege(ix.indrelid, 'SELECT')
                                   THEN pg_relation_size(i.oid)
                                   ELSE NULL END)::bigint
                      FROM pg_index ix
                      JOIN pg_class i ON i.oid = ix.indexrelid
-                     JOIN pg_class t ON t.oid = ix.indrelid
-                     JOIN pg_namespace n ON n.oid = t.relnamespace
-                     WHERE n.nspname = $1 AND t.relname = $2
+                     WHERE ix.indrelid = $1
                      ORDER BY i.relname",
-                    &[&schema, &actual_name],
+                    &[&rel_oid],
                 )
                 .with_context(|| format!("reading pg_index/pg_class for {requested}"))?;
             let indexes = index_rows
@@ -288,18 +300,23 @@ impl PostgresSource {
                 note: None,
             });
         }
+        tx.commit().context("closing read-only catalog transaction")?;
         Ok(out)
     }
 
     fn explain_query_inner(&mut self, row: &QueryRow, read_only_only: bool) -> Result<PlanReport> {
-        if let (Some(digest_db), Some(current)) =
-            (row.database.as_deref(), self.current_db.as_deref())
-            && !digest_db.eq_ignore_ascii_case(current)
-        {
-            bail!(
-                "this query ran in database {digest_db:?}; connect to that database to EXPLAIN \
-                 it (current database: {current:?})"
-            );
+        if let Some(digest_db) = row.database.as_deref() {
+            match self.current_db.as_deref() {
+                Some(current) if digest_db.eq_ignore_ascii_case(current) => {}
+                Some(current) => bail!(
+                    "this query ran in database {digest_db:?}; connect to that database to EXPLAIN \
+                     it (current database: {current:?})"
+                ),
+                None => bail!(
+                    "cannot verify current database before EXPLAINing query from database \
+                     {digest_db:?}"
+                ),
+            }
         }
         if read_only_only
             && !matches!(first_keyword(&row.query).as_deref(), Some("SELECT" | "WITH"))
@@ -312,16 +329,33 @@ impl PostgresSource {
         let (rewritten, params) = replace_pg_placeholders(&row.query);
         let sql = normalize_for_explain(&rewritten, Engine::Postgres)?;
 
-        if let Ok(rows) = self
+        match self
             .client
             .query(&format!("EXPLAIN (FORMAT JSON) {sql}"), &[])
-            && let Some(row) = rows.first()
-            && let Ok(value) = row.try_get::<usize, serde_json::Value>(0)
-            && let Ok(mut report) = postgres_json_plan_report(&value, params > 0)
         {
-            report.plan_source = PlanSource::DigestApprox;
-            report.note = Some(postgres_note(params, true, report.cost_basis.is_some()));
-            return Ok(report);
+            Ok(rows) => {
+                if let Some(row) = rows.first()
+                    && let Ok(value) = row.try_get::<usize, serde_json::Value>(0)
+                    && let Ok(mut report) = postgres_json_plan_report(&value, params > 0)
+                {
+                    report.plan_source = PlanSource::DigestApprox;
+                    report.note = Some(postgres_note(params, true, report.cost_basis.is_some()));
+                    return Ok(report);
+                }
+            }
+            Err(error) => {
+                // Only fall back to FORMAT TEXT when the server explicitly
+                // rejects JSON format (`0A000` feature_not_supported). On
+                // transport, permission, missing-table, timeout, or SQL syntax
+                // errors, return immediately without a wasted second round-trip.
+                let is_unsupported_format = error
+                    .as_db_error()
+                    .is_some_and(|db| db.code().code() == "0A000");
+                if !is_unsupported_format {
+                    return Err(error)
+                        .context("running EXPLAIN (the statement was not executed)");
+                }
+            }
         }
 
         let rows = self
@@ -370,31 +404,45 @@ fn split_pg_name(requested: &str) -> (Option<String>, String) {
     }
 }
 
+fn is_pg_driver_transport_error(err: &postgres::Error) -> bool {
+    if err.is_closed() {
+        return true;
+    }
+    match err.as_db_error() {
+        Some(db) => {
+            let code = db.code().code();
+            // Class 08 = connection exception, 57P = admin/crash shutdown.
+            code.starts_with("08") || code.starts_with("57P")
+        }
+        None => true,
+    }
+}
+
+impl Reconnectable for PostgresSource {
+    fn is_transport_error(&self, err: &anyhow::Error) -> bool {
+        if self.client.is_closed() {
+            return true;
+        }
+        err.chain().any(|cause| {
+            cause
+                .downcast_ref::<postgres::Error>()
+                .is_some_and(is_pg_driver_transport_error)
+                || cause.downcast_ref::<std::io::Error>().is_some()
+        })
+    }
+
+    fn reconnect(&mut self) -> Result<()> {
+        self.reconnect_inner()
+    }
+}
+
 impl QuerySource for PostgresSource {
     fn fetch_queries(&mut self) -> Result<Vec<QueryRow>> {
-        match self.fetch_queries_inner() {
-            Ok(v) => Ok(v),
-            Err(first) => {
-                self.reconnect().with_context(|| {
-                    format!("initial query failed ({first:#}) and reconnect failed")
-                })?;
-                self.fetch_queries_inner().with_context(|| {
-                    format!("refresh failed after reconnect (first error: {first:#})")
-                })
-            }
-        }
+        with_reconnect_retry(self, "query refresh", Self::fetch_queries_inner)
     }
 
     fn fetch_sessions(&mut self) -> Result<Vec<SessionRow>> {
-        match self.fetch_sessions_inner() {
-            Ok(v) => Ok(v),
-            Err(first) => {
-                self.reconnect().with_context(|| {
-                    format!("initial query failed ({first:#}) and reconnect failed")
-                })?;
-                self.fetch_sessions_inner()
-            }
-        }
+        with_reconnect_retry(self, "sessions refresh", Self::fetch_sessions_inner)
     }
 
     fn fetch_table_schemas(
@@ -402,47 +450,19 @@ impl QuerySource for PostgresSource {
         tables: &[String],
         default_schema: Option<&str>,
     ) -> Result<Vec<TableSchema>> {
-        match self.fetch_table_schemas_inner(tables, default_schema) {
-            Ok(v) => Ok(v),
-            Err(first) => {
-                self.reconnect().with_context(|| {
-                    format!("catalog query failed ({first:#}) and reconnect failed")
-                })?;
-                self.fetch_table_schemas_inner(tables, default_schema)
-            }
-        }
+        with_reconnect_retry(self, "catalog query", |s| {
+            s.fetch_table_schemas_inner(tables, default_schema)
+        })
     }
 
     fn explain_query(&mut self, row: &QueryRow) -> Result<PlanReport> {
-        match self.explain_query_inner(row, false) {
-            Ok(v) => Ok(v),
-            Err(first) => {
-                if self.client.is_closed() {
-                    self.reconnect()?;
-                    self.explain_query_inner(row, false).with_context(|| {
-                        format!("EXPLAIN failed after reconnect (first error: {first:#})")
-                    })
-                } else {
-                    Err(first)
-                }
-            }
-        }
+        with_reconnect_retry(self, "EXPLAIN", |s| s.explain_query_inner(row, false))
     }
 
     fn explain_for_history(&mut self, row: &QueryRow) -> Result<PlanReport> {
-        match self.explain_query_inner(row, true) {
-            Ok(v) => Ok(v),
-            Err(first) => {
-                if self.client.is_closed() {
-                    self.reconnect()?;
-                    self.explain_query_inner(row, true).with_context(|| {
-                        format!("EXPLAIN failed after reconnect (first error: {first:#})")
-                    })
-                } else {
-                    Err(first)
-                }
-            }
-        }
+        with_reconnect_retry(self, "history EXPLAIN", |s| {
+            s.explain_query_inner(row, true)
+        })
     }
 }
 
@@ -497,12 +517,25 @@ struct TlsOptions {
 /// was explicitly requested.
 fn connect_client(url: &str) -> Result<Client> {
     let (sanitized, tls) = sanitize_url(url)?;
-    let config: postgres::Config = sanitized
+    let mut config: postgres::Config = sanitized
         .parse()
         .context("invalid PostgreSQL connection string")?;
-    config
+    if config.get_connect_timeout().is_none() {
+        config.connect_timeout(DEFAULT_CONNECT_TIMEOUT);
+    }
+    config.keepalives(true);
+    if config.get_keepalives_idle() == std::time::Duration::from_secs(7200) {
+        config.keepalives_idle(DEFAULT_KEEPALIVE_IDLE);
+    }
+    let mut client = config
         .connect(tls_connector(&tls)?)
-        .context("connecting to PostgreSQL (check host, credentials and sslmode)")
+        .context("connecting to PostgreSQL (check host, credentials and sslmode)")?;
+    // Best-effort session statement timeout so a locked catalog or runaway
+    // query cannot wedge `db-worker` indefinitely.
+    let _ = client.batch_execute(&format!(
+        "SET statement_timeout = '{DEFAULT_STATEMENT_TIMEOUT_MS}ms'"
+    ));
+    Ok(client)
 }
 
 fn tls_connector(tls: &TlsOptions) -> Result<MakeTlsConnector> {

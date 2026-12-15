@@ -472,13 +472,7 @@ pub fn write_default_settings(path: impl AsRef<Path>) -> Result<PathBuf> {
 }
 
 fn write_text(path: &Path, text: &str) -> Result<PathBuf> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
-    std::fs::write(path, text)
+    store::atomic_write_file(path, text.as_bytes())
         .with_context(|| format!("writing settings file {}", path.display()))?;
     Ok(path.to_path_buf())
 }

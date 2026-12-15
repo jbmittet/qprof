@@ -169,13 +169,17 @@ pub(super) fn suggest_export_path(all: bool) -> String {
 }
 
 impl App {
-    pub fn reload_views(&mut self) {
+    pub fn reload_views(&mut self) -> bool {
         match self.store.list_views() {
             Ok(views) => {
                 self.views = views;
                 self.clamp_selection();
+                true
             }
-            Err(e) => self.set_error(format!("cannot list saved views: {e:#}")),
+            Err(e) => {
+                self.set_error(format!("cannot list saved views: {e:#}"));
+                false
+            }
         }
     }
 
@@ -227,12 +231,13 @@ impl App {
         );
         match self.store.save_view(&view) {
             Ok(saved) => {
-                self.reload_views();
-                self.set_status(format!(
-                    "Saved view \"{}\" to {}",
-                    saved.name,
-                    self.store.path().display()
-                ));
+                if self.reload_views() {
+                    self.set_status(format!(
+                        "Saved view \"{}\" to {}",
+                        saved.name,
+                        self.store.path().display()
+                    ));
+                }
             }
             Err(e) => self.error_popup("Could not save view", &e),
         }
@@ -278,8 +283,9 @@ impl App {
     pub(super) fn delete_view(&mut self, id: i64) {
         match self.store.delete_view(id) {
             Ok(true) => {
-                self.reload_views();
-                self.set_status("View deleted");
+                if self.reload_views() {
+                    self.set_status("View deleted");
+                }
             }
             Ok(false) => self.set_status("View no longer exists"),
             Err(e) => self.error_popup("Could not delete view", &e),
@@ -304,23 +310,24 @@ impl App {
     pub(super) fn import_views(&mut self, path: &str) {
         let result = import_from_file(path).and_then(|views| {
             let n = views.len();
-            import_views(&self.store, views, false).map(|imported| (n, imported))
+            import_views(&mut self.store, views, false).map(|imported| (n, imported))
         });
         match result {
             Ok((n, imported)) => {
-                self.reload_views();
-                let renamed = imported
-                    .iter()
-                    .filter(|v| v.name.contains("(imported"))
-                    .count();
-                self.set_status(format!(
-                    "Imported {n} view(s){} from {path}",
-                    if renamed > 0 {
-                        format!(" ({renamed} renamed to avoid conflicts)")
-                    } else {
-                        String::new()
-                    }
-                ));
+                if self.reload_views() {
+                    let renamed = imported
+                        .iter()
+                        .filter(|v| v.name.contains("(imported"))
+                        .count();
+                    self.set_status(format!(
+                        "Imported {n} view(s){} from {path}",
+                        if renamed > 0 {
+                            format!(" ({renamed} renamed to avoid conflicts)")
+                        } else {
+                            String::new()
+                        }
+                    ));
+                }
             }
             Err(e) => self.error_popup("Import failed", &e),
         }

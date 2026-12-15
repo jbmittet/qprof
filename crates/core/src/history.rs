@@ -260,10 +260,19 @@ pub struct MetricSegment {
 fn add_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     match (a, b) {
         (Some(x), Some(y)) => Some(x.saturating_add(y)),
-        (Some(x), None) => Some(x),
-        (None, Some(y)) => Some(y),
-        (None, None) => None,
+        _ => None,
     }
+}
+
+fn counter_presence_matches(open: &MetricSegment, delta: &CounterDelta) -> bool {
+    open.rows_examined.is_some() == delta.rows_examined.is_some()
+        && open.rows_sent.is_some() == delta.rows_sent.is_some()
+        && open.no_index_used.is_some() == delta.no_index_used.is_some()
+        && open.tmp_disk_tables.is_some() == delta.tmp_disk_tables.is_some()
+        && open.sort_merge_passes.is_some() == delta.sort_merge_passes.is_some()
+        && open.shared_blks_hit.is_some() == delta.shared_blks_hit.is_some()
+        && open.shared_blks_read.is_some() == delta.shared_blks_read.is_some()
+        && open.temp_blks_written.is_some() == delta.temp_blks_written.is_some()
 }
 
 impl MetricSegment {
@@ -317,6 +326,10 @@ impl MetricSegment {
 
     /// Fold another similar interval into this segment losslessly.
     pub fn merge_delta(&mut self, delta: &CounterDelta, ended_at: i64) {
+        debug_assert!(!self.is_reset, "cannot merge a delta into a reset marker");
+        if self.is_reset {
+            return;
+        }
         self.ended_at = self.ended_at.max(ended_at);
         self.sample_count = self.sample_count.saturating_add(1);
         self.elapsed_secs += delta.elapsed_secs;
@@ -446,7 +459,11 @@ pub fn should_merge_segment(
     now_ts: i64,
     plan_changed_since_segment: bool,
 ) -> bool {
-    if open.is_reset || open.calls == 0 || plan_changed_since_segment {
+    if open.is_reset
+        || open.calls == 0
+        || plan_changed_since_segment
+        || !counter_presence_matches(open, delta)
+    {
         return false;
     }
     if now_ts - open.ended_at > MAX_COALESCE_GAP_SECS {
@@ -1362,5 +1379,28 @@ mod tests {
         let summary = before_after_summary(&[before, after], 2_050, Metrics::MYSQL).unwrap();
         assert!(summary.contains("145.0 ms → 1.80 ms"), "{summary}");
         assert!(summary.contains("50.0K → 12"), "{summary}");
+    }
+
+    #[test]
+    fn segment_does_not_merge_when_optional_counter_presence_differs() {
+        let open = MetricSegment::from_delta(
+            1_000,
+            1_030,
+            &CounterDelta {
+                elapsed_secs: 30.0,
+                calls: 10,
+                time_ms: 100.0,
+                rows_examined: Some(1_000),
+                ..Default::default()
+            },
+        );
+        let missing_counter = CounterDelta {
+            elapsed_secs: 30.0,
+            calls: 100,
+            time_ms: 1_000.0,
+            rows_examined: None,
+            ..Default::default()
+        };
+        assert!(!should_merge_segment(&open, &missing_counter, 1_060, false));
     }
 }

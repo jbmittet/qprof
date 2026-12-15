@@ -14,7 +14,7 @@ impl App {
         self.detail_back = None;
         self.pending.explain = None;
         self.detail_seq += 1;
-        let detail: Option<(Doc, Option<Box<QueryRow>>)> = match self.tab {
+        let detail: Option<(Doc, DetailKind)> = match self.tab {
             Tab::Queries => self.rows.get(self.q_selected).cloned().map(|row| {
                 let (schemas, note) = self.table_schemas_for(&row);
                 let history_note = self.query_history_badge(&row);
@@ -25,23 +25,23 @@ impl App {
                     history_note.as_deref(),
                     self.profile.metrics,
                 );
-                (doc, Some(Box::new(row)))
+                (doc, DetailKind::Query(Box::new(row)))
             }),
             Tab::Sessions => self
                 .sessions
                 .get(self.s_selected)
-                .map(|row| (detail::session_detail(row), None)),
+                .map(|row| (detail::session_detail(row), DetailKind::Info)),
             Tab::Views => self
                 .views
                 .get(self.v_selected)
-                .map(|row| (detail::view_detail(row), None)),
+                .map(|row| (detail::view_detail(row), DetailKind::Info)),
             Tab::History => None,
         };
-        if let Some((doc, plan_query)) = detail {
+        if let Some((doc, kind)) = detail {
             self.popup = Some(Popup::Detail {
                 doc,
                 scroll: 0,
-                plan_query,
+                kind,
             });
             // Table metadata may already be waiting (always, for inline sources).
             self.poll_db();
@@ -55,7 +55,7 @@ impl App {
             let plan = Popup::Detail {
                 doc: cache.plan.clone(),
                 scroll: cache.plan_scroll,
-                plan_query: None,
+                kind: DetailKind::LivePlan,
             };
             self.detail_back = Some(Box::new(original));
             self.popup = Some(plan);
@@ -82,7 +82,7 @@ impl App {
             && matches!(
                 &self.popup,
                 Some(Popup::Detail {
-                    plan_query: Some(_),
+                    kind: DetailKind::Query(_),
                     ..
                 })
             );
@@ -91,7 +91,7 @@ impl App {
         }
         let original = self.popup.take().expect("checked above");
         let Popup::Detail {
-            plan_query: Some(row),
+            kind: DetailKind::Query(row),
             ..
         } = &original
         else {
@@ -101,7 +101,7 @@ impl App {
             Ok(DbPayload::Plan(report)) => {
                 let row_clone = (**row).clone();
                 let plan = detail::plan_detail(row, &report, self.explain_query_position);
-                let history_notice = self.record_interactive_plan(&row_clone, &report);
+                let history_result = self.record_interactive_plan(&row_clone, &report);
                 self.explain_cache = Some(ExplainCache {
                     plan: plan.clone(),
                     plan_scroll: 0,
@@ -110,13 +110,14 @@ impl App {
                 self.popup = Some(Popup::Detail {
                     doc: plan,
                     scroll: 0,
-                    plan_query: None,
+                    kind: DetailKind::LivePlan,
                 });
-                match history_notice {
-                    Some(notice) => self.set_status(format!("{notice} (Esc goes back)")),
-                    None => self.set_status(
+                match history_result {
+                    Ok(Some(notice)) => self.set_status(format!("{notice} (Esc goes back)")),
+                    Ok(None) => self.set_status(
                         "EXPLAIN plan loaded (the statement was not executed; Esc goes back)",
                     ),
+                    Err(err) => self.set_error(err),
                 }
             }
             Ok(_) => unreachable!("explain request answered with another payload"),
@@ -129,8 +130,15 @@ impl App {
         }
     }
 
+    #[cfg(test)]
     pub fn is_plan_popup(&self) -> bool {
-        self.detail_back.is_some()
+        matches!(
+            self.popup,
+            Some(Popup::Detail {
+                kind: DetailKind::LivePlan,
+                ..
+            })
+        )
     }
 
     #[cfg(test)]
@@ -152,13 +160,14 @@ impl App {
         } else {
             row.schema.clone().or_else(|| row.database.clone())
         };
+        let now = Instant::now();
         let limited: Vec<String> = row.tables.iter().take(MAX_DETAIL_TABLES).cloned().collect();
         let missing: Vec<String> = limited
             .iter()
             .filter(|t| {
-                !self
-                    .schema_cache
-                    .contains_key(&(default_schema.clone(), (*t).clone()))
+                self.schema_cache
+                    .get(&(default_schema.clone(), (*t).clone()))
+                    .is_none_or(|(_, cached_at)| now.saturating_duration_since(*cached_at) >= SCHEMA_CACHE_TTL)
             })
             .cloned()
             .collect();
@@ -172,6 +181,16 @@ impl App {
         let schemas = self.cached_schemas(&limited, &default_schema);
         if missing.is_empty() {
             return (schemas, note);
+        }
+        // Avoid sending a duplicate catalog request if one is already in flight
+        // for this open detail (e.g. toggling `w` while schemas are loading).
+        if self
+            .pending
+            .schemas
+            .as_ref()
+            .is_some_and(|pending| pending.seq == self.detail_seq)
+        {
+            return (schemas, Some("Loading table metadata…".to_string()));
         }
         let id = self.db.send(DbRequest::Schemas {
             tables: missing.clone(),
@@ -193,12 +212,16 @@ impl App {
         tables: &[String],
         default_schema: &Option<String>,
     ) -> Vec<TableSchema> {
+        let now = Instant::now();
         tables
             .iter()
             .filter_map(|t| {
                 self.schema_cache
                     .get(&(default_schema.clone(), t.clone()))
-                    .cloned()
+                    .filter(|(_, cached_at)| {
+                        now.saturating_duration_since(*cached_at) < SCHEMA_CACHE_TTL
+                    })
+                    .map(|(schema, _)| schema.clone())
             })
             .collect()
     }
@@ -213,9 +236,27 @@ impl App {
         let mut note = request.note;
         match result {
             Ok(DbPayload::Schemas(schemas)) => {
+                let now = Instant::now();
+                self.schema_cache.retain(|_, (_, cached_at)| {
+                    now.saturating_duration_since(*cached_at) < SCHEMA_CACHE_TTL
+                });
                 for (requested, schema) in request.tables.iter().zip(schemas) {
-                    self.schema_cache
-                        .insert((request.default_schema.clone(), requested.clone()), schema);
+                    if self.schema_cache.len() >= SCHEMA_CACHE_MAX
+                        && !self
+                            .schema_cache
+                            .contains_key(&(request.default_schema.clone(), requested.clone()))
+                        && let Some(oldest_key) = self
+                            .schema_cache
+                            .iter()
+                            .min_by_key(|(_, (_, ts))| *ts)
+                            .map(|(k, _)| k.clone())
+                    {
+                        self.schema_cache.remove(&oldest_key);
+                    }
+                    self.schema_cache.insert(
+                        (request.default_schema.clone(), requested.clone()),
+                        (schema, now),
+                    );
                 }
             }
             Ok(_) => unreachable!("schemas request answered with another payload"),
@@ -240,13 +281,30 @@ impl App {
             history_note.as_deref(),
             self.profile.metrics,
         );
-        let target = match self.detail_back.as_deref_mut() {
-            Some(back) => Some(back),
-            None => self.popup.as_mut(),
+        let target = if let Some(back) = self.detail_back.as_deref_mut()
+            && matches!(
+                back,
+                Popup::Detail {
+                    kind: DetailKind::Query(_),
+                    ..
+                }
+            ) {
+            Some(back)
+        } else if let Some(back) = self.history_back.as_deref_mut()
+            && matches!(
+                back,
+                Popup::Detail {
+                    kind: DetailKind::Query(_),
+                    ..
+                }
+            ) {
+            Some(back)
+        } else {
+            self.popup.as_mut()
         };
         if let Some(Popup::Detail {
             doc,
-            plan_query: Some(_),
+            kind: DetailKind::Query(_),
             ..
         }) = target
         {
@@ -260,186 +318,137 @@ impl App {
         key: KeyEvent,
         doc: Doc,
         mut scroll: u16,
-        plan_query: Option<Box<QueryRow>>,
+        kind: DetailKind,
     ) -> Option<Popup> {
-        {
-            // Esc/Enter/q in the EXPLAIN popup goes back to the query
-            // detail. Closing the detail itself discards the plan cache.
-            if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
-                if let Some(back) = self.detail_back.take() {
-                    if let Some(cache) = self.explain_cache.as_mut() {
-                        cache.plan_scroll = scroll;
-                    }
-                    self.popup = Some(*back);
-                    return None;
+        // Esc/Enter/q in a nested plan popup goes back to the previous modal.
+        // Closing the query detail itself discards the live plan cache.
+        if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
+            if let Some(back) = self.detail_back.take() {
+                if matches!(kind, DetailKind::LivePlan)
+                    && let Some(cache) = self.explain_cache.as_mut()
+                {
+                    cache.plan_scroll = scroll;
                 }
-                self.explain_cache = None;
-                self.pending.explain = None;
+                self.popup = Some(*back);
                 return None;
             }
+            self.explain_cache = None;
+            self.pending.explain = None;
+            return None;
+        }
 
-            if matches!(key.code, KeyCode::Char('x'))
-                && !key.modifiers.contains(KeyModifiers::CONTROL)
-            {
-                if self.detail_back.is_some() {
+        if matches!(key.code, KeyCode::Char('x')) && !key.modifiers.contains(KeyModifiers::CONTROL) {
+            match &kind {
+                DetailKind::LivePlan => {
                     self.set_status("Already showing the cached EXPLAIN plan; Esc goes back");
-                    return Some(Popup::Detail {
-                        doc,
-                        scroll,
-                        plan_query,
-                    });
+                    return Some(Popup::Detail { doc, scroll, kind });
                 }
-                if let Some(row) = plan_query.as_deref().cloned() {
-                    let original = Popup::Detail {
-                        doc,
-                        scroll,
-                        plan_query,
-                    };
+                DetailKind::HistoryPlan => {
+                    self.set_status("Inspecting a stored plan version; Esc returns to timeline");
+                    return Some(Popup::Detail { doc, scroll, kind });
+                }
+                DetailKind::Query(row) => {
+                    let row = (**row).clone();
+                    let original = Popup::Detail { doc, scroll, kind };
                     self.open_plan_from_detail(original, row);
                     return None;
                 }
-                self.set_status("EXPLAIN is only available for query details");
+                DetailKind::Info => {
+                    self.set_status("EXPLAIN is only available for query details");
+                }
             }
-            if matches!(key.code, KeyCode::Char('t'))
-                && !key.modifiers.contains(KeyModifiers::CONTROL)
-                && self.detail_back.is_none()
-                && let Some(row) = plan_query.as_deref().cloned()
-            {
-                let original = Popup::Detail {
-                    doc,
-                    scroll,
-                    plan_query,
+        }
+        if matches!(key.code, KeyCode::Char('t'))
+            && !key.modifiers.contains(KeyModifiers::CONTROL)
+            && let DetailKind::Query(row) = &kind
+        {
+            let row = (**row).clone();
+            let original = Popup::Detail { doc, scroll, kind };
+            self.open_history_for_row(&row, Some(original));
+            return None;
+        }
+        if matches!(key.code, KeyCode::Char('w'))
+            && !key.modifiers.contains(KeyModifiers::CONTROL)
+            && let DetailKind::Query(row) = &kind
+        {
+            let row = (**row).clone();
+            let now_ts = chrono::Utc::now().timestamp();
+            self.toggle_watch_row(&row, now_ts);
+            let (schemas, note) = self.table_schemas_for(&row);
+            let history_note = self.query_history_badge(&row);
+            let rebuilt = detail::query_detail(
+                &row,
+                &schemas,
+                note.as_deref(),
+                history_note.as_deref(),
+                self.profile.metrics,
+            );
+            return Some(Popup::Detail {
+                doc: rebuilt,
+                scroll,
+                kind,
+            });
+        }
+        // Do not cap against logical lines: long plan lines wrap, and
+        // the renderer clamps the offset to the wrapped height.
+        match key.code {
+            KeyCode::Char('y') => {
+                let (label, text) = match &kind {
+                    DetailKind::Query(row) => ("query", row.query.clone()),
+                    DetailKind::LivePlan | DetailKind::HistoryPlan => ("plan text", doc.text()),
+                    DetailKind::Info => ("detail text", doc.text()),
                 };
-                self.open_history_for_row(&row, Some(original));
-                return None;
+                self.copy_text(&text, label);
+                Some(Popup::Detail { doc, scroll, kind })
             }
-            if matches!(key.code, KeyCode::Char('w'))
-                && !key.modifiers.contains(KeyModifiers::CONTROL)
-                && self.detail_back.is_none()
-                && let Some(row) = plan_query.as_deref().cloned()
-            {
-                let now_ts = chrono::Utc::now().timestamp();
-                self.toggle_watch_row(&row, now_ts);
-                let (schemas, note) = self.table_schemas_for(&row);
-                let history_note = self.query_history_badge(&row);
-                let rebuilt = detail::query_detail(
-                    &row,
-                    &schemas,
-                    note.as_deref(),
-                    history_note.as_deref(),
-                    self.profile.metrics,
-                );
-                return Some(Popup::Detail {
-                    doc: rebuilt,
-                    scroll,
-                    plan_query,
-                });
+            KeyCode::Char('Y') => {
+                let label = match &kind {
+                    DetailKind::LivePlan | DetailKind::HistoryPlan => "plan text",
+                    DetailKind::Query(_) | DetailKind::Info => "detail text",
+                };
+                self.copy_text(&doc.text(), label);
+                Some(Popup::Detail { doc, scroll, kind })
             }
-            // Do not cap against logical lines: long plan lines wrap, and
-            // the renderer clamps the offset to the wrapped height.
-            match key.code {
-                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => None,
-                KeyCode::Char('y') => {
-                    let label = if plan_query.is_some() {
-                        "query"
-                    } else if self.detail_back.is_some() {
-                        "plan text"
-                    } else {
-                        "detail text"
-                    };
-                    let text = plan_query
-                        .as_deref()
-                        .map(|row| row.query.clone())
-                        .unwrap_or_else(|| doc.text());
-                    self.copy_text(&text, label);
-                    Some(Popup::Detail {
-                        doc,
-                        scroll,
-                        plan_query,
-                    })
-                }
-                KeyCode::Char('Y') => {
-                    let label = if self.detail_back.is_some() {
-                        "plan text"
-                    } else {
-                        "detail text"
-                    };
-                    self.copy_text(&doc.text(), label);
-                    Some(Popup::Detail {
-                        doc,
-                        scroll,
-                        plan_query,
-                    })
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    scroll = scroll.saturating_add(1);
-                    Some(Popup::Detail {
-                        doc,
-                        scroll,
-                        plan_query,
-                    })
-                }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    scroll = scroll.saturating_sub(1);
-                    Some(Popup::Detail {
-                        doc,
-                        scroll,
-                        plan_query,
-                    })
-                }
-                KeyCode::PageDown | KeyCode::Char(' ') => {
-                    scroll = scroll.saturating_add(15);
-                    Some(Popup::Detail {
-                        doc,
-                        scroll,
-                        plan_query,
-                    })
-                }
-                KeyCode::PageUp => {
-                    scroll = scroll.saturating_sub(15);
-                    Some(Popup::Detail {
-                        doc,
-                        scroll,
-                        plan_query,
-                    })
-                }
-                KeyCode::Home | KeyCode::Char('g') => Some(Popup::Detail {
-                    doc,
-                    scroll: 0,
-                    plan_query,
-                }),
-                KeyCode::End | KeyCode::Char('G') => Some(Popup::Detail {
-                    doc,
-                    scroll: u16::MAX,
-                    plan_query,
-                }),
-                // Settings shortcuts stay available while inspecting a
-                // detail or plan.
-                KeyCode::Char('A') => {
-                    self.toggle_auto_refresh();
-                    Some(Popup::Detail {
-                        doc,
-                        scroll,
-                        plan_query,
-                    })
-                }
-                KeyCode::Char('W') => {
-                    if self.save_settings() {
-                        Some(Popup::Detail {
-                            doc,
-                            scroll,
-                            plan_query,
-                        })
-                    } else {
-                        None
-                    }
-                }
-                _ => Some(Popup::Detail {
-                    doc,
-                    scroll,
-                    plan_query,
-                }),
+            KeyCode::Down | KeyCode::Char('j') => {
+                scroll = scroll.saturating_add(1);
+                Some(Popup::Detail { doc, scroll, kind })
             }
+            KeyCode::Up | KeyCode::Char('k') => {
+                scroll = scroll.saturating_sub(1);
+                Some(Popup::Detail { doc, scroll, kind })
+            }
+            KeyCode::PageDown | KeyCode::Char(' ') => {
+                scroll = scroll.saturating_add(15);
+                Some(Popup::Detail { doc, scroll, kind })
+            }
+            KeyCode::PageUp => {
+                scroll = scroll.saturating_sub(15);
+                Some(Popup::Detail { doc, scroll, kind })
+            }
+            KeyCode::Home | KeyCode::Char('g') => Some(Popup::Detail {
+                doc,
+                scroll: 0,
+                kind,
+            }),
+            KeyCode::End | KeyCode::Char('G') => Some(Popup::Detail {
+                doc,
+                scroll: u16::MAX,
+                kind,
+            }),
+            // Settings shortcuts stay available while inspecting a
+            // detail or plan.
+            KeyCode::Char('A') => {
+                self.toggle_auto_refresh();
+                Some(Popup::Detail { doc, scroll, kind })
+            }
+            KeyCode::Char('W') => {
+                if self.save_settings() {
+                    Some(Popup::Detail { doc, scroll, kind })
+                } else {
+                    None
+                }
+            }
+            _ => Some(Popup::Detail { doc, scroll, kind }),
         }
     }
 }

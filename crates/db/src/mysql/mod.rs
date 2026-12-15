@@ -4,9 +4,14 @@ pub use plan::{
     mysql_json_plan_report, mysql_json_plan_signature, mysql_plan_report, mysql_tree_plan_report,
 };
 
-use crate::QuerySource;
+use crate::{
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_IO_TIMEOUT, DEFAULT_KEEPALIVE_IDLE,
+    DEFAULT_STATEMENT_TIMEOUT_MS, QuerySource, Reconnectable, with_reconnect_retry,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
+use mysql::prelude::Queryable;
+use mysql::{Conn, Opts, OptsBuilder, Row, Value};
 use qprof_core::history::PlanSource;
 use qprof_core::model::{
     ColumnSchema, Engine, IndexSchema, PlanReport, QueryRow, SessionRow, TableSchema,
@@ -15,8 +20,6 @@ use qprof_core::sql::{
     extract_tables, first_keyword, is_truncated_digest, normalize_for_explain,
     replace_mysql_placeholders,
 };
-use mysql::prelude::Queryable;
-use mysql::{Conn, Opts, Row, Value};
 
 pub struct MySqlSource {
     opts: Opts,
@@ -44,14 +47,13 @@ impl MySqlSource {
         } else {
             url.to_string()
         };
-        let opts = Opts::from_url(&normalized).map_err(|e| anyhow!("invalid MySQL URL: {e}"))?;
+        let parsed =
+            Opts::from_url(&normalized).map_err(|e| anyhow!("invalid MySQL URL: {e}"))?;
+        let opts = apply_default_timeouts(parsed);
         let mut conn = Conn::new(opts.clone())
             .context("connecting to MySQL (check host, credentials and TLS settings)")?;
-        let initial_db = conn
-            .query::<Row, _>("SELECT DATABASE()")
-            .ok()
-            .and_then(|rows| rows.into_iter().next())
-            .and_then(|row| as_string(&row.unwrap()[0]));
+        apply_statement_timeout(&mut conn);
+        let initial_db = query_current_db(&mut conn);
         let has_sample_text = detect_query_sample_text(&mut conn);
         Ok(Self {
             opts,
@@ -62,10 +64,28 @@ impl MySqlSource {
         })
     }
 
-    fn reconnect(&mut self) -> Result<()> {
+    fn reconnect_inner(&mut self) -> Result<()> {
         self.conn = Conn::new(self.opts.clone()).context("reconnecting to MySQL")?;
+        apply_statement_timeout(&mut self.conn);
+        self.initial_db = query_current_db(&mut self.conn);
         self.has_sample_text = detect_query_sample_text(&mut self.conn);
         Ok(())
+    }
+
+    /// Restore the session's initial database after `select_db` for EXPLAIN.
+    /// When connected without a default database (`initial_db == None`), resets
+    /// the connection so the EXPLAINed schema never leaks into subsequent calls.
+    fn restore_initial_db(&mut self, switched: bool) {
+        if !switched {
+            return;
+        }
+        let restored = match self.initial_db.as_deref() {
+            Some(db) => self.conn.select_db(db).is_ok(),
+            None => self.conn.reset().is_ok(),
+        };
+        if !restored {
+            let _ = self.reconnect_inner();
+        }
     }
 
     fn fetch_queries_inner(&mut self) -> Result<Vec<QueryRow>> {
@@ -94,14 +114,18 @@ impl MySqlSource {
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let v = row.unwrap();
-            let query = as_string(&v[2]).unwrap_or_default();
+            let ctx = "reading digest summary";
+            let query = as_string(row_cell(&v, 2, ctx)?).unwrap_or_default();
             if query.trim().is_empty() {
                 continue;
             }
-            let calls = as_u64(&v[3]).unwrap_or(0);
-            let total_ms = as_f64(&v[4]).unwrap_or(0.0) / 1_000_000_000.0;
-            let rows_examined = as_u64(&v[6]);
-            let no_index = match (as_u64(&v[7]), as_u64(&v[8])) {
+            let calls = as_u64(row_cell(&v, 3, ctx)?).unwrap_or(0);
+            let total_ms = as_f64(row_cell(&v, 4, ctx)?).unwrap_or(0.0) / 1_000_000_000.0;
+            let rows_examined = as_u64(row_cell(&v, 6, ctx)?);
+            let no_index = match (
+                as_u64(row_cell(&v, 7, ctx)?),
+                as_u64(row_cell(&v, 8, ctx)?),
+            ) {
                 (None, None) => None,
                 (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
             };
@@ -113,10 +137,10 @@ impl MySqlSource {
                 None
             };
             out.push(QueryRow {
-                digest: as_string(&v[1]).unwrap_or_default(),
+                digest: as_string(row_cell(&v, 1, ctx)?).unwrap_or_default(),
                 tables: extract_tables(&query),
                 query,
-                schema: as_string(&v[0]),
+                schema: as_string(row_cell(&v, 0, ctx)?),
                 database: None,
                 // MySQL's digest aggregates are not broken down per user.
                 user: None,
@@ -129,17 +153,17 @@ impl MySqlSource {
                 },
                 max_time_ms: None,
                 rows_examined,
-                rows_sent: as_u64(&v[5]),
+                rows_sent: as_u64(row_cell(&v, 5, ctx)?),
                 no_index_used: no_index,
-                tmp_disk_tables: as_u64(&v[9]),
-                sort_merge_passes: as_u64(&v[10]),
+                tmp_disk_tables: as_u64(row_cell(&v, 9, ctx)?),
+                sort_merge_passes: as_u64(row_cell(&v, 10, ctx)?),
                 blocks_touched: None,
                 shared_blks_hit: None,
                 shared_blks_read: None,
                 temp_blks_written: None,
                 cache_hit_pct: None,
-                first_seen: as_timestamp(&v[11]),
-                last_seen: as_timestamp(&v[12]),
+                first_seen: as_timestamp(row_cell(&v, 11, ctx)?),
+                last_seen: as_timestamp(row_cell(&v, 12, ctx)?),
                 sample_query,
                 interval: None,
             });
@@ -164,21 +188,22 @@ impl MySqlSource {
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let v = row.unwrap();
-            let command = as_string(&v[4]);
-            let state = as_string(&v[5]);
+            let ctx = "reading sessions";
+            let command = as_string(row_cell(&v, 4, ctx)?);
+            let state = as_string(row_cell(&v, 5, ctx)?);
             let state = match (command, state) {
                 (Some(cmd), Some(st)) if cmd.eq_ignore_ascii_case("query") => Some(st),
                 (Some(cmd), _) => Some(cmd),
                 (None, st) => st,
             };
             out.push(SessionRow {
-                id: as_string(&v[0]).unwrap_or_default(),
-                user: as_string(&v[1]),
-                host: as_string(&v[2]),
-                database: as_string(&v[3]),
+                id: as_string(row_cell(&v, 0, ctx)?).unwrap_or_default(),
+                user: as_string(row_cell(&v, 1, ctx)?),
+                host: as_string(row_cell(&v, 2, ctx)?),
+                database: as_string(row_cell(&v, 3, ctx)?),
                 state,
-                duration_ms: as_u64(&v[6]).map(|s| s as f64 * 1000.0),
-                query: as_string(&v[7]),
+                duration_ms: as_u64(row_cell(&v, 6, ctx)?).map(|s| s as f64 * 1000.0),
+                query: as_string(row_cell(&v, 7, ctx)?),
             });
         }
         Ok(out)
@@ -193,7 +218,8 @@ impl MySqlSource {
         if current_schema.is_none() {
             let rows: Vec<Row> = self.conn.query("SELECT DATABASE()")?;
             if let Some(row) = rows.into_iter().next() {
-                current_schema = as_string(&row.unwrap()[0]);
+                let v = row.unwrap();
+                current_schema = v.first().and_then(as_string);
             }
         }
 
@@ -245,13 +271,14 @@ impl MySqlSource {
                 continue;
             };
             let v = row.unwrap();
-            let actual_schema = as_string(&v[0]).unwrap_or(schema);
-            let actual_name = as_string(&v[1]).unwrap_or(name);
-            let table_type = as_string(&v[2]);
-            let engine = as_string(&v[3]).filter(|s| !s.is_empty());
+            let ctx = "reading information_schema.TABLES";
+            let actual_schema = as_string(row_cell(&v, 0, ctx)?).unwrap_or(schema);
+            let actual_name = as_string(row_cell(&v, 1, ctx)?).unwrap_or(name);
+            let table_type = as_string(row_cell(&v, 2, ctx)?);
+            let engine = as_string(row_cell(&v, 3, ctx)?).filter(|s| !s.is_empty());
             let kind = engine.or(table_type);
-            let row_estimate = as_u64(&v[4]);
-            let size_bytes = as_u64(&v[5]);
+            let row_estimate = as_u64(row_cell(&v, 4, ctx)?);
+            let size_bytes = as_u64(row_cell(&v, 5, ctx)?);
 
             let column_rows: Vec<Row> = self
                 .conn
@@ -267,13 +294,15 @@ impl MySqlSource {
             let mut columns = Vec::with_capacity(column_rows.len());
             for row in column_rows {
                 let v = row.unwrap();
+                let ctx = "reading information_schema.COLUMNS";
                 columns.push(ColumnSchema {
-                    name: as_string(&v[0]).unwrap_or_default(),
-                    data_type: as_string(&v[1]).unwrap_or_default(),
-                    nullable: as_string(&v[2]).is_some_and(|s| s.eq_ignore_ascii_case("YES")),
-                    key: as_string(&v[3]).filter(|s| !s.is_empty()),
-                    default: as_string(&v[4]),
-                    extra: as_string(&v[5]).filter(|s| !s.is_empty()),
+                    name: as_string(row_cell(&v, 0, ctx)?).unwrap_or_default(),
+                    data_type: as_string(row_cell(&v, 1, ctx)?).unwrap_or_default(),
+                    nullable: as_string(row_cell(&v, 2, ctx)?)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("YES")),
+                    key: as_string(row_cell(&v, 3, ctx)?).filter(|s| !s.is_empty()),
+                    default: as_string(row_cell(&v, 4, ctx)?),
+                    extra: as_string(row_cell(&v, 5, ctx)?).filter(|s| !s.is_empty()),
                 });
             }
 
@@ -292,10 +321,11 @@ impl MySqlSource {
             let mut indexes: Vec<IndexSchema> = Vec::new();
             for row in index_rows {
                 let v = row.unwrap();
-                let index_name = as_string(&v[0]).unwrap_or_default();
-                let unique = as_u64(&v[1]) == Some(0);
-                let column = as_string(&v[2]).unwrap_or_default();
-                let kind = as_string(&v[3]);
+                let ctx = "reading information_schema.STATISTICS";
+                let index_name = as_string(row_cell(&v, 0, ctx)?).unwrap_or_default();
+                let unique = as_u64(row_cell(&v, 1, ctx)?) == Some(0);
+                let column = as_string(row_cell(&v, 2, ctx)?).unwrap_or_default();
+                let kind = as_string(row_cell(&v, 3, ctx)?);
                 if let Some(existing) = indexes.iter_mut().find(|i| i.name == index_name) {
                     if !column.is_empty() {
                         existing.columns.push(column);
@@ -337,8 +367,8 @@ impl MySqlSource {
         {
             Ok(rows) => mysql_tree_plan_report(&mysql_rows_text(rows)).ok(),
             Err(error) => {
-                if self.conn.ping().is_err() {
-                    return Err(error.into());
+                if !should_fallback_mysql_explain_format(&error) {
+                    return Err(error).context("running EXPLAIN (the statement was not executed)");
                 }
                 None
             }
@@ -355,8 +385,8 @@ impl MySqlSource {
         {
             Ok(rows) => mysql_json_plan_report(&mysql_rows_text(rows)).ok(),
             Err(error) => {
-                if self.conn.ping().is_err() {
-                    return Err(error.into());
+                if !should_fallback_mysql_explain_format(&error) {
+                    return Err(error).context("running EXPLAIN (the statement was not executed)");
                 }
                 None
             }
@@ -405,10 +435,12 @@ impl MySqlSource {
     fn explain_query_inner(&mut self, row: &QueryRow) -> Result<PlanReport> {
         let (sql, params, plan_source) = prepare_mysql_explain_sql(row, false)?;
 
+        let mut switched = false;
         if let Some(schema) = row.schema.as_deref().filter(|s| !s.is_empty()) {
             self.conn
                 .select_db(schema)
                 .with_context(|| format!("selecting schema {schema:?} for EXPLAIN"))?;
+            switched = true;
         }
         let result = self.explain_any_format(&sql);
         // When TREE succeeded, also fetch the lightweight JSON signature so
@@ -421,9 +453,7 @@ impl MySqlSource {
                 .and_then(|rows| mysql_json_plan_signature(&mysql_rows_text(rows)).ok()),
             _ => None,
         };
-        if let Some(db) = self.initial_db.as_deref() {
-            let _ = self.conn.select_db(db);
-        }
+        self.restore_initial_db(switched);
         let (mut report, format) = result?;
         if report.signature.is_none() {
             report.signature = json_sig;
@@ -440,19 +470,19 @@ impl MySqlSource {
 
     fn explain_for_history_inner(&mut self, row: &QueryRow) -> Result<PlanReport> {
         let (sql, params, plan_source) = prepare_mysql_explain_sql(row, true)?;
+        let mut switched = false;
         if let Some(schema) = row.schema.as_deref().filter(|s| !s.is_empty()) {
             self.conn
                 .select_db(schema)
                 .with_context(|| format!("selecting schema {schema:?} for EXPLAIN"))?;
+            switched = true;
         }
         let result = self
             .conn
             .query::<Row, _>(format!("EXPLAIN FORMAT=JSON {sql}"))
             .context("running EXPLAIN FORMAT=JSON for plan tracking")
             .and_then(|rows| mysql_json_plan_report(&mysql_rows_text(rows)));
-        if let Some(db) = self.initial_db.as_deref() {
-            let _ = self.conn.select_db(db);
-        }
+        self.restore_initial_db(switched);
         let mut report = result?;
         report.plan_source = plan_source;
         report.note = Some(mysql_note(
@@ -463,6 +493,22 @@ impl MySqlSource {
         ));
         Ok(report)
     }
+}
+
+fn query_current_db(conn: &mut Conn) -> Option<String> {
+    conn.query::<Row, _>("SELECT DATABASE()")
+        .ok()
+        .and_then(|rows| rows.into_iter().next())
+        .and_then(|row| row.unwrap().first().and_then(as_string))
+}
+
+fn row_cell<'a>(v: &'a [Value], idx: usize, ctx: &str) -> Result<&'a Value> {
+    v.get(idx).with_context(|| {
+        format!(
+            "unexpected MySQL row shape while {ctx}: missing column {idx} (got {} column(s))",
+            v.len()
+        )
+    })
 }
 
 fn detect_query_sample_text(conn: &mut Conn) -> bool {
@@ -550,31 +596,101 @@ fn mysql_note(
     note
 }
 
+fn apply_default_timeouts(opts: Opts) -> Opts {
+    let mut builder = OptsBuilder::from_opts(opts.clone());
+    if opts.get_tcp_connect_timeout().is_none() {
+        builder = builder.tcp_connect_timeout(Some(DEFAULT_CONNECT_TIMEOUT));
+    }
+    if opts.get_read_timeout().is_none() {
+        builder = builder.read_timeout(Some(DEFAULT_IO_TIMEOUT));
+    }
+    if opts.get_write_timeout().is_none() {
+        builder = builder.write_timeout(Some(DEFAULT_IO_TIMEOUT));
+    }
+    if opts.get_tcp_keepalive_time_ms().is_none() {
+        builder = builder.tcp_keepalive_time_ms(Some(DEFAULT_KEEPALIVE_IDLE.as_millis() as u32));
+    }
+    Opts::from(builder)
+}
+
+fn apply_statement_timeout(conn: &mut Conn) {
+    // MySQL 5.7+ uses `max_execution_time` (ms); MariaDB uses
+    // `max_statement_time` (seconds). Best-effort so proxies/older servers
+    // without either variable still connect cleanly.
+    if conn
+        .query_drop(format!(
+            "SET SESSION max_execution_time = {DEFAULT_STATEMENT_TIMEOUT_MS}"
+        ))
+        .is_err()
+    {
+        let secs = DEFAULT_STATEMENT_TIMEOUT_MS as f64 / 1000.0;
+        let _ = conn.query_drop(format!("SET SESSION max_statement_time = {secs}"));
+    }
+}
+
+fn is_mysql_driver_transport_error(err: &mysql::Error) -> bool {
+    match err {
+        mysql::Error::IoError(_) => true,
+        mysql::Error::DriverError(
+            mysql::DriverError::ConnectTimeout
+            | mysql::DriverError::Timeout
+            | mysql::DriverError::PacketOutOfSync,
+        ) => true,
+        mysql::Error::MySqlError(me) => matches!(me.code, 1053 | 2006 | 2013 | 4031),
+        _ => false,
+    }
+}
+
+/// Whether a `MySqlError` from `EXPLAIN FORMAT=TREE|JSON` might indicate an
+/// unsupported format on an older MySQL/MariaDB server (worth trying a fallback
+/// format) rather than a transport drop, permission denial, missing table, or
+/// statement timeout (which must fail immediately without extra round-trips).
+fn should_fallback_mysql_explain_format(err: &mysql::Error) -> bool {
+    if is_mysql_driver_transport_error(err) {
+        return false;
+    }
+    match err {
+        mysql::Error::MySqlError(me) => {
+            // 1064 = syntax error (MariaDB/old MySQL rejecting FORMAT=TREE),
+            // 1235 = ER_NOT_SUPPORTED_YET, 1810/1818 or messages mentioning format/EXPLAIN.
+            // Permission (1044/1045/1142/1143), missing DB/table/column (1049/1054/1146),
+            // and timeouts (3024/1969) fail immediately without extra round-trips.
+            if matches!(
+                me.code,
+                1044 | 1045 | 1049 | 1054 | 1142 | 1143 | 1146 | 1356 | 1969 | 3024
+            ) {
+                return false;
+            }
+            matches!(me.code, 1064 | 1235)
+                || me.message.to_ascii_lowercase().contains("format")
+                || me.message.to_ascii_lowercase().contains("explain")
+        }
+        _ => false,
+    }
+}
+
+impl Reconnectable for MySqlSource {
+    fn is_transport_error(&self, err: &anyhow::Error) -> bool {
+        err.chain().any(|cause| {
+            cause
+                .downcast_ref::<mysql::Error>()
+                .is_some_and(is_mysql_driver_transport_error)
+                || cause.downcast_ref::<std::io::Error>().is_some()
+        })
+    }
+
+    fn reconnect(&mut self) -> Result<()> {
+        self.reconnect_inner()
+    }
+}
+
 impl QuerySource for MySqlSource {
     fn fetch_queries(&mut self) -> Result<Vec<QueryRow>> {
-        match self.fetch_queries_inner() {
-            Ok(v) => Ok(v),
-            Err(first) => {
-                self.reconnect().with_context(|| {
-                    format!("initial query failed ({first:#}) and reconnect failed")
-                })?;
-                self.fetch_queries_inner().with_context(|| {
-                    format!("refresh failed after reconnect (first error: {first:#})")
-                })
-            }
-        }
+        with_reconnect_retry(self, "query refresh", Self::fetch_queries_inner)
     }
 
     fn fetch_sessions(&mut self) -> Result<Vec<SessionRow>> {
-        match self.fetch_sessions_inner() {
-            Ok(v) => Ok(v),
-            Err(first) => {
-                self.reconnect().with_context(|| {
-                    format!("initial query failed ({first:#}) and reconnect failed")
-                })?;
-                self.fetch_sessions_inner()
-            }
-        }
+        with_reconnect_retry(self, "sessions refresh", Self::fetch_sessions_inner)
     }
 
     fn fetch_table_schemas(
@@ -582,47 +698,19 @@ impl QuerySource for MySqlSource {
         tables: &[String],
         default_schema: Option<&str>,
     ) -> Result<Vec<TableSchema>> {
-        match self.fetch_table_schemas_inner(tables, default_schema) {
-            Ok(v) => Ok(v),
-            Err(first) => {
-                self.reconnect().with_context(|| {
-                    format!("catalog query failed ({first:#}) and reconnect failed")
-                })?;
-                self.fetch_table_schemas_inner(tables, default_schema)
-            }
-        }
+        with_reconnect_retry(self, "catalog query", |s| {
+            s.fetch_table_schemas_inner(tables, default_schema)
+        })
     }
 
     fn explain_query(&mut self, row: &QueryRow) -> Result<PlanReport> {
-        match self.explain_query_inner(row) {
-            Ok(v) => Ok(v),
-            Err(first) => {
-                if self.conn.ping().is_err() {
-                    self.reconnect()?;
-                    self.explain_query_inner(row).with_context(|| {
-                        format!("EXPLAIN failed after reconnect (first error: {first:#})")
-                    })
-                } else {
-                    Err(first)
-                }
-            }
-        }
+        with_reconnect_retry(self, "EXPLAIN", |s| s.explain_query_inner(row))
     }
 
     fn explain_for_history(&mut self, row: &QueryRow) -> Result<PlanReport> {
-        match self.explain_for_history_inner(row) {
-            Ok(v) => Ok(v),
-            Err(first) => {
-                if self.conn.ping().is_err() {
-                    self.reconnect()?;
-                    self.explain_for_history_inner(row).with_context(|| {
-                        format!("EXPLAIN failed after reconnect (first error: {first:#})")
-                    })
-                } else {
-                    Err(first)
-                }
-            }
-        }
+        with_reconnect_retry(self, "history EXPLAIN", |s| {
+            s.explain_for_history_inner(row)
+        })
     }
 }
 
@@ -720,5 +808,40 @@ mod tests {
             split_requested("Orders", None),
             (None, "Orders".to_string())
         );
+    }
+
+    #[test]
+    fn default_timeouts_are_applied_and_error_classification_avoids_spurious_fallbacks() {
+        let base = Opts::from_url("mysql://u:p@127.0.0.1:3306/app").unwrap();
+        let with_defaults = apply_default_timeouts(base);
+        assert_eq!(
+            with_defaults.get_tcp_connect_timeout(),
+            Some(DEFAULT_CONNECT_TIMEOUT)
+        );
+        assert_eq!(with_defaults.get_read_timeout(), Some(&DEFAULT_IO_TIMEOUT));
+        assert_eq!(with_defaults.get_write_timeout(), Some(&DEFAULT_IO_TIMEOUT));
+
+        // Transport errors trigger reconnect and do not fall back EXPLAIN formats.
+        let closed = mysql::Error::DriverError(mysql::DriverError::Timeout);
+        assert!(is_mysql_driver_transport_error(&closed));
+        assert!(!should_fallback_mysql_explain_format(&closed));
+
+        // Permission denied / missing table must fail immediately (no reconnect, no fallback).
+        let denied = mysql::Error::MySqlError(mysql::MySqlError {
+            state: "42000".into(),
+            message: "SELECT command denied".into(),
+            code: 1142,
+        });
+        assert!(!is_mysql_driver_transport_error(&denied));
+        assert!(!should_fallback_mysql_explain_format(&denied));
+
+        // Unsupported EXPLAIN format on older servers falls back cleanly.
+        let unsupported = mysql::Error::MySqlError(mysql::MySqlError {
+            state: "42000".into(),
+            message: "This version of MySQL doesn't yet support 'EXPLAIN FORMAT=TREE'".into(),
+            code: 1235,
+        });
+        assert!(!is_mysql_driver_transport_error(&unsupported));
+        assert!(should_fallback_mysql_explain_format(&unsupported));
     }
 }

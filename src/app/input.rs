@@ -79,17 +79,16 @@ impl App {
     pub(super) fn copy_detail_payload(&self, popup: &Popup) -> Option<(String, &'static str)> {
         match popup {
             Popup::Detail {
-                plan_query: Some(row),
+                kind: DetailKind::Query(row),
                 ..
             } => Some((row.query.clone(), "query")),
-            Popup::Detail { doc, .. } => {
+            Popup::Detail { doc, kind, .. } => {
                 if doc.is_empty() {
                     None
                 } else {
-                    let label = if self.detail_back.is_some() {
-                        "plan text"
-                    } else {
-                        "detail text"
+                    let label = match kind {
+                        DetailKind::LivePlan | DetailKind::HistoryPlan => "plan text",
+                        DetailKind::Query(_) | DetailKind::Info => "detail text",
                     };
                     Some((doc.text(), label))
                 }
@@ -146,11 +145,10 @@ impl App {
     #[cfg(test)]
     pub fn copy_full_payload_for_test(&self) -> Option<(String, &'static str)> {
         match &self.popup {
-            Some(Popup::Detail { doc, .. }) if !doc.is_empty() => {
-                let label = if self.detail_back.is_some() {
-                    "plan text"
-                } else {
-                    "detail text"
+            Some(Popup::Detail { doc, kind, .. }) if !doc.is_empty() => {
+                let label = match kind {
+                    DetailKind::LivePlan | DetailKind::HistoryPlan => "plan text",
+                    DetailKind::Query(_) | DetailKind::Info => "detail text",
                 };
                 Some((doc.text(), label))
             }
@@ -184,7 +182,7 @@ impl App {
             Popup::Detail {
                 doc,
                 mut scroll,
-                plan_query,
+                kind,
             } => {
                 match mouse.kind {
                     MouseEventKind::ScrollUp => {
@@ -197,11 +195,7 @@ impl App {
                     }
                     _ => {}
                 }
-                Popup::Detail {
-                    doc,
-                    scroll,
-                    plan_query,
-                }
+                Popup::Detail { doc, scroll, kind }
             }
             Popup::Help { mut scroll } => {
                 match mouse.kind {
@@ -484,11 +478,7 @@ impl App {
                 self.refresh_interval_popup_key(key, value, error)
             }
             Popup::Path { action, value } => self.path_popup_key(key, action, value),
-            Popup::Detail {
-                doc,
-                scroll,
-                plan_query,
-            } => self.detail_popup_key(key, doc, scroll, plan_query),
+            Popup::Detail { doc, scroll, kind } => self.detail_popup_key(key, doc, scroll, kind),
             Popup::History(state) => self.history_popup_key(key, state),
         }
     }

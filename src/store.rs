@@ -2,7 +2,7 @@ use crate::history_store;
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use qprof_core::model::{Engine, FilterSet, SavedView, SortSpec};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -10,6 +10,7 @@ pub const DEFAULT_STORE_FILE: &str = "qprof.sqlite3";
 pub const EXPORT_FORMAT: &str = "qprof-views";
 const LEGACY_EXPORT_FORMAT: &str = "db-tools-views";
 pub const EXPORT_VERSION: u32 = 1;
+const CURRENT_SCHEMA_VERSION: u32 = 1;
 
 /// Unified local SQLite persistence for saved filter views, coalesced query
 /// performance history, and structural EXPLAIN plan versions.
@@ -30,10 +31,9 @@ impl Store {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
-        let conn = Connection::open(&path)
+        let mut conn = Connection::open(&path)
             .with_context(|| format!("opening database {}", path.display()))?;
-        init_views_schema(&conn)?;
-        history_store::init_history_schema(&conn)?;
+        init_unified_schema(&mut conn)?;
         Ok(Self {
             conn,
             demo_history: None,
@@ -44,9 +44,8 @@ impl Store {
     /// Ephemeral in-memory unified database (used in unit tests).
     #[cfg(test)]
     pub fn open_in_memory() -> Result<Self> {
-        let conn = Connection::open_in_memory().context("opening in-memory database")?;
-        init_views_schema(&conn)?;
-        history_store::init_history_schema(&conn)?;
+        let mut conn = Connection::open_in_memory().context("opening in-memory database")?;
+        init_unified_schema(&mut conn)?;
         Ok(Self {
             conn,
             demo_history: None,
@@ -58,7 +57,8 @@ impl Store {
     /// saved views backed by the real store (used by `--demo`).
     pub fn enable_demo_history(&mut self) -> Result<()> {
         let conn = Connection::open_in_memory().context("opening in-memory demo history")?;
-        history_store::init_history_schema(&conn)?;
+        configure_pragmas(&conn)?;
+        history_store::init_history_tables(&conn)?;
         self.demo_history = Some(conn);
         Ok(())
     }
@@ -121,45 +121,7 @@ impl Store {
 
     /// Insert or update (matched by name, case-insensitively).
     pub fn save_view(&self, view: &SavedView) -> Result<SavedView> {
-        let name = view.name.trim();
-        if name.is_empty() {
-            bail!("a view needs a name");
-        }
-        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let created = if view.created_at.trim().is_empty() {
-            now.clone()
-        } else {
-            view.created_at.clone()
-        };
-        let filters = serde_json::to_string(&view.filters)?;
-        let sort = serde_json::to_string(&view.sort)?;
-        let engine = view.engine.map(|e| e.id());
-        self.conn.execute(
-            "INSERT INTO saved_views
-                (name, description, engine, filters_json, sort_json, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(name) DO UPDATE SET
-                description = excluded.description,
-                engine      = excluded.engine,
-                filters_json = excluded.filters_json,
-                sort_json    = excluded.sort_json,
-                updated_at   = excluded.updated_at",
-            params![name, view.description, engine, filters, sort, created, now],
-        )?;
-        let mut saved = view.clone();
-        saved.name = name.to_string();
-        saved.created_at = created;
-        saved.updated_at = now;
-        let stored = self
-            .conn
-            .query_row(
-                "SELECT id FROM saved_views WHERE name = ?1 COLLATE NOCASE",
-                params![name],
-                |r| r.get::<_, i64>(0),
-            )
-            .optional()?;
-        saved.id = stored;
-        Ok(saved)
+        save_view_on(&self.conn, view)
     }
 
     pub fn delete_view(&self, id: i64) -> Result<bool> {
@@ -170,12 +132,68 @@ impl Store {
     }
 }
 
-fn init_views_schema(conn: &Connection) -> Result<()> {
+fn save_view_on(conn: &Connection, view: &SavedView) -> Result<SavedView> {
+    let name = view.name.trim();
+    if name.is_empty() {
+        bail!("a view needs a name");
+    }
+    let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let created = if view.created_at.trim().is_empty() {
+        now.clone()
+    } else {
+        view.created_at.clone()
+    };
+    let filters = serde_json::to_string(&view.filters)?;
+    let sort = serde_json::to_string(&view.sort)?;
+    let engine = view.engine.map(|e| e.id());
+    let (id, stored_created): (i64, String) = conn.query_row(
+        "INSERT INTO saved_views
+            (name, description, engine, filters_json, sort_json, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(name) DO UPDATE SET
+            description  = excluded.description,
+            engine       = excluded.engine,
+            filters_json = excluded.filters_json,
+            sort_json    = excluded.sort_json,
+            updated_at   = excluded.updated_at
+         RETURNING id, created_at",
+        params![name, view.description, engine, filters, sort, created, now],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let mut saved = view.clone();
+    saved.id = Some(id);
+    saved.name = name.to_string();
+    saved.created_at = stored_created;
+    saved.updated_at = now;
+    Ok(saved)
+}
+
+/// Configure SQLite connection PRAGMAs in the required order: set `busy_timeout`
+/// BEFORE switching `journal_mode = WAL` (which requires a write lock).
+pub(crate) fn configure_pragmas(conn: &Connection) -> Result<()> {
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA busy_timeout = 5000;
+        "PRAGMA busy_timeout = 5000;
          PRAGMA foreign_keys = ON;
-         CREATE TABLE IF NOT EXISTS saved_views (
+         PRAGMA journal_mode = WAL;",
+    )
+    .context("configuring SQLite PRAGMAs")?;
+    Ok(())
+}
+
+fn init_unified_schema(conn: &mut Connection) -> Result<()> {
+    configure_pragmas(conn)?;
+    let version: u32 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .context("reading SQLite schema version")?;
+    if version > CURRENT_SCHEMA_VERSION {
+        bail!(
+            "database schema version {version} is newer than supported version \
+             {CURRENT_SCHEMA_VERSION}; upgrade qprof"
+        );
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS saved_views (
              id           INTEGER PRIMARY KEY AUTOINCREMENT,
              name         TEXT NOT NULL COLLATE NOCASE UNIQUE,
              description  TEXT NOT NULL DEFAULT '',
@@ -187,6 +205,70 @@ fn init_views_schema(conn: &Connection) -> Result<()> {
          );",
     )
     .context("initializing saved-views schema")?;
+    history_store::init_history_tables(&tx)?;
+    if version < CURRENT_SCHEMA_VERSION {
+        tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
+            .context("updating SQLite schema version")?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Atomically write `bytes` to `path` via a unique sibling temp file,
+/// `sync_all()`, and `rename()`. On error, removes the temp file so `path` is
+/// never left half-written.
+pub(crate) fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("qprof");
+    let pid = std::process::id();
+
+    let (tmp_path, mut file) = loop {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{base_name}.{pid}.{seq}.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("creating temp file for {}", path.display()));
+            }
+        }
+    };
+
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e).with_context(|| format!("writing {}", path.display()));
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e).with_context(|| format!("replacing {}", path.display()));
+    }
     Ok(())
 }
 
@@ -230,13 +312,8 @@ pub fn export_to_string(views: &[SavedView]) -> Result<String> {
 
 pub fn export_to_file(path: impl AsRef<Path>, views: &[SavedView]) -> Result<PathBuf> {
     let path = path.as_ref().to_path_buf();
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).ok();
-    }
-    std::fs::write(&path, export_to_string(views)?)
-        .with_context(|| format!("writing {}", path.display()))?;
+    let text = export_to_string(views)?;
+    atomic_write_file(&path, text.as_bytes())?;
     Ok(path)
 }
 
@@ -285,24 +362,33 @@ pub fn import_from_file(path: impl AsRef<Path>) -> Result<Vec<SavedView>> {
     parse_export(&text).with_context(|| format!("parsing {}", path.display()))
 }
 
-/// Import views, renaming on conflict unless `overwrite` is set.
+/// Import views atomically in a single `BEGIN IMMEDIATE` transaction, renaming
+/// on conflict unless `overwrite` is set.
 pub fn import_views(
-    store: &Store,
+    store: &mut Store,
     mut views: Vec<SavedView>,
     overwrite: bool,
 ) -> Result<Vec<SavedView>> {
-    let mut taken: Vec<String> = store.list_views()?.into_iter().map(|v| v.name).collect();
-    let mut imported = Vec::new();
+    let tx = store
+        .conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut taken: Vec<String> = {
+        let mut stmt = tx.prepare("SELECT name FROM saved_views")?;
+        stmt.query_map([], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    let mut imported = Vec::with_capacity(views.len());
     for view in views.iter_mut() {
         view.id = None;
         view.name = view.name.trim().to_string();
         if !overwrite && taken.iter().any(|n| n.eq_ignore_ascii_case(&view.name)) {
             view.name = unique_name(&view.name, &taken);
         }
-        let saved = store.save_view(view)?;
+        let saved = save_view_on(&tx, view)?;
         taken.push(saved.name.clone());
         imported.push(saved);
     }
+    tx.commit()?;
     Ok(imported)
 }
 
@@ -419,7 +505,7 @@ mod tests {
 
     #[test]
     fn json_round_trip_and_import_renames_conflicts() {
-        let (store, _d) = tmp_store();
+        let (mut store, _d) = tmp_store();
         let v1 = make_view(
             "v",
             "",
@@ -443,12 +529,12 @@ mod tests {
         assert_eq!(parsed[0].filters.user, "alice");
         assert!(parsed[0].id.is_none());
 
-        let imported = import_views(&store, parsed, false).unwrap();
+        let imported = import_views(&mut store, parsed, false).unwrap();
         assert_eq!(imported[0].name, "v (imported)");
         assert_eq!(store.list_views().unwrap().len(), 2);
 
         let parsed_again = parse_export(&text).unwrap();
-        let imported = import_views(&store, parsed_again, true).unwrap();
+        let imported = import_views(&mut store, parsed_again, true).unwrap();
         assert_eq!(imported[0].name, "v");
         assert_eq!(store.list_views().unwrap().len(), 2);
     }
@@ -463,10 +549,14 @@ mod tests {
             FilterSet::default(),
             SortSpec::default(),
         );
-        store.save_view(&v).unwrap();
+        let first = store.save_view(&v).unwrap();
         v.name = "daily slow".into();
         v.description = "second".into();
-        store.save_view(&v).unwrap();
+        v.created_at = "2099-01-01T00:00:00Z".into();
+        let second = store.save_view(&v).unwrap();
+        // ON CONFLICT preserves the original created_at and RETURNING reports it accurately.
+        assert_eq!(second.id, first.id);
+        assert_eq!(second.created_at, first.created_at);
         let views = store.list_views().unwrap();
         assert_eq!(views.len(), 1);
         assert_eq!(views[0].description, "second");
@@ -474,17 +564,46 @@ mod tests {
 
     #[test]
     fn duplicate_names_within_one_import_are_both_kept() {
-        let (store, _d) = tmp_store();
+        let (mut store, _d) = tmp_store();
         let json = r#"[
           {"name":"dup"},
           {"name":"dup"}
         ]"#;
         let views = parse_export(json).unwrap();
-        let imported = import_views(&store, views, false).unwrap();
+        let imported = import_views(&mut store, views, false).unwrap();
         assert_eq!(imported.len(), 2);
         assert_eq!(imported[0].name, "dup");
         assert_eq!(imported[1].name, "dup (imported)");
         assert_eq!(store.list_views().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn schema_version_is_recorded_and_future_versions_are_rejected() {
+        let dir = tempdir::TempDir::new("schema_ver");
+        let path = dir.path().join("qprof.sqlite3");
+        {
+            let store = Store::open(&path).unwrap();
+            let ver: u32 = store
+                .conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver, CURRENT_SCHEMA_VERSION);
+            store
+                .conn
+                .pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION + 10)
+                .unwrap();
+        }
+        let err = Store::open(&path).err().expect("should reject newer schema");
+        assert!(err.to_string().contains("newer than supported"));
+    }
+
+    #[test]
+    fn import_views_rolls_back_atomically_on_invalid_entry() {
+        let (mut store, _d) = tmp_store();
+        let valid = make_view("good", "", None, FilterSet::default(), SortSpec::default());
+        let invalid = make_view("", "", None, FilterSet::default(), SortSpec::default());
+        assert!(import_views(&mut store, vec![valid, invalid], false).is_err());
+        assert!(store.list_views().unwrap().is_empty());
     }
 
     #[test]

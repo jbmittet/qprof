@@ -89,6 +89,18 @@ struct ExplainCache {
 }
 
 #[derive(Debug, Clone)]
+pub enum DetailKind {
+    /// Query detail; `x` runs live EXPLAIN, `t` opens timeline, `w` toggles watch.
+    Query(Box<QueryRow>),
+    /// Live cached EXPLAIN plan opened from a Query detail.
+    LivePlan,
+    /// Stored historical plan version opened from `Popup::History`.
+    HistoryPlan,
+    /// Session or saved-view detail.
+    Info,
+}
+
+#[derive(Debug, Clone)]
 pub enum Popup {
     Help {
         scroll: u16,
@@ -135,8 +147,7 @@ pub enum Popup {
     Detail {
         doc: Doc,
         scroll: u16,
-        /// Some for query details so `x` can run EXPLAIN; None for session/view details.
-        plan_query: Option<Box<QueryRow>>,
+        kind: DetailKind,
     },
     History(Box<HistoryViewState>),
     Error {
@@ -147,6 +158,10 @@ pub enum Popup {
 
 /// Tables whose catalog metadata is shown in a query detail.
 const MAX_DETAIL_TABLES: usize = 8;
+/// How long cached table metadata stays fresh before re-fetching from the catalog.
+pub(super) const SCHEMA_CACHE_TTL: Duration = Duration::from_secs(300);
+/// Upper bound on cached table metadata entries.
+pub(super) const SCHEMA_CACHE_MAX: usize = 256;
 
 /// Requests in flight on the database worker. A response is applied only if
 /// its id still occupies the matching slot; anything else is stale.
@@ -175,13 +190,13 @@ struct SchemaRequest {
 pub struct App {
     db: DbHandle,
     pending: Pending,
-    /// Startup notice shown instead of the first "loaded" status.
-    deferred_status: Option<String>,
+    /// Startup notice `(message, is_error)` shown instead of the first "loaded" status.
+    deferred_status: Option<(String, bool)>,
     /// Incremented whenever a detail popup opens, so late responses can tell
     /// whether the detail that asked for them is still the one on screen.
     detail_seq: u64,
     pub store: Store,
-    pub history_target_id: i64,
+    pub history_target_id: Option<i64>,
     pub history_settings: HistorySettings,
     /// What we are connected to: dialect (if a server) and reported counters.
     pub profile: SourceProfile,
@@ -201,8 +216,8 @@ pub struct App {
     pub s_selected: usize,
     pub v_selected: usize,
     pub h_selected: usize,
-    /// Catalog metadata cached for this session, keyed by (default schema, requested table).
-    pub schema_cache: HashMap<(Option<String>, String), TableSchema>,
+    /// Catalog metadata cached with fetch timestamp, keyed by (default schema, requested table).
+    pub schema_cache: HashMap<(Option<String>, String), (TableSchema, Instant)>,
     pub popup: Option<Popup>,
     /// Plan and scroll position cached while the current query detail is open.
     explain_cache: Option<ExplainCache>,
@@ -216,6 +231,9 @@ pub struct App {
     last_history_record: Option<Instant>,
     pub status: String,
     pub status_is_error: bool,
+    /// Set when a `Queries` or `Sessions` refresh fails, and cleared only once
+    /// a subsequent refresh succeeds, so stale data stays visibly flagged.
+    pub stale_since: Option<Instant>,
     pub last_refresh: Option<DateTime<Local>>,
     pub auto_refresh: bool,
     pub refresh_secs: u64,
@@ -238,7 +256,7 @@ pub struct App {
 impl App {
     pub fn new(
         db: DbHandle,
-        store: Store,
+        mut store: Store,
         profile: SourceProfile,
         connection: String,
         startup: StartupSettings,
@@ -261,19 +279,36 @@ impl App {
             profile.metrics,
             sort.column,
         );
-        let deferred_status = unavailable_sort.map(|column| {
-            format!(
-                "{} is not available for {}; using {}",
-                column.label(),
-                profile.label(),
-                sort.summary()
+        let mut deferred_status = unavailable_sort.map(|column| {
+            (
+                format!(
+                    "{} is not available for {}; using {}",
+                    column.label(),
+                    profile.label(),
+                    sort.summary()
+                ),
+                false,
             )
         });
         let now_ts = Utc::now().timestamp();
-        let history_target_id = store
-            .ensure_target(&startup.target_key, profile.engine, &connection, now_ts)
-            .unwrap_or(1);
-        let _ = store.prune_older_than(startup.history.retention_days, now_ts);
+        let history_target_id = match store.ensure_target(
+            &startup.target_key,
+            profile.engine,
+            &connection,
+            now_ts,
+        ) {
+            Ok(id) => {
+                let _ = store.prune_older_than(startup.history.retention_days, now_ts);
+                Some(id)
+            }
+            Err(e) => {
+                deferred_status = Some((
+                    format!("History disabled (target init failed): {e:#}"),
+                    true,
+                ));
+                None
+            }
+        };
         let mut app = Self {
             db,
             pending: Pending::default(),
@@ -307,6 +342,7 @@ impl App {
             last_history_record: None,
             status: String::new(),
             status_is_error: false,
+            stale_since: None,
             last_refresh: None,
             auto_refresh: startup.auto_refresh && startup.refresh_secs > 0,
             refresh_secs: startup.refresh_secs.max(1),
@@ -342,6 +378,8 @@ impl App {
     fn error_popup(&mut self, title: impl Into<String>, err: &anyhow::Error) {
         let body = format!("{err:#}");
         self.set_error(body.lines().next().unwrap_or("error").to_string());
+        self.detail_back = None;
+        self.history_back = None;
         self.popup = Some(Popup::Error {
             title: title.into(),
             body,
@@ -355,7 +393,9 @@ impl App {
         match self.tab {
             Tab::Queries => self.refresh_queries(),
             Tab::Sessions => self.refresh_sessions(),
-            Tab::Views => self.reload_views(),
+            Tab::Views => {
+                self.reload_views();
+            }
             Tab::History => {
                 self.refresh_queries();
                 self.reload_history_summaries();
@@ -425,20 +465,28 @@ impl App {
                     }
                     self.snapshot_at = Some(now);
                     self.rows_all = rows;
+                    self.stale_since = None;
                     self.recompute();
-                    self.record_queries_for_history();
+                    let history_err = self.record_queries_for_history();
                     self.mark_refreshed(elapsed);
-                    match self.deferred_status.take() {
-                        Some(notice) => self.set_status(notice),
-                        None => self.set_status(format!(
-                            "{n} query digests loaded in {} ms",
-                            self.last_refresh_ms
-                        )),
+                    if let Some(err) = history_err {
+                        self.deferred_status = None;
+                        self.set_error(err);
+                    } else {
+                        match self.deferred_status.take() {
+                            Some((notice, true)) => self.set_error(notice),
+                            Some((notice, false)) => self.set_status(notice),
+                            None => self.set_status(format!(
+                                "{n} query digests loaded in {} ms",
+                                self.last_refresh_ms
+                            )),
+                        }
                     }
                 }
                 Ok(_) => unreachable!("queries request answered with another payload"),
                 Err(e) => {
                     self.deferred_status = None;
+                    self.stale_since.get_or_insert_with(Instant::now);
                     self.set_error(format!("{e:#}"));
                 }
             }
@@ -449,6 +497,7 @@ impl App {
                     let n = rows.len();
                     self.sessions = rows;
                     self.sessions_loaded = true;
+                    self.stale_since = None;
                     self.mark_refreshed(elapsed);
                     self.clamp_selection();
                     self.set_status(format!(
@@ -457,7 +506,10 @@ impl App {
                     ));
                 }
                 Ok(_) => unreachable!("sessions request answered with another payload"),
-                Err(e) => self.set_error(format!("{e:#}")),
+                Err(e) => {
+                    self.stale_since.get_or_insert_with(Instant::now);
+                    self.set_error(format!("{e:#}"));
+                }
             }
         } else if self.pending.explain.is_some_and(|(pid, _)| pid == id) {
             let (_, seq) = self.pending.explain.take().expect("checked above");
@@ -518,8 +570,12 @@ impl App {
         self.tab = tab;
         match tab {
             Tab::Sessions if !self.sessions_loaded => self.refresh_sessions(),
-            Tab::Views => self.reload_views(),
-            Tab::History => self.reload_history_summaries(),
+            Tab::Views => {
+                self.reload_views();
+            }
+            Tab::History => {
+                self.reload_history_summaries();
+            }
             _ => {}
         }
     }

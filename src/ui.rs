@@ -1,4 +1,4 @@
-use crate::app::{App, FILTER_FIELDS, FilterForm, PathAction, Popup};
+use crate::app::{App, DetailKind, FILTER_FIELDS, FilterForm, PathAction, Popup};
 use crate::palette;
 use crate::tab::Tab;
 use crate::ui_history;
@@ -135,24 +135,35 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     } else {
         app.filter.summary()
     };
+    let mut title_spans = vec![
+        Span::styled(
+            "qprof",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" — query performance", Style::default().fg(MUTED)),
+        Span::raw("   "),
+        Span::styled(
+            format!(" {} ", app.profile.label()),
+            Style::default()
+                .fg(Color::Black)
+                .bg(engine_color)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(app.connection.clone(), Style::default().fg(Color::Gray)),
+    ];
+    if app.stale_since.is_some() {
+        title_spans.push(Span::raw("  "));
+        title_spans.push(Span::styled(
+            " STALE (refresh failed) ",
+            Style::default()
+                .fg(Color::White)
+                .bg(ERROR)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
     let text = vec![
-        Line::from(vec![
-            Span::styled(
-                "qprof",
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" — query performance", Style::default().fg(MUTED)),
-            Span::raw("   "),
-            Span::styled(
-                format!(" {} ", app.profile.label()),
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(engine_color)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  "),
-            Span::styled(app.connection.clone(), Style::default().fg(Color::Gray)),
-        ]),
+        Line::from(title_spans),
         Line::from(tabs),
         Line::from(vec![
             Span::styled("Filters: ", Style::default().fg(MUTED)),
@@ -989,24 +1000,24 @@ fn footer_hints(app: &App, cols_overflow: bool) -> (&'static str, &'static str) 
             "",
         ),
         Some(Popup::Path { .. }) => ("Type a path · Enter confirm · Esc cancel", ""),
-        Some(Popup::Detail { plan_query, .. }) => {
-            if app.is_plan_popup() {
-                (
-                    "EXPLAIN: ↑↓/PgUp/PgDn scroll · A auto · W save · y copy · Esc back",
-                    "",
-                )
-            } else if plan_query.is_some() {
-                (
-                    "Detail: ↑↓/PgDn · x EXPLAIN · t timeline · w watch · y SQL · Y panel · Esc",
-                    "",
-                )
-            } else {
-                (
-                    "Detail: ↑↓/PgDn scroll · A auto · W save · y copy · Esc close",
-                    "",
-                )
-            }
-        }
+        Some(Popup::Detail { kind, .. }) => match kind {
+            DetailKind::LivePlan => (
+                "EXPLAIN: ↑↓/PgUp/PgDn scroll · A auto · W save · y copy · Esc back",
+                "",
+            ),
+            DetailKind::HistoryPlan => (
+                "Stored plan: ↑↓/PgUp/PgDn scroll · A auto · W save · y copy · Esc back",
+                "",
+            ),
+            DetailKind::Query(_) => (
+                "Detail: ↑↓/PgDn · x EXPLAIN · t timeline · w watch · y SQL · Y panel · Esc",
+                "",
+            ),
+            DetailKind::Info => (
+                "Detail: ↑↓/PgDn scroll · A auto · W save · y copy · Esc close",
+                "",
+            ),
+        },
         Some(Popup::History(_)) => (
             "Timeline: ←→/m metric · [/] window · Tab plans/segments · Enter inspect · x plan · w watch · Esc",
             "",
@@ -1426,11 +1437,7 @@ fn draw_popup(f: &mut Frame, app: &App, popup: &Popup) -> Option<u16> {
                 hint,
             );
         }
-        Popup::Detail {
-            doc,
-            scroll,
-            plan_query,
-        } => {
+        Popup::Detail { doc, scroll, kind } => {
             let area = centered(
                 f.area(),
                 (f.area().width * 85 / 100).max(40),
@@ -1463,12 +1470,14 @@ fn draw_popup(f: &mut Frame, app: &App, popup: &Popup) -> Option<u16> {
             } else {
                 String::new()
             };
-            let hint = if app.is_plan_popup() {
-                format!(" Esc back · {percent}↑↓/PgDn scroll ")
-            } else if plan_query.is_some() {
-                format!(" x EXPLAIN · {percent}↑↓/PgDn scroll · Esc close ")
-            } else {
-                format!(" {percent}↑↓/PgDn scroll · Esc close ")
+            let hint = match kind {
+                DetailKind::LivePlan | DetailKind::HistoryPlan => {
+                    format!(" Esc back · {percent}↑↓/PgDn scroll ")
+                }
+                DetailKind::Query(_) => {
+                    format!(" x EXPLAIN · {percent}↑↓/PgDn scroll · Esc close ")
+                }
+                DetailKind::Info => format!(" {percent}↑↓/PgDn scroll · Esc close "),
             };
 
             f.render_widget(Clear, area);
@@ -2319,7 +2328,7 @@ mod tests {
         assert!(!fx.app.is_plan_popup());
         match &fx.app.popup {
             Some(Popup::Detail {
-                plan_query: Some(_),
+                kind: DetailKind::Query(_),
                 ..
             }) => {}
             _ => panic!("Esc from EXPLAIN should return to the query detail"),
@@ -2488,7 +2497,7 @@ mod tests {
         match &fx.app.popup {
             Some(Popup::Detail {
                 doc,
-                plan_query: Some(_),
+                kind: DetailKind::Query(_),
                 ..
             }) => assert!(doc.title.starts_with("Query detail")),
             _ => panic!("expected the query detail to be restored"),
@@ -4114,7 +4123,7 @@ mod tests {
         let seeds = qprof_db::demo::demo_seed_history(now_ts);
         fx.app
             .store
-            .seed_demo(fx.app.history_target_id, &seeds, now_ts)
+            .seed_demo(fx.app.history_target_id.unwrap(), &seeds, now_ts)
             .unwrap();
         fx.app.reload_history_summaries();
 
@@ -4150,9 +4159,21 @@ mod tests {
 
         // Press Enter on the highlighted P2 plan version to inspect its diff.
         fx.app.handle_key(key(KeyCode::Enter));
+        assert!(!fx.app.is_plan_popup());
+        assert!(matches!(
+            fx.app.popup,
+            Some(Popup::Detail {
+                kind: DetailKind::HistoryPlan,
+                ..
+            })
+        ));
         let plan_diff = render(&mut fx, 140, 40);
         assert!(plan_diff.contains("Changes from P1 → P2"));
         assert!(plan_diff.contains("idx_orders_created_at"));
+        assert!(plan_diff.contains("Stored plan:"));
+        // Pressing x inside a historical plan must not confuse it with live EXPLAIN.
+        fx.app.handle_key(key(KeyCode::Char('x')));
+        assert!(fx.app.status.contains("stored plan version"));
 
         // Esc returns to the Timeline popup, and Tab switches to Segments.
         fx.app.handle_key(key(KeyCode::Esc));
@@ -4181,5 +4202,58 @@ mod tests {
         assert!(matches!(fx.app.popup, Some(Popup::History(_))));
         fx.app.handle_key(key(KeyCode::Esc));
         assert!(matches!(fx.app.popup, Some(Popup::Detail { .. })));
+    }
+
+    #[test]
+    fn header_shows_persistent_stale_badge_until_refresh_succeeds() {
+        struct FlakySource {
+            fail: bool,
+            inner: DemoSource,
+        }
+        impl qprof_db::QuerySource for FlakySource {
+            fn fetch_queries(&mut self) -> anyhow::Result<Vec<QueryRow>> {
+                if self.fail {
+                    anyhow::bail!("connection timed out");
+                }
+                self.inner.fetch_queries()
+            }
+            fn fetch_sessions(
+                &mut self,
+            ) -> anyhow::Result<Vec<qprof_core::model::SessionRow>> {
+                self.inner.fetch_sessions()
+            }
+            fn fetch_table_schemas(
+                &mut self,
+                tables: &[String],
+                default_schema: Option<&str>,
+            ) -> anyhow::Result<Vec<qprof_core::model::TableSchema>> {
+                self.inner.fetch_table_schemas(tables, default_schema)
+            }
+            fn explain_query(
+                &mut self,
+                row: &QueryRow,
+            ) -> anyhow::Result<qprof_core::model::PlanReport> {
+                self.inner.explain_query(row)
+            }
+        }
+
+        let mut fx = fixture_with(
+            DbHandle::inline(Box::new(FlakySource {
+                fail: true,
+                inner: DemoSource::new(),
+            })),
+            SourceProfile::DEMO,
+            StartupSettings {
+                auto_refresh: false,
+                ..Default::default()
+            },
+        );
+        assert!(fx.app.stale_since.is_some());
+        // Even after another UI action replaces the footer status line,
+        // the header continues to show the STALE badge.
+        fx.app.handle_key(key(KeyCode::Char('A')));
+        assert!(!fx.app.status_is_error);
+        let screen = render(&mut fx, 140, 40);
+        assert!(screen.contains("STALE (refresh failed)"));
     }
 }

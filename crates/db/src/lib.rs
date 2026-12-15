@@ -7,12 +7,52 @@ pub(crate) mod plan_common;
 pub mod postgres;
 pub mod worker;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use qprof_core::model::{Engine, PlanReport, QueryRow, SessionRow, TableSchema};
+use std::time::Duration;
 
 /// Maximum number of aggregate rows pulled per refresh. Sorting and filtering
 /// happen client-side so that ordering is exact across all fetched rows.
 pub const DEFAULT_MAX_ROWS: usize = 5_000;
+
+/// Default connection, I/O, keepalive, and server-side statement timeouts so a
+/// silent network partition or locked catalog fails fast instead of hanging
+/// `db-worker` forever.
+pub(crate) const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const DEFAULT_KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
+pub(crate) const DEFAULT_STATEMENT_TIMEOUT_MS: u64 = 15_000;
+
+pub(crate) trait Reconnectable {
+    /// Whether `err` indicates a broken transport/connection (eligible for a
+    /// single reconnect-and-retry) rather than a deterministic SQL, permission,
+    /// or local validation error.
+    fn is_transport_error(&self, err: &anyhow::Error) -> bool;
+    fn reconnect(&mut self) -> Result<()>;
+}
+
+/// Run a database operation, reconnecting and retrying once ONLY when the
+/// failure indicates a broken transport/connection.
+pub(crate) fn with_reconnect_retry<S, T>(
+    source: &mut S,
+    op_name: &str,
+    mut f: impl FnMut(&mut S) -> Result<T>,
+) -> Result<T>
+where
+    S: Reconnectable,
+{
+    match f(source) {
+        Ok(v) => Ok(v),
+        Err(first) if source.is_transport_error(&first) => {
+            source
+                .reconnect()
+                .with_context(|| format!("{op_name} failed ({first:#}) and reconnect failed"))?;
+            f(source)
+                .with_context(|| format!("{op_name} failed after reconnect (first error: {first:#})"))
+        }
+        Err(first) => Err(first),
+    }
+}
 
 /// A connected database that can expose query-performance aggregates and live
 /// sessions. `Send` so it can be moved to the background worker
@@ -85,6 +125,26 @@ pub fn is_demo_url(url: &str) -> bool {
 /// Query parameters whose values are secrets (PostgreSQL accepts both).
 const SECRET_PARAMS: &[&str] = &["password", "sslpassword"];
 
+/// Split the `userinfo` before `@` from the remainder of a URL's `rest`
+/// (everything after `scheme://`).
+///
+/// The drivers disagree on where credentials end when passwords contain raw `@`
+/// or `/`:
+/// - MySQL (`url` crate): at the last `@` before the host ends (`/`, `?`, `#`);
+/// - PostgreSQL (`rust-postgres`): at the first `@` anywhere.
+///
+/// We take the later of the two so nothing either driver treats as a password
+/// leaks past the credential boundary.
+fn split_url_credentials(rest: &str) -> (Option<&str>, &str) {
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let mysql_at = rest[..authority_end].rfind('@');
+    let postgres_at = rest.find('@');
+    match mysql_at.max(postgres_at) {
+        Some(at) => (Some(&rest[..at]), &rest[at + 1..]),
+        None => (None, rest),
+    }
+}
+
 /// Canonical target identifier for local history storage, stripped of
 /// credentials and query parameters so different logins or TLS flags to the
 /// same database share history while different hosts/databases stay isolated.
@@ -92,13 +152,7 @@ pub fn target_key(url: &str, engine: Engine) -> String {
     let trimmed = url.trim();
     if let Some(scheme_end) = trimmed.find("://") {
         let rest = &trimmed[scheme_end + 3..];
-        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        let mysql_at = rest[..authority_end].rfind('@');
-        let postgres_at = rest.find('@');
-        let after_creds = match mysql_at.max(postgres_at) {
-            Some(at) => &rest[at + 1..],
-            None => rest,
-        };
+        let (_userinfo, after_creds) = split_url_credentials(rest);
         let host_and_path = after_creds
             .split(['?', '#'])
             .next()
@@ -129,39 +183,93 @@ pub fn target_key(url: &str, engine: Engine) -> String {
     }
 }
 
-/// Redact the passwords in a connection URL for display.
+/// Redact passwords in a connection URL or libpq keyword/value DSN for display.
 ///
-/// The drivers disagree on where the credentials end, and passwords often
-/// contain raw `@` or `/`:
-/// - MySQL (`url` crate): at the last `@` before the host ends (`/`, `?`, `#`),
-///   so `mysql://u:p@ss@db/app` has password `p@ss`;
-/// - PostgreSQL (rust-postgres): at the first `@` anywhere, so
-///   `postgres://u:p/ss@db/app` has password `p/ss`.
-///
-/// The credentials are taken to end at the later of the two, so nothing either
-/// driver would use as a password is shown. Secret query parameters
-/// (`password=`, `sslpassword=`) are masked too.
+/// Secret query parameters (`password=`, `sslpassword=`) and keyword/value DSN
+/// password pairs (`password=secret`, `password='my pass'`) are masked too.
 pub fn redact_url(url: &str) -> String {
     let Some(scheme_end) = url.find("://") else {
-        return url.to_string();
+        return redact_keyword_dsn(url);
     };
     let (scheme, rest) = (&url[..scheme_end], &url[scheme_end + 3..]);
 
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let mysql_at = rest[..authority_end].rfind('@');
-    let postgres_at = rest.find('@');
-    let (credentials, after) = match mysql_at.max(postgres_at) {
-        Some(at) => {
-            let userinfo = &rest[..at];
-            let shown = match userinfo.split_once(':') {
-                Some((user, _password)) => format!("{user}:***@"),
-                None => format!("{userinfo}@"),
-            };
-            (shown, &rest[at + 1..])
-        }
-        None => (String::new(), rest),
+    let (userinfo, after) = split_url_credentials(rest);
+    let credentials = match userinfo {
+        Some(userinfo) => match userinfo.split_once(':') {
+            Some((user, _password)) => format!("{user}:***@"),
+            None => format!("{userinfo}@"),
+        },
+        None => String::new(),
     };
     format!("{scheme}://{credentials}{}", redact_query(after))
+}
+
+/// Mask `SECRET_PARAMS` values inside a libpq-style keyword/value DSN such as
+/// `host=db.internal user=app password='my \'pass\'' dbname=shop`.
+fn redact_keyword_dsn(dsn: &str) -> String {
+    if !dsn.contains('=') {
+        return dsn.to_string();
+    }
+    let bytes = dsn.as_bytes();
+    let mut out = String::with_capacity(dsn.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let ws_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        out.push_str(&dsn[ws_start..i]);
+        if i >= bytes.len() {
+            break;
+        }
+
+        let key_start = i;
+        while i < bytes.len() && bytes[i] != b'=' && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let key = &dsn[key_start..i];
+
+        let pre_eq = i;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            out.push_str(&dsn[key_start..pre_eq]);
+            i = pre_eq;
+            continue;
+        }
+        i += 1; // consume '='
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+
+        let val_start = i;
+        if i < bytes.len() && bytes[i] == b'\'' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else if bytes[i] == b'\'' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+        } else {
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+        }
+
+        if SECRET_PARAMS.contains(&key.to_ascii_lowercase().as_str()) {
+            out.push_str(&dsn[key_start..val_start]);
+            out.push_str("***");
+        } else {
+            out.push_str(&dsn[key_start..i]);
+        }
+    }
+    out
 }
 
 /// Mask the values of `SECRET_PARAMS` in the query string of `rest`.
@@ -251,6 +359,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn keyword_value_dsn_passwords_are_redacted() {
+        assert_eq!(
+            redact_url("host=db.internal user=app password=s3cret dbname=shop"),
+            "host=db.internal user=app password=*** dbname=shop"
+        );
+        assert_eq!(
+            redact_url(
+                r"host=db user=app password='my \'quoted\' pass' sslpassword=k3y dbname=app"
+            ),
+            "host=db user=app password=*** sslpassword=*** dbname=app"
+        );
+        assert_eq!(
+            redact_url("host=db PASSWORD = secret dbname=app"),
+            "host=db PASSWORD = *** dbname=app"
+        );
+        assert_eq!(
+            redact_url("host=/var/run/postgresql user=me dbname=app"),
+            "host=/var/run/postgresql user=me dbname=app"
+        );
+    }
+
     /// The driver behavior `redact_url` relies on: what each one treats as
     /// the password in the URLs above.
     #[test]
@@ -310,5 +440,54 @@ mod tests {
             ),
             "postgres:///var/run/postgresql/app"
         );
+    }
+
+    #[test]
+    fn with_reconnect_retry_retries_only_transport_errors() {
+        struct FakeSource {
+            reconnects: usize,
+            attempts: usize,
+            transport: bool,
+        }
+        impl Reconnectable for FakeSource {
+            fn is_transport_error(&self, _err: &anyhow::Error) -> bool {
+                self.transport
+            }
+            fn reconnect(&mut self) -> Result<()> {
+                self.reconnects += 1;
+                Ok(())
+            }
+        }
+
+        // Deterministic SQL error: zero reconnects, single attempt.
+        let mut sql_err = FakeSource {
+            reconnects: 0,
+            attempts: 0,
+            transport: false,
+        };
+        let res: Result<()> = with_reconnect_retry(&mut sql_err, "op", |s| {
+            s.attempts += 1;
+            bail!("permission denied")
+        });
+        assert!(res.is_err());
+        assert_eq!(sql_err.attempts, 1);
+        assert_eq!(sql_err.reconnects, 0);
+
+        // Transport error: reconnects once and succeeds on retry.
+        let mut io_err = FakeSource {
+            reconnects: 0,
+            attempts: 0,
+            transport: true,
+        };
+        let res = with_reconnect_retry(&mut io_err, "op", |s| {
+            s.attempts += 1;
+            if s.attempts == 1 {
+                bail!("connection reset")
+            }
+            Ok(42)
+        });
+        assert_eq!(res.unwrap(), 42);
+        assert_eq!(io_err.attempts, 2);
+        assert_eq!(io_err.reconnects, 1);
     }
 }

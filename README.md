@@ -1038,9 +1038,9 @@ notes it in the status line. Views never contain credentials.
   password prompt, `.pgpass`/`.my.cnf` support, or built-in SSH tunnel. Use a
   proxy or local port-forward for private networks.
 - **Credentials** are visible in shell history and the process list. The header
-  redacts passwords in `scheme://user:pass@host` URLs; a keyword/value DSN is
-  displayed as typed. Saved views never store credentials; prefer a dedicated
-  read-only account and `DATABASE_URL`.
+  redacts passwords in `scheme://user:pass@host` URLs, secret query parameters,
+  and keyword/value DSNs (`password=` / `sslpassword=`). Saved views never store
+  credentials; prefer a dedicated read-only account and `DATABASE_URL`.
 - **TLS:** native-tls is used; on Linux this generally needs the platform
   OpenSSL libraries. PEM client certificates are not supported for PostgreSQL.
 - **Store:** `rusqlite` with bundled SQLite, WAL mode. A `--store` path is

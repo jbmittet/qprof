@@ -13,8 +13,7 @@ use qprof_core::history::{
 };
 use qprof_core::model::{Engine, QueryRow};
 use qprof_db::demo::DemoHistorySeed;
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use std::collections::HashSet;
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 /// Summary of what a single TUI refresh recorded into SQLite.
 #[derive(Debug, Default, Clone)]
@@ -73,6 +72,7 @@ pub struct HistoryClearStats {
     pub queries: usize,
     pub segments: usize,
     pub plans: usize,
+    pub compacted: bool,
 }
 
 struct StoredQueryRow {
@@ -92,17 +92,14 @@ impl Store {
     ) -> Result<i64> {
         let conn = self.history_conn();
         let engine_id = engine.map(Engine::id);
-        conn.execute(
+        let id: i64 = conn.query_row(
             "INSERT INTO targets (target_key, engine, label, created_at)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(target_key) DO UPDATE SET
                engine = COALESCE(excluded.engine, targets.engine),
-               label  = excluded.label",
+               label  = excluded.label
+             RETURNING id",
             params![target_key, engine_id, label, now_ts],
-        )?;
-        let id: i64 = conn.query_row(
-            "SELECT id FROM targets WHERE target_key = ?1",
-            params![target_key],
             |r| r.get(0),
         )?;
         Ok(id)
@@ -139,21 +136,16 @@ impl Store {
         let schema = row.schema.as_deref().unwrap_or("");
         let db = row.database.as_deref().unwrap_or("");
         let user = row.user.as_deref().unwrap_or("");
-        conn.execute(
+        let id: i64 = conn.query_row(
             "INSERT INTO tracked_queries
                 (target_id, digest, schema_name, db_name, user_name, digest_text,
                  watched, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?7)
              ON CONFLICT(target_id, digest, schema_name, db_name, user_name) DO UPDATE SET
                 digest_text = excluded.digest_text,
-                updated_at  = excluded.updated_at",
+                updated_at  = excluded.updated_at
+             RETURNING id",
             params![target_id, row.digest, schema, db, user, row.query, now_ts],
-        )?;
-        let id: i64 = conn.query_row(
-            "SELECT id FROM tracked_queries
-             WHERE target_id = ?1 AND digest = ?2
-               AND schema_name = ?3 AND db_name = ?4 AND user_name = ?5",
-            params![target_id, row.digest, schema, db, user],
             |r| r.get(0),
         )?;
         Ok(id)
@@ -166,8 +158,32 @@ impl Store {
         watched: bool,
         now_ts: i64,
     ) -> Result<i64> {
-        let id = self.ensure_query(target_id, row, now_ts)?;
-        self.set_watched_by_id(id, watched, now_ts)?;
+        let conn = self.history_conn();
+        let schema = row.schema.as_deref().unwrap_or("");
+        let db = row.database.as_deref().unwrap_or("");
+        let user = row.user.as_deref().unwrap_or("");
+        let id: i64 = conn.query_row(
+            "INSERT INTO tracked_queries
+                (target_id, digest, schema_name, db_name, user_name, digest_text,
+                 watched, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
+             ON CONFLICT(target_id, digest, schema_name, db_name, user_name) DO UPDATE SET
+                digest_text = excluded.digest_text,
+                watched     = excluded.watched,
+                updated_at  = excluded.updated_at
+             RETURNING id",
+            params![
+                target_id,
+                row.digest,
+                schema,
+                db,
+                user,
+                row.query,
+                i64::from(watched),
+                now_ts,
+            ],
+            |r| r.get(0),
+        )?;
         Ok(id)
     }
 
@@ -177,27 +193,6 @@ impl Store {
             params![i64::from(watched), now_ts, query_id],
         )?;
         Ok(())
-    }
-
-    pub fn watched_identities(&self, target_id: i64) -> Result<HashSet<DigestIdentity>> {
-        let mut stmt = self.history_conn().prepare(
-            "SELECT digest, schema_name, db_name, user_name
-             FROM tracked_queries
-             WHERE target_id = ?1 AND watched = 1",
-        )?;
-        let rows = stmt.query_map(params![target_id], |r| {
-            Ok(DigestIdentity {
-                digest: r.get(0)?,
-                schema: non_empty(r.get(1)?),
-                database: non_empty(r.get(2)?),
-                user: non_empty(r.get(3)?),
-            })
-        })?;
-        let mut out = HashSet::new();
-        for row in rows {
-            out.insert(row?);
-        }
-        Ok(out)
     }
 
     /// Record a batch of freshly fetched `QueryRow`s in one SQLite transaction,
@@ -210,7 +205,9 @@ impl Store {
         now_ts: i64,
         plan_check_secs: i64,
     ) -> Result<RefreshRecordResult> {
-        let tx = self.history_conn_mut().transaction()?;
+        let tx = self
+            .history_conn_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut summary = RefreshRecordResult::default();
 
         for (idx, row) in rows.iter().enumerate() {
@@ -228,6 +225,12 @@ impl Store {
             let mut active_now = false;
 
             if let Some(prev) = stored.last_raw {
+                // Ignore stale or clock-skewed snapshots older than the stored
+                // baseline so out-of-order writers / NTP step-backs never emit
+                // phantom resets or inverted segments.
+                if now_ts < prev.captured_at {
+                    continue;
+                }
                 match diff_counters(&prev, &curr) {
                     DeltaOutcome::Idle => {
                         update_last_raw(&tx, stored.id, row, &curr)?;
@@ -301,31 +304,35 @@ impl Store {
         Ok(summary)
     }
 
-    /// Persist a structural plan only if its hash differs from the most recent
-    /// stored version for `query_id`.
+    /// Persist a structural plan atomically in a `BEGIN IMMEDIATE` transaction
+    /// only if its hash differs from the most recent stored version for
+    /// `query_id`.
     pub fn record_plan(
-        &self,
+        &mut self,
         query_id: i64,
         signature: &PlanSignature,
         plan_source: PlanSource,
         rendered_plan: &str,
         now_ts: i64,
     ) -> Result<PlanRecordOutcome> {
-        let conn = self.history_conn();
-        conn.execute(
+        let tx = self
+            .history_conn_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
             "UPDATE tracked_queries SET last_plan_check_at = ?1, updated_at = ?1 WHERE id = ?2",
             params![now_ts, query_id],
         )?;
 
         if signature.is_empty() {
+            tx.commit()?;
             return Ok(PlanRecordOutcome::Unchanged);
         }
         let plan_hash = signature.hash();
-        let prev: Option<(String, String)> = conn
+        let prev: Option<(String, String)> = tx
             .query_row(
                 "SELECT plan_hash, canonical_json FROM plan_versions
                  WHERE query_id = ?1
-                 ORDER BY captured_at DESC, id DESC
+                 ORDER BY id DESC
                  LIMIT 1",
                 params![query_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -335,6 +342,7 @@ impl Store {
         if let Some((prev_hash, _)) = &prev
             && *prev_hash == plan_hash
         {
+            tx.commit()?;
             return Ok(PlanRecordOutcome::Unchanged);
         }
 
@@ -349,11 +357,12 @@ impl Store {
 
         let summary = signature.summary();
         let canonical_json = serde_json::to_string(signature)?;
-        conn.execute(
+        let id: i64 = tx.query_row(
             "INSERT INTO plan_versions
                 (query_id, plan_hash, captured_at, plan_source, summary,
                  canonical_json, rendered_plan, diff_summary)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             RETURNING id",
             params![
                 query_id,
                 plan_hash,
@@ -364,8 +373,9 @@ impl Store {
                 rendered_plan,
                 diff_summary,
             ],
+            |r| r.get(0),
         )?;
-        let id = conn.last_insert_rowid();
+        tx.commit()?;
         let version = PlanVersion {
             id,
             plan_hash,
@@ -390,7 +400,9 @@ impl Store {
         seeds: &[DemoHistorySeed],
         now_ts: i64,
     ) -> Result<()> {
-        let tx = self.history_conn_mut().transaction()?;
+        let tx = self
+            .history_conn_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         for seed in seeds {
             let schema = seed.identity.schema.as_deref().unwrap_or("");
             let db = seed.identity.database.as_deref().unwrap_or("");
@@ -665,28 +677,65 @@ impl Store {
         Ok(())
     }
 
-    /// Prune metric segments older than `retention_days` (keeping the latest
-    /// plan version for any query that still has data or is watched).
-    pub fn prune_older_than(&self, retention_days: u32, now_ts: i64) -> Result<usize> {
+    /// Prune metric segments older than `retention_days`, old non-latest plan
+    /// versions (keeping the latest plan version for any query that still has
+    /// segments or is watched), and stale unwatched queries with no remaining
+    /// data, all inside one `BEGIN IMMEDIATE` transaction.
+    pub fn prune_older_than(&mut self, retention_days: u32, now_ts: i64) -> Result<usize> {
         if retention_days == 0 {
             return Ok(0);
         }
         let cutoff = now_ts - i64::from(retention_days) * 86_400;
-        let removed = self.history_conn().execute(
+        let tx = self
+            .history_conn_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let removed_segments = tx.execute(
             "DELETE FROM metric_segments WHERE ended_at < ?1",
             params![cutoff],
         )?;
-        Ok(removed)
+        // Prune expired plan versions while keeping the latest plan for any
+        // query that is still watched or still has active metric segments.
+        tx.execute(
+            "DELETE FROM plan_versions
+             WHERE captured_at < ?1
+               AND NOT (
+                   id = (
+                       SELECT MAX(p2.id)
+                       FROM plan_versions p2
+                       WHERE p2.query_id = plan_versions.query_id
+                   )
+                   AND EXISTS (
+                       SELECT 1 FROM tracked_queries q
+                       WHERE q.id = plan_versions.query_id
+                         AND (
+                             q.watched = 1
+                             OR EXISTS (SELECT 1 FROM metric_segments ms WHERE ms.query_id = q.id)
+                         )
+                   )
+               )",
+            params![cutoff],
+        )?;
+        // Remove stale, unwatched queries that have no remaining segments or plans.
+        tx.execute(
+            "DELETE FROM tracked_queries
+             WHERE watched = 0
+               AND updated_at < ?1
+               AND NOT EXISTS (SELECT 1 FROM metric_segments ms WHERE ms.query_id = tracked_queries.id)
+               AND NOT EXISTS (SELECT 1 FROM plan_versions pv WHERE pv.query_id = tracked_queries.id)",
+            params![cutoff],
+        )?;
+        tx.commit()?;
+        Ok(removed_segments)
     }
 
     /// Delete recorded query performance history (targets, tracked queries,
     /// metric segments, and plan versions) while leaving `saved_views` intact,
-    /// then run `VACUUM` to reclaim disk space. When `target_key` is `Some`,
-    /// only that target's history is removed.
+    /// then best-effort `VACUUM` to reclaim disk space. When `target_key` is
+    /// `Some`, only that target's history is removed.
     pub fn clear_history(&mut self, target_key: Option<&str>) -> Result<HistoryClearStats> {
-        let stats = {
+        let mut stats = {
             let conn = self.history_conn_mut();
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let stats = match target_key {
                 Some(key) => {
                     let target_id: Option<i64> = tx
@@ -724,6 +773,7 @@ impl Store {
                         queries,
                         segments,
                         plans,
+                        compacted: false,
                     }
                 }
                 None => {
@@ -737,6 +787,7 @@ impl Store {
                         queries,
                         segments,
                         plans,
+                        compacted: false,
                     }
                 }
             };
@@ -745,9 +796,23 @@ impl Store {
         };
 
         if stats.targets > 0 {
-            self.history_conn()
-                .execute_batch("VACUUM;")
-                .context("compacting SQLite database after clearing history")?;
+            match self.history_conn().execute_batch("VACUUM;") {
+                Ok(()) => stats.compacted = true,
+                Err(rusqlite::Error::SqliteFailure(err, _))
+                    if matches!(
+                        err.code,
+                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                    ) =>
+                {
+                    // Deletion already committed; skip compaction rather than
+                    // failing with a misleading error while another qprof
+                    // instance holds a read lock.
+                    stats.compacted = false;
+                }
+                Err(err) => {
+                    return Err(err).context("compacting SQLite database after clearing history");
+                }
+            }
         }
         Ok(stats)
     }
@@ -758,13 +823,9 @@ fn count_rows<P: rusqlite::Params>(tx: &Transaction<'_>, sql: &str, params: P) -
     Ok(count.max(0) as usize)
 }
 
-pub(crate) fn init_history_schema(conn: &Connection) -> Result<()> {
+pub(crate) fn init_history_tables(conn: &Connection) -> Result<()> {
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA busy_timeout = 5000;
-         PRAGMA foreign_keys = ON;
-
-         CREATE TABLE IF NOT EXISTS targets (
+        "CREATE TABLE IF NOT EXISTS targets (
              id         INTEGER PRIMARY KEY AUTOINCREMENT,
              target_key TEXT NOT NULL UNIQUE,
              engine     TEXT,
@@ -821,6 +882,8 @@ pub(crate) fn init_history_schema(conn: &Connection) -> Result<()> {
          );
          CREATE INDEX IF NOT EXISTS idx_segments_query_time
              ON metric_segments(query_id, started_at);
+         CREATE INDEX IF NOT EXISTS idx_segments_ended_at
+             ON metric_segments(ended_at);
 
          CREATE TABLE IF NOT EXISTS plan_versions (
              id             INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -995,7 +1058,7 @@ fn load_latest_segment(tx: &Transaction<'_>, query_id: i64) -> Result<Option<Met
                     anchor_work_per_call
              FROM metric_segments
              WHERE query_id = ?1
-             ORDER BY started_at DESC, id DESC
+             ORDER BY id DESC
              LIMIT 1",
             params![query_id],
             map_segment,
@@ -1194,7 +1257,7 @@ mod tests {
 
     #[test]
     fn stores_new_plan_version_only_when_structural_hash_changes() {
-        let store = Store::open_in_memory().unwrap();
+        let mut store = Store::open_in_memory().unwrap();
         let target = store
             .ensure_target("mysql://db:3306/shop", Some(Engine::MySql), "shop", 1_000)
             .unwrap();
@@ -1333,6 +1396,7 @@ mod tests {
                 queries: 1,
                 segments: 1,
                 plans: 1,
+                compacted: true,
             }
         );
         assert!(store.list_summaries(t1).unwrap().is_empty());
@@ -1348,10 +1412,98 @@ mod tests {
                 queries: 1,
                 segments: 1,
                 plans: 0,
+                compacted: true,
             }
         );
         assert!(store.list_summaries(t2).unwrap().is_empty());
         assert_eq!(store.list_views().unwrap().len(), 1);
         assert_eq!(store.list_views().unwrap()[0].name, "slow");
+    }
+
+    #[test]
+    fn record_refresh_ignores_out_of_order_timestamps_without_phantom_reset() {
+        let mut store = Store::open_in_memory().unwrap();
+        let target = store
+            .ensure_target("mysql://db:3306/shop", Some(Engine::MySql), "shop", 1_000)
+            .unwrap();
+        let r1 = sample_row(100, 1_000.0, 10_000, 100, 0);
+        let r2 = sample_row(200, 2_000.0, 20_000, 200, 0);
+        store
+            .record_refresh(target, std::slice::from_ref(&r1), 1_000, 300)
+            .unwrap();
+        store
+            .record_refresh(target, std::slice::from_ref(&r2), 1_060, 300)
+            .unwrap();
+
+        // A stale/clock-skewed snapshot with an older timestamp and lower calls
+        // must be ignored rather than emitting a Reset marker.
+        let stale = sample_row(150, 1_500.0, 15_000, 150, 0);
+        let res = store.record_refresh(target, &[stale], 1_030, 300).unwrap();
+        assert_eq!(res.resets, 0);
+        assert_eq!(res.new_segments, 0);
+
+        let qid = store.list_summaries(target).unwrap()[0].query_id;
+        let hist = store.load_history(qid, None).unwrap().unwrap();
+        assert_eq!(hist.segments.len(), 1);
+        assert!(!hist.segments[0].is_reset);
+    }
+
+    #[test]
+    fn prune_older_than_cleans_old_plans_and_orphans_while_keeping_watched_latest_plan() {
+        let mut store = Store::open_in_memory().unwrap();
+        let target = store
+            .ensure_target("mysql://db:3306/shop", Some(Engine::MySql), "shop", 1_000)
+            .unwrap();
+
+        let watched_row = sample_row(100, 1_000.0, 10_000, 100, 0);
+        let mut orphan_row = sample_row(100, 1_000.0, 10_000, 100, 0);
+        orphan_row.digest = "deadbeef".into();
+
+        let q_watched = store.set_watched(target, &watched_row, true, 1_000).unwrap();
+        let q_orphan = store.ensure_query(target, &orphan_row, 1_000).unwrap();
+
+        let sig1 = PlanSignature {
+            steps: vec![PlanStep {
+                depth: 0,
+                op: "table".into(),
+                table: Some("orders".into()),
+                access: Some("ALL".into()),
+                index: None,
+                key_parts: vec![],
+                flags: vec![],
+            }],
+        };
+        let sig2 = PlanSignature {
+            steps: vec![PlanStep {
+                depth: 0,
+                op: "table".into(),
+                table: Some("orders".into()),
+                access: Some("range".into()),
+                index: Some("idx_id".into()),
+                key_parts: vec!["id".into()],
+                flags: vec![],
+            }],
+        };
+        store
+            .record_plan(q_watched, &sig1, PlanSource::SampleText, "ALL", 1_000)
+            .unwrap();
+        store
+            .record_plan(q_watched, &sig2, PlanSource::SampleText, "range", 1_100)
+            .unwrap();
+        store
+            .record_plan(q_orphan, &sig1, PlanSource::SampleText, "ALL", 1_000)
+            .unwrap();
+
+        // Prune with 30-day retention 60 days later.
+        let now = 1_000 + 60 * 86_400;
+        store.prune_older_than(30, now).unwrap();
+
+        // Watched query keeps ONLY its latest plan version (sig2); old sig1 pruned.
+        let w_hist = store.load_history(q_watched, None).unwrap().unwrap();
+        assert_eq!(w_hist.plans.len(), 1);
+        assert_eq!(w_hist.plans[0].rendered_plan, "range");
+
+        // Unwatched orphan query and its old plan were completely pruned.
+        assert!(store.load_history(q_orphan, None).unwrap().is_none());
     }
 }
