@@ -6,6 +6,10 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-only"
+repository = "https://github.com/jbmittet/qprof"
+homepage = "https://qprof.dev"
+keywords = ["mysql", "postgres", "sql", "profiler", "tui"]
+categories = ["command-line-utilities", "database", "development-tools::profiling"]
 
 [workspace.dependencies]
 qprof_core = { path = "crates/core" }
@@ -27,6 +31,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
 description = "TUI query-performance profiler and explorer for MySQL (performance_schema) and PostgreSQL (pg_stat_statements)"
 
 [dependencies]
