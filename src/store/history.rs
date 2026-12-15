@@ -22,17 +22,14 @@ const SEGMENT_COLUMNS: &str = "id, started_at, ended_at, is_reset, sample_count,
     shared_blks_read, temp_blks_written, anchor_mean_ms,
     anchor_work_per_call";
 
-/// Summary of what a single TUI refresh recorded into SQLite.
+/// Summary of what a single TUI refresh scheduled for follow-up.
 #[derive(Debug, Default, Clone)]
 pub struct RefreshRecordResult {
-    pub new_segments: usize,
-    pub merged_segments: usize,
-    pub resets: usize,
     /// Watched queries that are due for a background EXPLAIN check (either a
     /// new metric segment just started, no plan exists yet, or
-    /// `plan_check_secs` elapsed since the last check). Elements are
-    /// `(query_id, index_in_rows, priority_regime_changed)`.
-    pub plan_check_candidates: Vec<(i64, usize, bool)>,
+    /// `plan_check_secs` elapsed since the last check), ordered with
+    /// regime-changed queries first. Elements are `(query_id, index_in_rows)`.
+    pub plan_check_candidates: Vec<(i64, usize)>,
 }
 
 /// Outcome of recording a structural plan signature for a query.
@@ -215,7 +212,7 @@ impl Store {
         let tx = self
             .history_conn_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut summary = RefreshRecordResult::default();
+        let mut prioritized_candidates: Vec<(i64, usize, bool)> = Vec::new();
 
         for (idx, row) in rows.iter().enumerate() {
             if row.digest.trim().is_empty() {
@@ -255,7 +252,6 @@ impl Store {
                         DeltaOutcome::Reset => {
                             insert_segment(&tx, stored.id, &MetricSegment::reset_marker(now_ts))?;
                             update_last_raw(&tx, stored.id, row, &curr)?;
-                            summary.resets += 1;
                             regime_changed = true;
                         }
                         DeltaOutcome::Active(delta) => {
@@ -276,19 +272,16 @@ impl Store {
                                 if should_merge_segment(&open, &delta, now_ts, plan_changed_since) {
                                     open.merge_delta(&delta, now_ts);
                                     update_segment(&tx, &open)?;
-                                    summary.merged_segments += 1;
                                 } else {
                                     let seg =
                                         MetricSegment::from_delta(prev.captured_at, now_ts, &delta);
                                     insert_segment(&tx, stored.id, &seg)?;
-                                    summary.new_segments += 1;
                                     regime_changed = true;
                                 }
                             } else {
                                 let seg =
                                     MetricSegment::from_delta(prev.captured_at, now_ts, &delta);
                                 insert_segment(&tx, stored.id, &seg)?;
-                                summary.new_segments += 1;
                                 regime_changed = true;
                             }
                             update_last_raw(&tx, stored.id, row, &curr)?;
@@ -307,9 +300,7 @@ impl Store {
                     _ => false,
                 };
                 if due_for_check {
-                    summary
-                        .plan_check_candidates
-                        .push((stored.id, idx, regime_changed));
+                    prioritized_candidates.push((stored.id, idx, regime_changed));
                 }
             }
         }
@@ -317,10 +308,13 @@ impl Store {
         tx.commit()?;
         // Prioritize queries whose metric regime just shifted so their plan is
         // checked first.
-        summary
-            .plan_check_candidates
-            .sort_by_key(|(_, _, changed)| !*changed);
-        Ok(summary)
+        prioritized_candidates.sort_by_key(|(_, _, changed)| !*changed);
+        Ok(RefreshRecordResult {
+            plan_check_candidates: prioritized_candidates
+                .into_iter()
+                .map(|(id, idx, _)| (id, idx))
+                .collect(),
+        })
     }
 
     /// Persist a structural plan atomically in a `BEGIN IMMEDIATE` transaction
@@ -1257,43 +1251,46 @@ mod tests {
 
         // Snapshot 0: baseline raw counters (no segment yet).
         let r0 = sample_row(100, 10_000.0, 5_000_000, 1_000, 100);
-        let res = store.record_refresh(target, &[r0], 1_000, 300).unwrap();
-        assert_eq!(res.new_segments, 0);
+        store.record_refresh(target, &[r0], 1_000, 300).unwrap();
+        let qid = store
+            .find_query_id(target, &DigestIdentity::from_row(&sample_row(0, 0.0, 0, 0, 0)))
+            .unwrap()
+            .unwrap();
+        assert!(store.load_history(qid, None).unwrap().unwrap().segments.is_empty());
 
         // Snapshot 1: +100 calls, 120ms/call, 50k rows/call -> creates segment 1.
         let r1 = sample_row(200, 22_000.0, 10_000_000, 2_000, 200);
-        let res = store.record_refresh(target, &[r1], 1_030, 300).unwrap();
-        assert_eq!(res.new_segments, 1);
+        store.record_refresh(target, &[r1], 1_030, 300).unwrap();
+        let h1 = store.load_history(qid, None).unwrap().unwrap();
+        assert_eq!(h1.segments.len(), 1);
+        assert_eq!(h1.segments[0].active().unwrap().sample_count, 1);
 
         // Snapshot 2: +100 calls, 125ms/call, 51k rows/call -> coalesces into segment 1!
         let r2 = sample_row(300, 34_500.0, 15_100_000, 3_000, 300);
-        let res = store
+        store
             .record_refresh(target, std::slice::from_ref(&r2), 1_060, 300)
             .unwrap();
-        assert_eq!(res.new_segments, 0);
-        assert_eq!(res.merged_segments, 1);
+        let h2 = store.load_history(qid, None).unwrap().unwrap();
+        assert_eq!(h2.segments.len(), 1);
+        assert_eq!(h2.segments[0].active().unwrap().sample_count, 2);
 
         // Snapshot 3: idle (same counters) -> does not touch segments.
-        let res = store
+        store
             .record_refresh(target, std::slice::from_ref(&r2), 1_090, 300)
             .unwrap();
-        assert_eq!(res.new_segments, 0);
-        assert_eq!(res.merged_segments, 0);
+        let h3 = store.load_history(qid, None).unwrap().unwrap();
+        assert_eq!(h3.segments.len(), 1);
+        assert_eq!(h3.segments[0].active().unwrap().sample_count, 2);
 
         // Snapshot 4: index added! +100 calls, 2ms/call, 12 rows/call -> splits into segment 2!
         let r4 = sample_row(400, 34_700.0, 15_101_200, 4_000, 300);
-        let res = store.record_refresh(target, &[r4], 1_120, 300).unwrap();
-        assert_eq!(res.new_segments, 1);
+        store.record_refresh(target, &[r4], 1_120, 300).unwrap();
+        assert_eq!(store.load_history(qid, None).unwrap().unwrap().segments.len(), 2);
 
         // Snapshot 5: server restarted (counters dropped) -> records reset marker!
         let r5 = sample_row(5, 10.0, 60, 50, 0);
-        let res = store.record_refresh(target, &[r5], 1_150, 300).unwrap();
-        assert_eq!(res.resets, 1);
+        store.record_refresh(target, &[r5], 1_150, 300).unwrap();
 
-        let qid = store
-            .find_query_id(target, &DigestIdentity::from_row(&r2))
-            .unwrap()
-            .unwrap();
         let history = store.load_history(qid, None).unwrap().unwrap();
         assert_eq!(history.segments.len(), 3);
         assert_eq!(history.segments[0].active().unwrap().sample_count, 2);
@@ -1490,9 +1487,7 @@ mod tests {
         // A stale/clock-skewed snapshot with an older timestamp and lower calls
         // must be ignored rather than emitting a Reset marker.
         let stale = sample_row(150, 1_500.0, 15_000, 150, 0);
-        let res = store.record_refresh(target, &[stale], 1_030, 300).unwrap();
-        assert_eq!(res.resets, 0);
-        assert_eq!(res.new_segments, 0);
+        store.record_refresh(target, &[stale], 1_030, 300).unwrap();
 
         let qid = store.list_summaries(target).unwrap()[0].query_id;
         let hist = store.load_history(qid, None).unwrap().unwrap();
@@ -1575,18 +1570,16 @@ mod tests {
         let r1 = sample_row(5_100, 501_000.0, 500_010_000, 5_100, 5_000);
         let after_gap = 1_000 + 4 * 3_600;
         let res = store.record_refresh(target, &[r1], after_gap, 300).unwrap();
-        assert_eq!(res.new_segments, 0);
-        assert_eq!(res.merged_segments, 0);
         assert_eq!(res.plan_check_candidates.len(), 1);
+        let qid = store.list_summaries(target).unwrap()[0].query_id;
+        assert!(store.load_history(qid, None).unwrap().unwrap().segments.is_empty());
 
         // The next normal 30-second interval records cleanly from the new baseline.
         let r2 = sample_row(5_200, 502_000.0, 500_020_000, 5_200, 5_000);
-        let res2 = store
+        store
             .record_refresh(target, &[r2], after_gap + 30, 300)
             .unwrap();
-        assert_eq!(res2.new_segments, 1);
 
-        let qid = store.list_summaries(target).unwrap()[0].query_id;
         let hist = store.load_history(qid, None).unwrap().unwrap();
         assert_eq!(hist.segments.len(), 1);
         assert_eq!(hist.segments[0].started_at, after_gap);

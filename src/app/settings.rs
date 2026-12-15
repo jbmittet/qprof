@@ -3,26 +3,20 @@
 use super::*;
 use crate::config;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::num::NonZeroU64;
 use std::path::Path;
 
-pub(super) fn parse_refresh_interval(value: &str) -> Result<u64, String> {
+pub(super) fn parse_refresh_interval(value: &str) -> Result<NonZeroU64, String> {
     let secs = value
         .trim()
         .parse::<u64>()
         .map_err(|_| "Enter a whole number of seconds".to_string())?;
-    if secs == 0 {
-        Err("Enter at least 1 second; press A to turn auto-refresh off".to_string())
-    } else {
-        Ok(secs)
-    }
+    NonZeroU64::new(secs)
+        .ok_or_else(|| "Enter at least 1 second; press A to turn auto-refresh off".to_string())
 }
 
 impl App {
     pub(super) fn toggle_auto_refresh(&mut self) {
-        if self.refresh.interval_secs == 0 {
-            self.set_error("Auto-refresh unavailable: refresh interval is 0s");
-            return;
-        }
         self.refresh.enabled = !self.refresh.enabled;
         self.set_status(format!(
             "Auto-refresh {} (every {}s)",
@@ -31,7 +25,7 @@ impl App {
         ));
     }
 
-    pub(super) fn set_refresh_interval(&mut self, secs: u64) {
+    pub(super) fn set_refresh_interval(&mut self, secs: NonZeroU64) {
         self.refresh.interval_secs = secs;
         // Start the new delay from now instead of firing immediately because
         // the previous interval had already elapsed.

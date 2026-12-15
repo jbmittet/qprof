@@ -103,7 +103,7 @@ impl App {
         ) {
             Ok(res) => {
                 self.history.last_record = Some(now_mono);
-                for (query_id, row_idx, _priority) in res.plan_check_candidates {
+                for (query_id, row_idx) in res.plan_check_candidates {
                     if let Some(row) = self.queries.all.get(row_idx) {
                         self.enqueue_history_plan_check(query_id, row.clone());
                     }

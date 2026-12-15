@@ -9,6 +9,7 @@ use qprof_db as db;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 /// Optional project-local settings file checked before the user XDG config.
@@ -272,7 +273,7 @@ pub struct Overrides {
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub refresh_enabled: bool,
-    pub refresh_secs: u64,
+    pub refresh_secs: NonZeroU64,
     pub sort: SortSpec,
     /// Whether column names use the compact or full spelling.
     pub column_labels: ColumnLabels,
@@ -322,16 +323,15 @@ impl LoadedConfig {
             bail!("history.plan_check_secs must be at least 1");
         }
 
-        let (refresh_enabled, refresh_secs) = match overrides.refresh_secs {
+        let (refresh_enabled, raw_secs) = match overrides.refresh_secs {
             // --refresh-secs 0 disables, but keep a sane interval so that the
             // `A` toggle can re-enable refresh later.
             Some(0) => (false, self.config.refresh.seconds),
             Some(seconds) => (true, seconds),
             None => (self.config.refresh.enabled, self.config.refresh.seconds),
         };
-        if refresh_secs == 0 {
-            bail!("refresh interval must be at least 1 second");
-        }
+        let refresh_secs = NonZeroU64::new(raw_secs)
+            .context("refresh interval must be at least 1 second")?;
 
         let (column_weights, sticky_columns, hidden_columns) = sanitize_query_columns(
             self.config.queries.sort_by,
@@ -397,7 +397,7 @@ pub fn write_settings(path: impl AsRef<Path>, values: &Settings) -> Result<PathB
     let config = Config {
         refresh: RefreshConfig {
             enabled: values.refresh_enabled,
-            seconds: values.refresh_secs,
+            seconds: values.refresh_secs.get(),
         },
         queries: QueriesConfig {
             sort_by: values.sort.column,
@@ -564,7 +564,7 @@ mod tests {
         .resolve(&Overrides::default())
         .unwrap();
         assert!(settings.refresh_enabled);
-        assert_eq!(settings.refresh_secs, 10);
+        assert_eq!(settings.refresh_secs.get(), 10);
         assert_eq!(settings.sort.column, SortColumn::TotalTime);
         assert!(settings.sort.desc);
         assert_eq!(settings.column_labels, ColumnLabels::Full);
@@ -773,14 +773,14 @@ mod tests {
         let loaded = load_with(None, &missing_local, &xdg, false).unwrap();
         let settings = loaded.resolve(&Overrides::default()).unwrap();
         assert!(!settings.refresh_enabled);
-        assert_eq!(settings.refresh_secs, 45);
+        assert_eq!(settings.refresh_secs.get(), 45);
 
         // Project-local qprof.toml takes precedence over XDG config.
         let local = dir.write("qprof.toml", "[refresh]\nenabled = false\nseconds = 20\n");
         let loaded = load_with(None, &local, &xdg, false).unwrap();
         let settings = loaded.resolve(&Overrides::default()).unwrap();
         assert!(!settings.refresh_enabled);
-        assert_eq!(settings.refresh_secs, 20);
+        assert_eq!(settings.refresh_secs.get(), 20);
     }
 
     #[test]
@@ -860,7 +860,7 @@ mod tests {
             })
             .unwrap();
         assert!(!settings.refresh_enabled);
-        assert_eq!(settings.refresh_secs, 20);
+        assert_eq!(settings.refresh_secs.get(), 20);
 
         let settings = loaded
             .resolve(&Overrides {
@@ -870,7 +870,7 @@ mod tests {
             })
             .unwrap();
         assert!(settings.refresh_enabled);
-        assert_eq!(settings.refresh_secs, 5);
+        assert_eq!(settings.refresh_secs.get(), 5);
         assert_eq!(settings.max_rows, 1);
 
         assert!(
@@ -914,7 +914,7 @@ mod write_tests {
         let store_path = dir.path().join("views.sqlite3");
         let values = Settings {
             refresh_enabled: false,
-            refresh_secs: 7,
+            refresh_secs: NonZeroU64::new(7).unwrap(),
             sort: SortSpec {
                 column: SortColumn::MeanTime,
                 desc: false,
@@ -938,7 +938,7 @@ mod write_tests {
         let loaded = load(Some(&saved)).unwrap();
         let settings = loaded.resolve(&Overrides::default()).unwrap();
         assert!(!settings.refresh_enabled);
-        assert_eq!(settings.refresh_secs, 7);
+        assert_eq!(settings.refresh_secs.get(), 7);
         assert_eq!(settings.sort.column, SortColumn::MeanTime);
         assert!(!settings.sort.desc);
         assert_eq!(settings.column_labels, ColumnLabels::Compact);
@@ -972,7 +972,7 @@ mod write_tests {
         let loaded = load(Some(&config_path)).unwrap();
         let settings = loaded.resolve(&Overrides::default()).unwrap();
         assert!(settings.refresh_enabled);
-        assert_eq!(settings.refresh_secs, 10);
+        assert_eq!(settings.refresh_secs.get(), 10);
         assert_eq!(settings.sort.column, SortColumn::TotalTime);
         assert!(settings.sort.desc);
         assert_eq!(settings.store_path, xdg_store_path());
@@ -1014,7 +1014,7 @@ mod write_tests {
         let store_path = other_dir.path().join("views.sqlite3");
         let values = Settings {
             refresh_enabled: true,
-            refresh_secs: 10,
+            refresh_secs: NonZeroU64::new(10).unwrap(),
             sort: SortSpec::default(),
             column_labels: ColumnLabels::default(),
             sticky_columns: Vec::new(),
@@ -1059,7 +1059,7 @@ mod write_tests {
         let config_path = dir.path().join("qprof.toml");
         let values = Settings {
             refresh_enabled: true,
-            refresh_secs: 10,
+            refresh_secs: NonZeroU64::new(10).unwrap(),
             sort: SortSpec::default(),
             column_labels: ColumnLabels::default(),
             sticky_columns: Vec::new(),

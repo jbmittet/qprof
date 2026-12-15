@@ -16,9 +16,14 @@ use qprof_db::demo::DemoSource;
 use qprof_db::worker::DbHandle;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+fn nz(n: u64) -> NonZeroU64 {
+    NonZeroU64::new(n).unwrap()
+}
 
 fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
@@ -989,7 +994,7 @@ fn startup_settings_apply_tab_sort_and_refresh() {
                 desc: false,
             },
             auto_refresh: true,
-            refresh_secs: 7,
+            refresh_secs: nz(7),
             ..Default::default()
         },
     );
@@ -998,7 +1003,7 @@ fn startup_settings_apply_tab_sort_and_refresh() {
     assert_eq!(fx.app.queries.sort.column, SortColumn::MeanTime);
     assert!(!fx.app.queries.sort.desc);
     assert!(fx.app.refresh.enabled);
-    assert_eq!(fx.app.refresh.interval_secs, 7);
+    assert_eq!(fx.app.refresh.interval_secs.get(), 7);
 }
 
 #[test]
@@ -1012,7 +1017,7 @@ fn tui_can_save_and_reset_settings() {
                 desc: false,
             },
             auto_refresh: false,
-            refresh_secs: 5,
+            refresh_secs: nz(5),
             max_rows: 123,
             explain_query_position: crate::config::ExplainQueryPosition::First,
             ..Default::default()
@@ -1026,7 +1031,7 @@ fn tui_can_save_and_reset_settings() {
         .resolve(&config::Overrides::default())
         .unwrap();
     assert!(!saved.refresh_enabled);
-    assert_eq!(saved.refresh_secs, 5);
+    assert_eq!(saved.refresh_secs.get(), 5);
     assert_eq!(saved.sort.column, SortColumn::MeanTime);
     assert!(!saved.sort.desc);
     assert_eq!(saved.max_rows, 123);
@@ -1053,7 +1058,7 @@ fn tui_can_save_and_reset_settings() {
         .resolve(&config::Overrides::default())
         .unwrap();
     assert!(defaults.refresh_enabled);
-    assert_eq!(defaults.refresh_secs, 10);
+    assert_eq!(defaults.refresh_secs.get(), 10);
     assert_eq!(defaults.max_rows, 5000);
     assert_eq!(defaults.sort.column, SortColumn::TotalTime);
     assert_eq!(defaults.startup_tab, Tab::Queries);
@@ -1070,7 +1075,7 @@ fn saving_after_several_changes_keeps_all_of_them() {
         SourceProfile::DEMO,
         StartupSettings {
             auto_refresh: false,
-            refresh_secs: 5,
+            refresh_secs: nz(5),
             ..Default::default()
         },
     );
@@ -1091,7 +1096,7 @@ fn saving_after_several_changes_keeps_all_of_them() {
         .resolve(&config::Overrides::default())
         .unwrap();
     assert!(saved.refresh_enabled, "auto-refresh change was not saved");
-    assert_eq!(saved.refresh_secs, 5);
+    assert_eq!(saved.refresh_secs.get(), 5);
     assert_eq!(
         saved.sort.column,
         SortColumn::MeanTime,
@@ -1105,7 +1110,7 @@ fn sort_popup_keeps_global_settings_shortcuts() {
         SourceProfile::DEMO,
         StartupSettings {
             auto_refresh: false,
-            refresh_secs: 5,
+            refresh_secs: nz(5),
             ..Default::default()
         },
     );
@@ -1137,7 +1142,7 @@ fn settings_shortcuts_work_in_read_only_popups() {
         SourceProfile::DEMO,
         StartupSettings {
             auto_refresh: false,
-            refresh_secs: 5,
+            refresh_secs: nz(5),
             ..Default::default()
         },
     );
@@ -1154,7 +1159,7 @@ fn settings_shortcuts_work_in_read_only_popups() {
         .resolve(&config::Overrides::default())
         .unwrap();
     assert!(saved.refresh_enabled);
-    assert_eq!(saved.refresh_secs, 5);
+    assert_eq!(saved.refresh_secs.get(), 5);
 }
 
 #[test]
@@ -1163,7 +1168,7 @@ fn refresh_interval_can_be_changed_and_saved() {
         SourceProfile::DEMO,
         StartupSettings {
             auto_refresh: true,
-            refresh_secs: 10,
+            refresh_secs: nz(10),
             ..Default::default()
         },
     );
@@ -1184,7 +1189,7 @@ fn refresh_interval_can_be_changed_and_saved() {
     type_text(&mut fx.app, "4");
     fx.app.handle_key(key(KeyCode::Enter));
     assert!(fx.app.modal.active.is_none());
-    assert_eq!(fx.app.refresh.interval_secs, 4);
+    assert_eq!(fx.app.refresh.interval_secs.get(), 4);
     assert!(fx.app.banner.text.contains("every 4s"));
 
     fx.app.handle_key(key(KeyCode::Char('W')));
@@ -1192,7 +1197,7 @@ fn refresh_interval_can_be_changed_and_saved() {
         .unwrap()
         .resolve(&config::Overrides::default())
         .unwrap();
-    assert_eq!(saved.refresh_secs, 4);
+    assert_eq!(saved.refresh_secs.get(), 4);
     assert!(saved.refresh_enabled);
 }
 
@@ -1202,7 +1207,7 @@ fn refresh_interval_rejects_zero_and_empty_values() {
         SourceProfile::DEMO,
         StartupSettings {
             auto_refresh: false,
-            refresh_secs: 9,
+            refresh_secs: nz(9),
             ..Default::default()
         },
     );
@@ -1212,7 +1217,7 @@ fn refresh_interval_rejects_zero_and_empty_values() {
     type_text(&mut fx.app, "0");
     fx.app.handle_key(key(KeyCode::Enter));
 
-    assert_eq!(fx.app.refresh.interval_secs, 9);
+    assert_eq!(fx.app.refresh.interval_secs.get(), 9);
     match &fx.app.modal.active {
         Some(Popup::RefreshInterval {
             error: Some(error), ..
@@ -1224,7 +1229,7 @@ fn refresh_interval_rejects_zero_and_empty_values() {
 
     fx.app.handle_key(key(KeyCode::Backspace));
     fx.app.handle_key(key(KeyCode::Enter));
-    assert_eq!(fx.app.refresh.interval_secs, 9);
+    assert_eq!(fx.app.refresh.interval_secs.get(), 9);
     match &fx.app.modal.active {
         Some(Popup::RefreshInterval {
             error: Some(error), ..
@@ -1234,7 +1239,7 @@ fn refresh_interval_rejects_zero_and_empty_values() {
 
     fx.app.handle_key(key(KeyCode::Esc));
     assert!(fx.app.modal.active.is_none());
-    assert_eq!(fx.app.refresh.interval_secs, 9);
+    assert_eq!(fx.app.refresh.interval_secs.get(), 9);
 }
 
 #[test]
@@ -1243,7 +1248,7 @@ fn refresh_interval_w_applies_and_saves() {
         SourceProfile::DEMO,
         StartupSettings {
             auto_refresh: true,
-            refresh_secs: 10,
+            refresh_secs: nz(10),
             ..Default::default()
         },
     );
@@ -1254,12 +1259,12 @@ fn refresh_interval_w_applies_and_saves() {
     fx.app.handle_key(key(KeyCode::Char('W')));
 
     assert!(fx.app.modal.active.is_none());
-    assert_eq!(fx.app.refresh.interval_secs, 7);
+    assert_eq!(fx.app.refresh.interval_secs.get(), 7);
     let saved = config::load(Some(&fx.config_path))
         .unwrap()
         .resolve(&config::Overrides::default())
         .unwrap();
-    assert_eq!(saved.refresh_secs, 7);
+    assert_eq!(saved.refresh_secs.get(), 7);
 }
 
 #[test]
@@ -1268,7 +1273,7 @@ fn refresh_interval_does_not_enable_auto_refresh() {
         SourceProfile::DEMO,
         StartupSettings {
             auto_refresh: false,
-            refresh_secs: 5,
+            refresh_secs: nz(5),
             ..Default::default()
         },
     );
@@ -1279,7 +1284,7 @@ fn refresh_interval_does_not_enable_auto_refresh() {
     fx.app.handle_key(key(KeyCode::Enter));
 
     assert!(!fx.app.refresh.enabled);
-    assert_eq!(fx.app.refresh.interval_secs, 3);
+    assert_eq!(fx.app.refresh.interval_secs.get(), 3);
     assert!(fx.app.banner.text.contains("press A"));
 }
 
@@ -1325,24 +1330,22 @@ fn footer_global_shortcuts_are_the_same_on_every_tab() {
 }
 
 #[test]
-fn zero_interval_cannot_cause_a_busy_refresh_loop() {
+fn minimum_nonzero_interval_toggles_cleanly_without_busy_loop() {
     let mut fx = fixture_startup(
         SourceProfile::DEMO,
         StartupSettings {
-            auto_refresh: true,
-            refresh_secs: 0,
+            auto_refresh: false,
+            refresh_secs: nz(1),
             ..Default::default()
         },
     );
     assert!(!fx.app.refresh.enabled);
-    assert_eq!(fx.app.refresh.interval_secs, 1);
+    assert_eq!(fx.app.refresh.interval_secs.get(), 1);
     assert!(!fx.app.tick());
 
-    fx.app.refresh.interval_secs = 0;
-    fx.app.refresh.enabled = false;
     fx.app.handle_key(key(KeyCode::Char('A')));
-    assert!(!fx.app.refresh.enabled);
-    assert!(fx.app.banner.text.contains("unavailable"));
+    assert!(fx.app.refresh.enabled);
+    assert!(fx.app.banner.text.contains("every 1s"));
 }
 
 #[test]
@@ -2801,7 +2804,7 @@ fn fake_clock_drives_tick_and_rate_window_without_sleeping() {
         SourceProfile::DEMO,
         StartupSettings {
             auto_refresh: true,
-            refresh_secs: 5,
+            refresh_secs: nz(5),
             ..Default::default()
         },
         ports,

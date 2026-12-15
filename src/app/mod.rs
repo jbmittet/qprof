@@ -12,6 +12,7 @@ use qprof_core::model::{
 use qprof_core::rates;
 use qprof_db::worker::{DbHandle, DbPayload, DbRequest, DbResponse, RequestId};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -42,7 +43,7 @@ pub struct StartupSettings {
     /// Display-order weights; higher moves a column further left.
     pub column_weights: ColumnWeights,
     pub auto_refresh: bool,
-    pub refresh_secs: u64,
+    pub refresh_secs: NonZeroU64,
     pub max_rows: usize,
     /// Where the colored query appears in the EXPLAIN popup.
     pub explain_query_position: ExplainQueryPosition,
@@ -64,7 +65,7 @@ impl Default for StartupSettings {
             hidden_columns: Vec::new(),
             column_weights: ColumnWeights::new(),
             auto_refresh: true,
-            refresh_secs: crate::config::DEFAULT_REFRESH_SECS,
+            refresh_secs: NonZeroU64::new(crate::config::DEFAULT_REFRESH_SECS).unwrap(),
             max_rows: qprof_db::DEFAULT_MAX_ROWS,
             explain_query_position: ExplainQueryPosition::After,
             history: HistorySettings::default(),
@@ -434,7 +435,7 @@ impl ModalState {
 /// Auto-refresh schedule, last completion timestamp, and staleness tracking.
 pub struct RefreshSchedule {
     pub enabled: bool,
-    pub interval_secs: u64,
+    pub interval_secs: NonZeroU64,
     pub last_fetch: Instant,
     pub last_completed: Option<DateTime<Local>>,
     /// Set when a `Queries` or `Sessions` refresh fails, and cleared only once
@@ -443,10 +444,10 @@ pub struct RefreshSchedule {
 }
 
 impl RefreshSchedule {
-    fn new(enabled: bool, interval_secs: u64, now: Instant) -> Self {
+    fn new(enabled: bool, interval_secs: NonZeroU64, now: Instant) -> Self {
         Self {
-            enabled: enabled && interval_secs > 0,
-            interval_secs: interval_secs.max(1),
+            enabled,
+            interval_secs,
             last_fetch: now,
             last_completed: None,
             stale_since: None,
@@ -455,9 +456,8 @@ impl RefreshSchedule {
 
     pub(super) fn is_due(&self, now: Instant) -> bool {
         self.enabled
-            && self.interval_secs > 0
             && now.saturating_duration_since(self.last_fetch)
-                >= Duration::from_secs(self.interval_secs)
+                >= Duration::from_secs(self.interval_secs.get())
     }
 
     pub(super) fn mark_succeeded(&mut self, local_now: DateTime<Local>) {
