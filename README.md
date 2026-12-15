@@ -1070,7 +1070,7 @@ crates/db/        qprof_db: query-performance sources
   plan_common.rs  shared EXPLAIN cost roll-up / JSON helpers
   mysql/          performance_schema provider (mod, conn, plan/{mod,json})
   postgres/       pg_stat_statements provider (mod, tls, plan)
-  demo.rs         synthetic dataset + seeded demo history for --demo and tests
+  demo/           synthetic dataset, schemas, EXPLAIN generator, and seeded history for --demo and tests
 src/              qprof binary (TUI)
   main.rs         CLI, settings/config resolution, connection setup, event loop
   app/            application state split by concern (mod, input, columns,
