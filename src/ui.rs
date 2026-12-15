@@ -227,114 +227,105 @@ impl ColumnSpec {
     }
 }
 
-const QUERY_COLUMN: ColumnSpec = ColumnSpec {
-    column: SortColumn::Query,
-    alignment: Alignment::Left,
-    content_width: 20,
-    cell: query_cell,
-};
-
-const TABLE_COLUMNS: &[ColumnSpec] = &[
-    ColumnSpec {
-        column: SortColumn::Calls,
-        alignment: Alignment::Right,
-        content_width: 7,
-        cell: calls_cell,
-    },
-    ColumnSpec {
-        column: SortColumn::TotalTime,
-        alignment: Alignment::Right,
-        content_width: 9,
-        cell: total_time_cell,
-    },
-    ColumnSpec {
-        column: SortColumn::MeanTime,
-        alignment: Alignment::Right,
-        content_width: 8,
-        cell: mean_time_cell,
-    },
-    ColumnSpec {
-        column: SortColumn::RowsExamined,
-        alignment: Alignment::Right,
-        content_width: 9,
-        cell: rows_examined_cell,
-    },
-    ColumnSpec {
-        column: SortColumn::Schema,
-        alignment: Alignment::Left,
-        content_width: 14,
-        cell: schema_cell,
-    },
-    ColumnSpec {
-        column: SortColumn::Tables,
-        alignment: Alignment::Left,
-        content_width: 16,
-        cell: tables_cell,
-    },
-    ColumnSpec {
-        column: SortColumn::CallsPerSec,
-        alignment: Alignment::Right,
-        content_width: 7,
-        cell: calls_per_sec_cell,
-    },
-    ColumnSpec {
-        column: SortColumn::TimePerSec,
-        alignment: Alignment::Right,
-        content_width: 8,
-        cell: time_per_sec_cell,
-    },
-    ColumnSpec {
-        column: SortColumn::RowsReturned,
-        alignment: Alignment::Right,
-        content_width: 8,
-        cell: rows_returned_cell,
-    },
-    ColumnSpec {
-        column: SortColumn::User,
-        alignment: Alignment::Left,
-        content_width: 12,
-        cell: user_cell,
-    },
-    ColumnSpec {
-        column: SortColumn::MaxTime,
-        alignment: Alignment::Right,
-        content_width: 9,
-        cell: max_time_cell,
-    },
-    ColumnSpec {
-        column: SortColumn::NoIndexUsed,
-        alignment: Alignment::Right,
-        content_width: 9,
-        cell: no_index_cell,
-    },
-    ColumnSpec {
-        column: SortColumn::BlocksTouched,
-        alignment: Alignment::Right,
-        content_width: 9,
-        cell: blocks_cell,
-    },
-    ColumnSpec {
-        column: SortColumn::CacheHit,
-        alignment: Alignment::Right,
-        content_width: 9,
-        cell: cache_hit_cell,
-    },
-    ColumnSpec {
-        column: SortColumn::LastSeen,
-        alignment: Alignment::Right,
-        content_width: 12,
-        cell: last_seen_cell,
-    },
-];
-
-fn spec_for(column: SortColumn) -> &'static ColumnSpec {
-    if column == SortColumn::Query {
-        return &QUERY_COLUMN;
+const fn spec_for(column: SortColumn) -> ColumnSpec {
+    match column {
+        SortColumn::Query => ColumnSpec {
+            column: SortColumn::Query,
+            alignment: Alignment::Left,
+            content_width: 20,
+            cell: query_cell,
+        },
+        SortColumn::Calls => ColumnSpec {
+            column: SortColumn::Calls,
+            alignment: Alignment::Right,
+            content_width: 7,
+            cell: calls_cell,
+        },
+        SortColumn::TotalTime => ColumnSpec {
+            column: SortColumn::TotalTime,
+            alignment: Alignment::Right,
+            content_width: 9,
+            cell: total_time_cell,
+        },
+        SortColumn::MeanTime => ColumnSpec {
+            column: SortColumn::MeanTime,
+            alignment: Alignment::Right,
+            content_width: 8,
+            cell: mean_time_cell,
+        },
+        SortColumn::RowsExamined => ColumnSpec {
+            column: SortColumn::RowsExamined,
+            alignment: Alignment::Right,
+            content_width: 9,
+            cell: rows_examined_cell,
+        },
+        SortColumn::Schema => ColumnSpec {
+            column: SortColumn::Schema,
+            alignment: Alignment::Left,
+            content_width: 14,
+            cell: schema_cell,
+        },
+        SortColumn::Tables => ColumnSpec {
+            column: SortColumn::Tables,
+            alignment: Alignment::Left,
+            content_width: 16,
+            cell: tables_cell,
+        },
+        SortColumn::CallsPerSec => ColumnSpec {
+            column: SortColumn::CallsPerSec,
+            alignment: Alignment::Right,
+            content_width: 7,
+            cell: calls_per_sec_cell,
+        },
+        SortColumn::TimePerSec => ColumnSpec {
+            column: SortColumn::TimePerSec,
+            alignment: Alignment::Right,
+            content_width: 8,
+            cell: time_per_sec_cell,
+        },
+        SortColumn::RowsReturned => ColumnSpec {
+            column: SortColumn::RowsReturned,
+            alignment: Alignment::Right,
+            content_width: 8,
+            cell: rows_returned_cell,
+        },
+        SortColumn::User => ColumnSpec {
+            column: SortColumn::User,
+            alignment: Alignment::Left,
+            content_width: 12,
+            cell: user_cell,
+        },
+        SortColumn::MaxTime => ColumnSpec {
+            column: SortColumn::MaxTime,
+            alignment: Alignment::Right,
+            content_width: 9,
+            cell: max_time_cell,
+        },
+        SortColumn::NoIndexUsed => ColumnSpec {
+            column: SortColumn::NoIndexUsed,
+            alignment: Alignment::Right,
+            content_width: 9,
+            cell: no_index_cell,
+        },
+        SortColumn::BlocksTouched => ColumnSpec {
+            column: SortColumn::BlocksTouched,
+            alignment: Alignment::Right,
+            content_width: 9,
+            cell: blocks_cell,
+        },
+        SortColumn::CacheHit => ColumnSpec {
+            column: SortColumn::CacheHit,
+            alignment: Alignment::Right,
+            content_width: 9,
+            cell: cache_hit_cell,
+        },
+        SortColumn::LastSeen => ColumnSpec {
+            column: SortColumn::LastSeen,
+            alignment: Alignment::Right,
+            content_width: 12,
+            cell: last_seen_cell,
+        },
     }
-    TABLE_COLUMNS
-        .iter()
-        .find(|spec| spec.column == column)
-        .expect("every non-Query sort column has a column spec")
 }
 
 /// Rendered width of `column` under the selected label style. Only the active
@@ -971,10 +962,7 @@ fn footer_hints(app: &App, cols_overflow: bool) -> (&'static str, &'static str) 
             "",
         ),
         Some(Popup::SaveView { .. }) => ("Type a view name · Enter save · Esc cancel", ""),
-        Some(Popup::ConfirmOverwrite { .. }) => ("y/Enter overwrite · n/Esc cancel", ""),
-        Some(Popup::ConfirmDelete { .. }) => ("y/Enter delete · n/Esc cancel", ""),
-        Some(Popup::ConfirmDeleteHistory { .. }) => ("y/Enter delete history · n/Esc cancel", ""),
-        Some(Popup::ConfirmResetSettings { .. }) => ("y/Enter reset settings · n/Esc cancel", ""),
+        Some(Popup::Confirm(action)) => (action.footer_hint(), ""),
         Some(Popup::RefreshInterval { .. }) => (
             "Interval: type seconds · Enter apply · W apply & save · Esc cancel",
             "",
@@ -1127,15 +1115,14 @@ fn draw_popup(f: &mut Frame, app: &App, popup: &Popup) -> Option<u16> {
                     Style::default().fg(MUTED),
                 )),
             ];
-            render_popup_paragraph(
+            return Some(render_scrollable_popup(
                 f,
                 area,
                 " Help ",
-                Paragraph::new(items)
-                    .wrap(Wrap { trim: false })
-                    .scroll((*scroll, 0)),
-                "↑↓/PgUp/PgDn scroll · Esc / ? close",
-            );
+                Paragraph::new(items).wrap(Wrap { trim: false }),
+                *scroll,
+                |percent| format!(" {percent}↑↓/PgUp/PgDn scroll · Esc / ? close "),
+            ));
         }
         Popup::Sort {
             selected,
@@ -1287,61 +1274,49 @@ fn draw_popup(f: &mut Frame, app: &App, popup: &Popup) -> Option<u16> {
                 "Enter save · Esc cancel",
             );
         }
-        Popup::ConfirmOverwrite { name } => {
-            let area = centered(f.area(), 64, 7);
-            let text = vec![
-                Line::from(format!("A view named \"{name}\" already exists.")),
-                Line::from("Overwrite it with the current filters and ordering?"),
-            ];
+        Popup::Confirm(action) => {
+            let (width, height, text) = match action {
+                crate::app::ConfirmAction::OverwriteView { name } => (
+                    64,
+                    7,
+                    vec![
+                        Line::from(format!("A view named \"{name}\" already exists.")),
+                        Line::from("Overwrite it with the current filters and ordering?"),
+                    ],
+                ),
+                crate::app::ConfirmAction::DeleteView { name, .. } => (
+                    64,
+                    7,
+                    vec![Line::from(format!("Delete the saved view \"{name}\"?"))],
+                ),
+                crate::app::ConfirmAction::DeleteHistory { preview, .. } => (
+                    70,
+                    7,
+                    vec![Line::from(format!(
+                        "Delete all recorded history and plans for \"{preview}\"?"
+                    ))],
+                ),
+                crate::app::ConfirmAction::ResetSettings { path } => (
+                    76,
+                    8,
+                    vec![
+                        Line::from("Overwrite the settings file with the built-in defaults?"),
+                        Line::from(""),
+                        Line::from(Span::styled(
+                            path.display().to_string(),
+                            Style::default().fg(MUTED),
+                        )),
+                        Line::from("Current session values stay active until restart."),
+                    ],
+                ),
+            };
+            let area = centered(f.area(), width, height);
             render_popup_paragraph(
                 f,
                 area,
-                " Overwrite view? ",
+                action.title(),
                 Paragraph::new(text).wrap(Wrap { trim: false }),
-                "y/Enter overwrite · n/Esc cancel",
-            );
-        }
-        Popup::ConfirmDelete { name, .. } => {
-            let area = centered(f.area(), 64, 7);
-            let text = vec![Line::from(format!("Delete the saved view \"{name}\"?"))];
-            render_popup_paragraph(
-                f,
-                area,
-                " Delete view? ",
-                Paragraph::new(text).wrap(Wrap { trim: false }),
-                "y/Enter delete · n/Esc cancel",
-            );
-        }
-        Popup::ConfirmDeleteHistory { preview, .. } => {
-            let area = centered(f.area(), 70, 7);
-            let text = vec![Line::from(format!(
-                "Delete all recorded history and plans for \"{preview}\"?"
-            ))];
-            render_popup_paragraph(
-                f,
-                area,
-                " Delete query history? ",
-                Paragraph::new(text).wrap(Wrap { trim: false }),
-                "y/Enter delete · n/Esc cancel",
-            );
-        }
-        Popup::ConfirmResetSettings { path } => {
-            let area = centered(f.area(), 76, 8);
-            let text = vec![
-                Line::from("Overwrite the settings file with the built-in defaults?"),
-                Line::from(""),
-                Line::from(Span::styled(
-                    path.display().to_string(),
-                    Style::default().fg(MUTED),
-                )),
-                Line::from("Current session values stay active until restart."),
-            ];
-            render_popup_paragraph(
-                f,
-                area,
-                " Reset settings? ",
-                Paragraph::new(text).wrap(Wrap { trim: false }),
-                "y/Enter reset · n/Esc cancel",
+                action.prompt_hint(),
             );
         }
         Popup::RefreshInterval { value, error } => {
@@ -1423,76 +1398,25 @@ fn draw_popup(f: &mut Frame, app: &App, popup: &Popup) -> Option<u16> {
                 (f.area().width * 85 / 100).max(40),
                 (f.area().height * 85 / 100).max(10),
             );
-            let inner = Block::default().borders(Borders::ALL).inner(area);
             let paragraph =
                 Paragraph::new(palette::styled_lines(&doc.lines)).wrap(Wrap { trim: false });
-
-            // Decide whether a scrollbar is needed using the full content
-            // width; when it is, reserve the last column for the bar and
-            // recompute wrapping at the narrower width.
-            let needs_scrollbar =
-                inner.width > 2 && wrapped_height(&paragraph, inner.width) > inner.height as usize;
-            let content_area = if needs_scrollbar {
-                Rect {
-                    width: inner.width - 1,
-                    ..inner
-                }
-            } else {
-                inner
-            };
-            let total_lines = wrapped_height(&paragraph, content_area.width);
-            let max_scroll = total_lines.saturating_sub(inner.height as usize) as u16;
-            let scroll = (*scroll).min(max_scroll);
-
-            let percent = if max_scroll > 0 {
-                let pct = ((scroll as f64 / max_scroll as f64) * 100.0).round() as u32;
-                format!("{pct}% · ")
-            } else {
-                String::new()
-            };
-            let hint = match kind {
-                DetailKind::LivePlan | DetailKind::HistoryPlan => {
-                    format!(" Esc back · {percent}↑↓/PgDn scroll ")
-                }
-                DetailKind::Query(_) => {
-                    format!(" x EXPLAIN · {percent}↑↓/PgDn scroll · Esc close ")
-                }
-                DetailKind::Info => format!(" {percent}↑↓/PgDn scroll · Esc close "),
-            };
-
-            f.render_widget(Clear, area);
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(ACCENT))
-                .title(format!(" {} ", doc.title))
-                .title_bottom(Line::from(Span::styled(hint, Style::default().fg(MUTED))));
-            f.render_widget(block, area);
-            f.render_widget(paragraph.scroll((scroll, 0)), content_area);
-
-            if needs_scrollbar && max_scroll > 0 {
-                let scrollbar_area = Rect {
-                    x: inner.x + inner.width - 1,
-                    y: inner.y,
-                    width: 1,
-                    height: inner.height,
-                };
-                // ratatui positions the thumb against content_length-1. Using
-                // total_lines here leaves the thumb short of the bottom by
-                // roughly viewport/content. Scrollbar content is really the
-                // number of possible top-line positions (max_scroll + 1), so
-                // position==max_scroll maps to the very end of the track.
-                let scrollbar_positions = (max_scroll as usize).saturating_add(1);
-                let mut state = ScrollbarState::new(scrollbar_positions)
-                    .position(scroll as usize)
-                    .viewport_content_length(inner.height as usize);
-                let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                    .thumb_style(Style::default().fg(ACCENT))
-                    .track_style(Style::default().fg(MUTED))
-                    .begin_style(Style::default().fg(MUTED))
-                    .end_style(Style::default().fg(MUTED));
-                f.render_stateful_widget(scrollbar, scrollbar_area, &mut state);
-            }
-            return Some(scroll);
+            let title = format!(" {} ", doc.title);
+            return Some(render_scrollable_popup(
+                f,
+                area,
+                &title,
+                paragraph,
+                *scroll,
+                |percent| match kind {
+                    DetailKind::LivePlan | DetailKind::HistoryPlan => {
+                        format!(" Esc back · {percent}↑↓/PgDn scroll ")
+                    }
+                    DetailKind::Query(_) => {
+                        format!(" x EXPLAIN · {percent}↑↓/PgDn scroll · Esc close ")
+                    }
+                    DetailKind::Info => format!(" {percent}↑↓/PgDn scroll · Esc close "),
+                },
+            ));
         }
         Popup::History(state) => {
             ui_history::draw_history_popup(f, app, state);
@@ -1531,6 +1455,70 @@ fn draw_popup(f: &mut Frame, app: &App, popup: &Popup) -> Option<u16> {
 /// upgrade changes or removes it, only this function needs updating.
 fn wrapped_height(paragraph: &Paragraph, width: u16) -> usize {
     paragraph.line_count(width)
+}
+
+fn render_scrollable_popup(
+    f: &mut Frame,
+    area: Rect,
+    title: &str,
+    paragraph: Paragraph,
+    requested_scroll: u16,
+    make_hint: impl FnOnce(&str) -> String,
+) -> u16 {
+    let inner = Block::default().borders(Borders::ALL).inner(area);
+    // Decide whether a scrollbar is needed using the full content width; when
+    // it is, reserve the last column for the bar and recompute wrapping at the
+    // narrower width.
+    let needs_scrollbar =
+        inner.width > 2 && wrapped_height(&paragraph, inner.width) > inner.height as usize;
+    let content_area = if needs_scrollbar {
+        Rect {
+            width: inner.width - 1,
+            ..inner
+        }
+    } else {
+        inner
+    };
+    let total_lines = wrapped_height(&paragraph, content_area.width);
+    let max_scroll = total_lines.saturating_sub(inner.height as usize) as u16;
+    let scroll = requested_scroll.min(max_scroll);
+
+    let percent = if max_scroll > 0 {
+        let pct = ((scroll as f64 / max_scroll as f64) * 100.0).round() as u32;
+        format!("{pct}% · ")
+    } else {
+        String::new()
+    };
+    let hint = make_hint(&percent);
+
+    f.render_widget(Clear, area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT))
+        .title(title.to_string())
+        .title_bottom(Line::from(Span::styled(hint, Style::default().fg(MUTED))));
+    f.render_widget(block, area);
+    f.render_widget(paragraph.scroll((scroll, 0)), content_area);
+
+    if needs_scrollbar && max_scroll > 0 {
+        let scrollbar_area = Rect {
+            x: inner.x + inner.width - 1,
+            y: inner.y,
+            width: 1,
+            height: inner.height,
+        };
+        let scrollbar_positions = (max_scroll as usize).saturating_add(1);
+        let mut state = ScrollbarState::new(scrollbar_positions)
+            .position(scroll as usize)
+            .viewport_content_length(inner.height as usize);
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .thumb_style(Style::default().fg(ACCENT))
+            .track_style(Style::default().fg(MUTED))
+            .begin_style(Style::default().fg(MUTED))
+            .end_style(Style::default().fg(MUTED));
+        f.render_stateful_widget(scrollbar, scrollbar_area, &mut state);
+    }
+    scroll
 }
 
 fn render_popup_paragraph(
@@ -2569,7 +2557,7 @@ mod tests {
 
         fx.app.handle_key(ctrl('w'));
         match &fx.app.popup {
-            Some(Popup::ConfirmResetSettings { .. }) => {}
+            Some(Popup::Confirm(crate::app::ConfirmAction::ResetSettings { .. })) => {}
             _ => panic!("expected reset-settings confirmation"),
         }
         let screen = render(&mut fx, 140, 40);
@@ -2992,14 +2980,7 @@ mod tests {
 
     #[test]
     fn column_specs_match_model_order() {
-        assert_eq!(
-            TABLE_COLUMNS
-                .iter()
-                .map(|spec| spec.column)
-                .collect::<Vec<_>>(),
-            COLUMN_ORDER.to_vec()
-        );
-        assert_eq!(QUERY_COLUMN.column, SortColumn::Query);
+        assert_eq!(spec_for(SortColumn::Query).column, SortColumn::Query);
         for column in COLUMN_ORDER {
             assert_eq!(spec_for(*column).column, *column);
         }
@@ -4278,5 +4259,31 @@ mod tests {
         assert!(fx.app.queries_truncated);
         let screen = render(&mut fx, 140, 40);
         assert!(screen.contains("capped at 500 (--max-rows)"), "{screen}");
+    }
+
+    #[test]
+    fn help_popup_clamps_scroll_and_save_view_supports_ctrl_u() {
+        let mut fx = fixture();
+        fx.app.handle_key(key(KeyCode::Char('?')));
+        for _ in 0..40 {
+            fx.app.handle_key(key(KeyCode::PageDown));
+        }
+        let _ = render(&mut fx, 100, 24);
+        let clamped = match fx.app.popup {
+            Some(Popup::Help { scroll }) => scroll,
+            _ => panic!("expected help popup"),
+        };
+        assert!(clamped < 40 * 15, "help scroll should clamp to content");
+        fx.app.handle_key(key(KeyCode::Esc));
+
+        fx.app.handle_key(ctrl('s'));
+        for ch in "temp_name".chars() {
+            fx.app.handle_key(key(KeyCode::Char(ch)));
+        }
+        fx.app.handle_key(ctrl('u'));
+        match &fx.app.popup {
+            Some(Popup::SaveView { name }) => assert!(name.is_empty()),
+            other => panic!("expected empty SaveView popup, got {other:?}"),
+        }
     }
 }

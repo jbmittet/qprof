@@ -101,6 +101,82 @@ pub enum DetailKind {
 }
 
 #[derive(Debug, Clone)]
+pub enum ConfirmAction {
+    OverwriteView { name: String },
+    DeleteView { id: i64, name: String },
+    DeleteHistory { query_id: i64, preview: String },
+    ResetSettings { path: PathBuf },
+}
+
+impl ConfirmAction {
+    pub fn title(&self) -> &'static str {
+        match self {
+            ConfirmAction::OverwriteView { .. } => " Overwrite view? ",
+            ConfirmAction::DeleteView { .. } => " Delete view? ",
+            ConfirmAction::DeleteHistory { .. } => " Delete query history? ",
+            ConfirmAction::ResetSettings { .. } => " Reset settings? ",
+        }
+    }
+
+    pub fn footer_hint(&self) -> &'static str {
+        match self {
+            ConfirmAction::OverwriteView { .. } => "y/Enter overwrite · n/Esc cancel",
+            ConfirmAction::DeleteView { .. } => "y/Enter delete · n/Esc cancel",
+            ConfirmAction::DeleteHistory { .. } => "y/Enter delete history · n/Esc cancel",
+            ConfirmAction::ResetSettings { .. } => "y/Enter reset settings · n/Esc cancel",
+        }
+    }
+
+    pub fn prompt_hint(&self) -> &'static str {
+        match self {
+            ConfirmAction::OverwriteView { .. } => "y/Enter overwrite · n/Esc cancel",
+            ConfirmAction::DeleteView { .. } | ConfirmAction::DeleteHistory { .. } => {
+                "y/Enter delete · n/Esc cancel"
+            }
+            ConfirmAction::ResetSettings { .. } => "y/Enter reset · n/Esc cancel",
+        }
+    }
+
+    pub fn cancel_status(&self) -> &'static str {
+        match self {
+            ConfirmAction::OverwriteView { .. } => "Save cancelled",
+            ConfirmAction::DeleteView { .. } | ConfirmAction::DeleteHistory { .. } => {
+                "Delete cancelled"
+            }
+            ConfirmAction::ResetSettings { .. } => "Settings reset cancelled",
+        }
+    }
+}
+
+/// Shared single-line text editing for modal prompts: Backspace, Ctrl+U clear,
+/// and character insertion (optionally restricted to ASCII digits).
+pub(super) fn apply_text_edit(
+    buf: &mut String,
+    key: crossterm::event::KeyEvent,
+    digits_only: bool,
+) -> bool {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    match key.code {
+        KeyCode::Backspace => {
+            buf.pop();
+            true
+        }
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            buf.clear();
+            true
+        }
+        KeyCode::Char(c)
+            if !key.modifiers.contains(KeyModifiers::CONTROL)
+                && (!digits_only || c.is_ascii_digit()) =>
+        {
+            buf.push(c);
+            true
+        }
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum Popup {
     Help {
         scroll: u16,
@@ -120,20 +196,7 @@ pub enum Popup {
     SaveView {
         name: String,
     },
-    ConfirmOverwrite {
-        name: String,
-    },
-    ConfirmDelete {
-        id: i64,
-        name: String,
-    },
-    ConfirmDeleteHistory {
-        query_id: i64,
-        preview: String,
-    },
-    ConfirmResetSettings {
-        path: PathBuf,
-    },
+    Confirm(ConfirmAction),
     /// Number of seconds between automatic refreshes. `error` is shown in the
     /// popup and keeps it open when the input cannot be applied.
     RefreshInterval {
@@ -537,7 +600,7 @@ impl App {
         if let Some(offset) = clamped.q_col_offset {
             self.columns.offset = offset;
         }
-        if let (Some(value), Some(Popup::Detail { scroll, .. })) =
+        if let (Some(value), Some(Popup::Detail { scroll, .. } | Popup::Help { scroll })) =
             (clamped.detail_scroll, self.popup.as_mut())
         {
             *scroll = value;

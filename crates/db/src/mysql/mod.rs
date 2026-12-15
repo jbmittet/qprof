@@ -436,40 +436,51 @@ impl MySqlSource {
         Ok((report, MySqlExplainFormat::Traditional))
     }
 
-    fn explain_query_inner(&mut self, row: &QueryRow) -> Result<PlanReport> {
-        let (sql, params, plan_source) = prepare_mysql_explain_sql(row, false)?;
-
+    /// Temporarily switch to `schema` (if provided) for an EXPLAIN call,
+    /// always restoring the session's initial database afterwards.
+    fn with_explain_schema<T>(
+        &mut self,
+        schema: Option<&str>,
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
         let mut switched = false;
-        if let Some(schema) = row.schema.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(schema) = schema.filter(|s| !s.is_empty()) {
             self.conn
                 .select_db(schema)
                 .with_context(|| format!("selecting schema {schema:?} for EXPLAIN"))?;
             switched = true;
         }
-        let result = self.explain_any_format(&sql);
-        // When TREE succeeded, also fetch the lightweight JSON signature so
-        // plan hashes match background history checks 100% consistently.
-        // Surface transport errors instead of swallowing them so reconnect-retry
-        // runs and the connection is never left out of sync.
-        let json_sig_result: Result<Option<qprof_core::history::PlanSignature>> = match &result {
-            Ok((report, _)) if report.signature.is_none() => match self
-                .conn
-                .query::<Row, _>(format!("EXPLAIN FORMAT=JSON {sql}"))
-            {
-                Ok(rows) => Ok(mysql_json_plan_signature(&mysql_rows_text(rows)).ok()),
-                Err(err) if is_mysql_driver_transport_error(&err) => {
-                    Err(err).context("fetching EXPLAIN FORMAT=JSON signature")
-                }
-                Err(_) => Ok(None),
-            },
-            _ => Ok(None),
-        };
+        let result = f(self);
         self.restore_initial_db(switched);
-        let (mut report, format) = result?;
-        let json_sig = json_sig_result?;
-        if report.signature.is_none() {
-            report.signature = json_sig;
-        }
+        result
+    }
+
+    fn explain_query_inner(&mut self, row: &QueryRow) -> Result<PlanReport> {
+        let (sql, params, plan_source) = prepare_mysql_explain_sql(row, false)?;
+
+        let (mut report, format) = self.with_explain_schema(row.schema.as_deref(), |this| {
+            let (mut report, format) = this.explain_any_format(&sql)?;
+            // When TREE succeeded, also fetch the lightweight JSON signature so
+            // plan hashes match background history checks 100% consistently.
+            // Surface transport errors instead of swallowing them so reconnect-retry
+            // runs and the connection is never left out of sync.
+            if report.signature.is_none() {
+                match this
+                    .conn
+                    .query::<Row, _>(format!("EXPLAIN FORMAT=JSON {sql}"))
+                {
+                    Ok(rows) => {
+                        report.signature =
+                            mysql_json_plan_signature(&mysql_rows_text(rows)).ok();
+                    }
+                    Err(err) if is_mysql_driver_transport_error(&err) => {
+                        return Err(err).context("fetching EXPLAIN FORMAT=JSON signature");
+                    }
+                    Err(_) => {}
+                }
+            }
+            Ok((report, format))
+        })?;
         report.plan_source = plan_source;
         report.note = Some(mysql_note(
             format,
@@ -482,20 +493,12 @@ impl MySqlSource {
 
     fn explain_for_history_inner(&mut self, row: &QueryRow) -> Result<PlanReport> {
         let (sql, params, plan_source) = prepare_mysql_explain_sql(row, true)?;
-        let mut switched = false;
-        if let Some(schema) = row.schema.as_deref().filter(|s| !s.is_empty()) {
-            self.conn
-                .select_db(schema)
-                .with_context(|| format!("selecting schema {schema:?} for EXPLAIN"))?;
-            switched = true;
-        }
-        let result = self
-            .conn
-            .query::<Row, _>(format!("EXPLAIN FORMAT=JSON {sql}"))
-            .context("running EXPLAIN FORMAT=JSON for plan tracking")
-            .and_then(|rows| mysql_json_plan_report(&mysql_rows_text(rows)));
-        self.restore_initial_db(switched);
-        let mut report = result?;
+        let mut report = self.with_explain_schema(row.schema.as_deref(), |this| {
+            this.conn
+                .query::<Row, _>(format!("EXPLAIN FORMAT=JSON {sql}"))
+                .context("running EXPLAIN FORMAT=JSON for plan tracking")
+                .and_then(|rows| mysql_json_plan_report(&mysql_rows_text(rows)))
+        })?;
         report.plan_source = plan_source;
         report.note = Some(mysql_note(
             MySqlExplainFormat::Json,

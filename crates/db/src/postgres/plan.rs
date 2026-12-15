@@ -1,18 +1,18 @@
 //! PostgreSQL EXPLAIN parsing: FORMAT=JSON with a FORMAT=TEXT fallback.
 
 use crate::plan_common::{
-    MAX_PLAN_LINES, cap_plan_lines, estimated_rows, finalize_plan_nodes, json_detail, json_f64,
-    json_str, json_u64, sum_root_costs,
+    cap_plan_lines, estimated_rows, finalize_plan_nodes, json_detail, json_f64, json_str, json_u64,
+    plan_cost_basis, push_plan_warning, sum_root_costs,
 };
 use anyhow::{Result, bail};
 use qprof_core::fmt::fmt_int;
 use qprof_core::history::{PlanSignature, PlanStep};
-use qprof_core::model::{PlanCostBasis, PlanCostSource, PlanNode, PlanNodeKind, PlanReport};
+use qprof_core::model::{PlanCostSource, PlanNode, PlanNodeKind, PlanReport};
 use qprof_core::sql::line_has_function;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
-pub fn postgres_plan_report(lines: &[String], _approximate: bool) -> PlanReport {
+pub fn postgres_plan_report(lines: &[String]) -> PlanReport {
     let mut flat = Vec::new();
     for line in lines {
         for part in line.split('\n') {
@@ -35,10 +35,7 @@ pub fn postgres_plan_report(lines: &[String], _approximate: bool) -> PlanReport 
                     .unwrap_or("")
                     .trim();
                 if !rel.is_empty() {
-                    let msg = format!("Sequential scan on {rel}.");
-                    if seen.insert(msg.clone()) {
-                        warnings.push(msg);
-                    }
+                    push_plan_warning(&mut warnings, &mut seen, format!("Sequential scan on {rel}."));
                 }
             }
         }
@@ -46,10 +43,11 @@ pub fn postgres_plan_report(lines: &[String], _approximate: bool) -> PlanReport 
             || lower.contains("disk usage:")
             || lower.contains("batches:")
         {
-            let msg = "Sort/hash operation is spilling to disk.".to_string();
-            if seen.insert(msg.clone()) {
-                warnings.push(msg);
-            }
+            push_plan_warning(
+                &mut warnings,
+                &mut seen,
+                "Sort/hash operation is spilling to disk.".to_string(),
+            );
         }
         if !sort_seen && lower.trim_start().starts_with("->  sort") {
             sort_seen = true;
@@ -58,10 +56,11 @@ pub fn postgres_plan_report(lines: &[String], _approximate: bool) -> PlanReport 
             );
         }
         if lower.contains("filter:") && line_has_function(line) {
-            let msg = "A Filter contains a function call; it may not use an index.".to_string();
-            if seen.insert(msg.clone()) {
-                warnings.push(msg);
-            }
+            push_plan_warning(
+                &mut warnings,
+                &mut seen,
+                "A Filter contains a function call; it may not use an index.".to_string(),
+            );
         }
         if !high_rows_seen
             && let Some(rows) = estimated_rows(line)
@@ -75,11 +74,7 @@ pub fn postgres_plan_report(lines: &[String], _approximate: bool) -> PlanReport 
         }
     }
 
-    if flat.len() > MAX_PLAN_LINES {
-        let extra = flat.len() - MAX_PLAN_LINES;
-        flat.truncate(MAX_PLAN_LINES);
-        flat.push(format!("… {extra} plan line(s) omitted"));
-    }
+    cap_plan_lines(&mut flat, &mut []);
     PlanReport {
         lines: flat,
         warnings,
@@ -115,7 +110,7 @@ const PG_DETAIL_KEYS: &[&str] = &[
     "Disk Usage",
 ];
 
-pub fn postgres_json_plan_report(value: &Value, approximate: bool) -> Result<PlanReport> {
+pub fn postgres_json_plan_report(value: &Value) -> Result<PlanReport> {
     let plan = match value {
         Value::Array(items) => items.first().and_then(|item| item.get("Plan")),
         _ => value.get("Plan"),
@@ -132,17 +127,9 @@ pub fn postgres_json_plan_report(value: &Value, approximate: bool) -> Result<Pla
     let total = sum_root_costs(&nodes, &children, &roots);
     finalize_plan_nodes(&mut nodes, &children, total);
 
-    let mut warnings = postgres_plan_report(&lines, approximate).warnings;
+    let mut warnings = postgres_plan_report(&lines).warnings;
     warnings.retain(|warning| !warning.is_empty());
-    let cost_basis = (total.is_finite()
-        && total > 0.0
-        && nodes
-            .iter()
-            .any(|node| node.percent.is_some_and(|percent| percent > 0.0)))
-    .then_some(PlanCostBasis {
-        source: PlanCostSource::PostgresJson,
-        total_cost: total,
-    });
+    let cost_basis = plan_cost_basis(PlanCostSource::PostgresJson, total, &nodes);
     cap_plan_lines(&mut lines, &mut nodes);
     let signature = extract_postgres_plan_signature(plan);
 
@@ -157,9 +144,8 @@ pub fn postgres_json_plan_report(value: &Value, approximate: bool) -> Result<Pla
     })
 }
 
-/// Build a cost-free, literal-free structural signature from PostgreSQL
-/// `EXPLAIN (FORMAT JSON)` output.
-pub fn postgres_json_plan_signature(value: &Value) -> Result<PlanSignature> {
+#[cfg(test)]
+fn postgres_json_plan_signature(value: &Value) -> Result<PlanSignature> {
     let plan = match value {
         Value::Array(items) => items.first().and_then(|item| item.get("Plan")),
         _ => value.get("Plan"),
@@ -196,22 +182,20 @@ fn walk_postgres_sig(node: &Value, depth: usize, steps: &mut Vec<PlanStep>) {
     let index = json_str(node, "Index Name");
     let access = table.as_ref().map(|_| node_type.clone());
 
-    let mut flags = Vec::new();
+    let mut flags = BTreeSet::new();
     if map.get("Parallel Aware").and_then(Value::as_bool) == Some(true)
         || node_type.starts_with("Parallel ")
     {
-        flags.push("parallel".to_string());
+        flags.insert("parallel".to_string());
     }
     if json_str(node, "Sort Space Type")
         .is_some_and(|s| s.eq_ignore_ascii_case("Disk"))
     {
-        flags.push("disk_sort".to_string());
+        flags.insert("disk_sort".to_string());
     }
     if json_u64(node, "Hash Batches").is_some_and(|b| b > 1) {
-        flags.push("hash_batches".to_string());
+        flags.insert("hash_batches".to_string());
     }
-    flags.sort();
-    flags.dedup();
 
     steps.push(PlanStep {
         depth,
@@ -355,7 +339,7 @@ mod tests {
             "  Filter: (date(created_at) > '2026-01-01'::date)".to_string(),
             "  ->  Sort  (cost=1.00..2.00 rows=10 width=4)".to_string(),
         ];
-        let report = postgres_plan_report(&lines, true);
+        let report = postgres_plan_report(&lines);
         assert!(
             report
                 .warnings
@@ -376,7 +360,7 @@ mod tests {
             "  Filter: (customer_id = 1)".to_string(),
             "  Filter: (note = 'date(created_at)'::text)".to_string(),
         ];
-        let report = postgres_plan_report(&plain, false);
+        let report = postgres_plan_report(&plain);
         assert!(
             !report.warnings.iter().any(|w| w.contains("Filter")),
             "plain predicates must not be reported as functions: {:?}",
@@ -418,7 +402,7 @@ mod tests {
                 ]
             }
         }]);
-        let report = postgres_json_plan_report(&plan, false).unwrap();
+        let report = postgres_json_plan_report(&plan).unwrap();
         let basis = report.cost_basis.as_ref().unwrap();
         assert_eq!(basis.source, PlanCostSource::PostgresJson);
         assert_eq!(basis.total_cost, 100.0);
@@ -463,7 +447,7 @@ mod tests {
                 ]
             }
         }]);
-        let report = postgres_json_plan_report(&plan, false).unwrap();
+        let report = postgres_json_plan_report(&plan).unwrap();
         let root = &report.nodes[0];
         assert_eq!(root.self_cost, Some(0.0));
         let child = report
@@ -486,7 +470,7 @@ mod tests {
         let plan = serde_json::json!([{
             "Plan": {"Node Type": "Result", "Total Cost": 0.0, "Plan Rows": 1}
         }]);
-        let report = postgres_json_plan_report(&plan, false).unwrap();
+        let report = postgres_json_plan_report(&plan).unwrap();
         assert!(report.cost_basis.is_none());
         assert!(report.nodes.iter().all(|node| node.percent.is_none()));
     }

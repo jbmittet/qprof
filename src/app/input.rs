@@ -276,9 +276,9 @@ impl App {
             return;
         }
         if ctrl && matches!(key.code, KeyCode::Char('w')) {
-            self.popup = Some(Popup::ConfirmResetSettings {
+            self.popup = Some(Popup::Confirm(ConfirmAction::ResetSettings {
                 path: self.config_path.clone(),
-            });
+            }));
             return;
         }
         match key.code {
@@ -341,10 +341,10 @@ impl App {
                         .take(50)
                         .collect::<String>()
                         .replace('\n', " ");
-                    self.popup = Some(Popup::ConfirmDeleteHistory {
+                    self.popup = Some(Popup::Confirm(ConfirmAction::DeleteHistory {
                         query_id: item.query_id,
                         preview,
-                    });
+                    }));
                 }
             }
             KeyCode::Enter => {
@@ -362,7 +362,7 @@ impl App {
                     .get(self.v_selected)
                     .and_then(|v| v.id.map(|id| (id, v.name.clone())));
                 if let Some((id, name)) = target {
-                    self.popup = Some(Popup::ConfirmDelete { id, name });
+                    self.popup = Some(Popup::Confirm(ConfirmAction::DeleteView { id, name }));
                 }
             }
             KeyCode::Char('e') if self.tab == Tab::Views => {
@@ -430,49 +430,23 @@ impl App {
             } => self.sort_popup_key(key, selected, direction, original, columns),
             Popup::Filter(form) => self.filter_popup_key(key, form),
             Popup::SaveView { name } => self.save_view_popup_key(key, name),
-            Popup::ConfirmOverwrite { name } => match key.code {
+            Popup::Confirm(action) => match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                    self.save_view(&name);
+                    match action {
+                        ConfirmAction::OverwriteView { name } => self.save_view(&name),
+                        ConfirmAction::DeleteView { id, .. } => self.delete_view(id),
+                        ConfirmAction::DeleteHistory { query_id, .. } => {
+                            self.delete_history_entry(query_id)
+                        }
+                        ConfirmAction::ResetSettings { path } => self.reset_settings(&path),
+                    }
                     None
                 }
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                    self.set_status("Save cancelled");
+                    self.set_status(action.cancel_status());
                     None
                 }
-                _ => Some(Popup::ConfirmOverwrite { name }),
-            },
-            Popup::ConfirmDelete { id, name } => match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                    self.delete_view(id);
-                    None
-                }
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                    self.set_status("Delete cancelled");
-                    None
-                }
-                _ => Some(Popup::ConfirmDelete { id, name }),
-            },
-            Popup::ConfirmDeleteHistory { query_id, preview } => match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                    self.delete_history_entry(query_id);
-                    None
-                }
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                    self.set_status("Delete cancelled");
-                    None
-                }
-                _ => Some(Popup::ConfirmDeleteHistory { query_id, preview }),
-            },
-            Popup::ConfirmResetSettings { path } => match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                    self.reset_settings(&path);
-                    None
-                }
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                    self.set_status("Settings reset cancelled");
-                    None
-                }
-                _ => Some(Popup::ConfirmResetSettings { path }),
+                _ => Some(Popup::Confirm(action)),
             },
             Popup::RefreshInterval { value, error } => {
                 self.refresh_interval_popup_key(key, value, error)

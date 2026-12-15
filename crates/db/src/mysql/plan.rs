@@ -2,16 +2,16 @@
 //! FORMAT=TREE and FORMAT=JSON.
 
 use crate::plan_common::{
-    MAX_PLAN_LINES, cap_plan_lines, estimated_rows, finalize_plan_nodes, json_detail, json_f64,
-    json_str, json_u64, parse_cost, push_plan_warning, sum_root_costs,
+    cap_plan_lines, estimated_rows, finalize_plan_nodes, json_detail, json_f64, json_str, json_u64,
+    parse_cost, plan_cost_basis, push_plan_warning, sum_root_costs,
 };
 use anyhow::{Result, bail};
 use qprof_core::fmt::fmt_int;
 use qprof_core::history::{PlanSignature, PlanStep};
-use qprof_core::model::{PlanCostBasis, PlanCostSource, PlanNode, PlanNodeKind, PlanReport};
+use qprof_core::model::{PlanCostSource, PlanNode, PlanNodeKind, PlanReport};
 use qprof_core::sql::line_has_function;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 pub fn mysql_plan_report(columns: &[String], rows: &[Vec<Option<String>>]) -> PlanReport {
     let mut lines = Vec::new();
@@ -46,10 +46,11 @@ pub fn mysql_plan_report(columns: &[String], rows: &[Vec<Option<String>>]) -> Pl
         let derived = table.starts_with('<');
 
         if !derived && access.eq_ignore_ascii_case("ALL") {
-            let msg = format!("Full table scan on {table}.");
-            if seen.insert(msg.clone()) {
-                warnings.push(msg);
-            }
+            push_plan_warning(
+                &mut warnings,
+                &mut seen,
+                format!("Full table scan on {table}."),
+            );
         }
         if !derived
             && key.is_empty()
@@ -57,44 +58,45 @@ pub fn mysql_plan_report(columns: &[String], rows: &[Vec<Option<String>>]) -> Pl
             && !access.eq_ignore_ascii_case("const")
             && !access.eq_ignore_ascii_case("system")
         {
-            let msg = format!("No index chosen for {table} (possible: {possible}).");
-            if seen.insert(msg.clone()) {
-                warnings.push(msg);
-            }
+            push_plan_warning(
+                &mut warnings,
+                &mut seen,
+                format!("No index chosen for {table} (possible: {possible})."),
+            );
         }
         if extra.to_ascii_lowercase().contains("using filesort") {
-            let msg = format!("Sorting without an index on {table} (Using filesort).");
-            if seen.insert(msg.clone()) {
-                warnings.push(msg);
-            }
+            push_plan_warning(
+                &mut warnings,
+                &mut seen,
+                format!("Sorting without an index on {table} (Using filesort)."),
+            );
         }
         if extra.to_ascii_lowercase().contains("using temporary") {
-            let msg = format!("Temporary table needed for {table} (Using temporary).");
-            if seen.insert(msg.clone()) {
-                warnings.push(msg);
-            }
+            push_plan_warning(
+                &mut warnings,
+                &mut seen,
+                format!("Temporary table needed for {table} (Using temporary)."),
+            );
         }
         if extra.to_ascii_lowercase().contains("using join buffer") {
-            let msg = format!("Join buffer used for {table} (no suitable join index).");
-            if seen.insert(msg.clone()) {
-                warnings.push(msg);
-            }
+            push_plan_warning(
+                &mut warnings,
+                &mut seen,
+                format!("Join buffer used for {table} (no suitable join index)."),
+            );
         }
         if let Some(rows) = get("rows").and_then(|v| v.parse::<u64>().ok())
             && rows >= 100_000
         {
-            let msg = format!("Large estimated row count on {table}: {}.", fmt_int(rows));
-            if seen.insert(msg.clone()) {
-                warnings.push(msg);
-            }
+            push_plan_warning(
+                &mut warnings,
+                &mut seen,
+                format!("Large estimated row count on {table}: {}.", fmt_int(rows)),
+            );
         }
     }
 
-    if lines.len() > MAX_PLAN_LINES {
-        let extra = lines.len() - MAX_PLAN_LINES;
-        lines.truncate(MAX_PLAN_LINES);
-        lines.push(format!("… {extra} plan row(s) omitted"));
-    }
+    cap_plan_lines(&mut lines, &mut []);
     PlanReport {
         lines,
         warnings,
@@ -287,15 +289,7 @@ pub fn mysql_tree_plan_report(output: &str) -> Result<PlanReport> {
         }
     }
 
-    let cost_basis = (total.is_finite()
-        && total > 0.0
-        && nodes
-            .iter()
-            .any(|node| node.percent.is_some_and(|percent| percent > 0.0)))
-    .then_some(PlanCostBasis {
-        source: PlanCostSource::MySqlTree,
-        total_cost: total,
-    });
+    let cost_basis = plan_cost_basis(PlanCostSource::MySqlTree, total, &nodes);
 
     let mut lines = lines;
     cap_plan_lines(&mut lines, &mut nodes);
@@ -389,16 +383,7 @@ pub fn mysql_json_plan_report(json: &str) -> Result<PlanReport> {
         }
     }
 
-    let cost_basis = (total.is_finite()
-        && total > 0.0
-        && build
-            .nodes
-            .iter()
-            .any(|node| node.percent.is_some_and(|percent| percent > 0.0)))
-    .then_some(PlanCostBasis {
-        source: PlanCostSource::MySqlJson,
-        total_cost: total,
-    });
+    let cost_basis = plan_cost_basis(PlanCostSource::MySqlJson, total, &build.nodes);
 
     let mut lines = build.lines;
     cap_plan_lines(&mut lines, &mut build.nodes);
@@ -440,8 +425,8 @@ fn extract_mysql_json_signature(root: &Value) -> PlanSignature {
     PlanSignature { steps }
 }
 
-fn collect_mysql_flags(map: &serde_json::Map<String, Value>) -> Vec<String> {
-    let mut flags = Vec::new();
+fn collect_mysql_flags(map: &serde_json::Map<String, Value>) -> BTreeSet<String> {
+    let mut flags = BTreeSet::new();
     for (key, label) in [
         ("using_filesort", "filesort"),
         ("using_temporary_table", "temporary_table"),
@@ -454,11 +439,9 @@ fn collect_mysql_flags(map: &serde_json::Map<String, Value>) -> Vec<String> {
             _ => false,
         };
         if enabled {
-            flags.push(label.to_string());
+            flags.insert(label.to_string());
         }
     }
-    flags.sort();
-    flags.dedup();
     flags
 }
 
@@ -499,7 +482,7 @@ fn walk_mysql_sig(value: &Value, depth: usize, steps: &mut Vec<PlanStep>) {
                             access: None,
                             index: None,
                             key_parts: Vec::new(),
-                            flags: Vec::new(),
+                            flags: BTreeSet::new(),
                         });
                         walk_mysql_sig(child, depth + 2, steps);
                     }
@@ -563,7 +546,7 @@ fn walk_mysql_sig(value: &Value, depth: usize, steps: &mut Vec<PlanStep>) {
                         access: None,
                         index: None,
                         key_parts: Vec::new(),
-                        flags: Vec::new(),
+                        flags: BTreeSet::new(),
                     });
                     walk_mysql_sig(child, depth + 1, steps);
                 }
@@ -808,6 +791,7 @@ fn add_mysql_json_sort(value: &Value, depth: usize, build: &mut MySqlJsonBuild) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan_common::MAX_PLAN_LINES;
 
     #[test]
     fn mysql_plan_report_warns_on_full_scan() {

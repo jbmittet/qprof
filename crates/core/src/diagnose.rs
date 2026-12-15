@@ -6,8 +6,8 @@
 use crate::fmt::{fmt_int, fmt_ms};
 use crate::model::{Metrics, QueryRow};
 use crate::sql::{
-    FUNCTION_NAMES, code_mask, contains_word, first_keyword, function_wraps_column,
-    operator_outside_strings, read_word, word_spans,
+    Word, contains_word_in, first_keyword, functions_wrapping_columns, lex_words_and_mask,
+    operator_in_mask, read_word,
 };
 use std::collections::HashSet;
 
@@ -154,18 +154,32 @@ pub fn sql_findings(sql: &str) -> Vec<String> {
     let mut has_loose_compare = false;
     let mut has_subquery = false;
 
-    for segment in predicate_segments(sql) {
-        for name in FUNCTION_NAMES {
-            if function_wraps_column(segment, name) {
-                functions.push(format!("{name}()"));
-            }
+    // Lex the full query once; slice words & code mask per predicate segment.
+    let (all_words, all_mask) = lex_words_and_mask(sql);
+
+    for (seg_start, seg_end) in predicate_ranges(sql, &all_words) {
+        let segment = &sql[seg_start..seg_end];
+        let seg_mask = &all_mask[seg_start..seg_end];
+        let seg_words: Vec<Word> = all_words
+            .iter()
+            .filter(|w| w.start >= seg_start && w.end <= seg_end)
+            .map(|w| Word {
+                upper: w.upper.clone(),
+                start: w.start - seg_start,
+                end: w.end - seg_start,
+            })
+            .collect();
+
+        for name in functions_wrapping_columns(segment, &seg_words) {
+            functions.push(format!("{name}()"));
         }
-        leading_wildcard |= has_leading_wildcard(segment);
-        has_or |= contains_word(segment, "OR");
-        has_not_in |= contains_word(segment, "NOT") && contains_word(segment, "IN");
-        has_loose_compare |=
-            operator_outside_strings(segment, b"<>") || operator_outside_strings(segment, b"!=");
-        has_subquery |= contains_word(segment, "SELECT");
+        leading_wildcard |= has_leading_wildcard(segment, &seg_words);
+        has_or |= contains_word_in(&seg_words, "OR");
+        has_not_in |=
+            contains_word_in(&seg_words, "NOT") && contains_word_in(&seg_words, "IN");
+        has_loose_compare |= operator_in_mask(segment, seg_mask, b"<>")
+            || operator_in_mask(segment, seg_mask, b"!=");
+        has_subquery |= contains_word_in(&seg_words, "SELECT");
     }
 
     functions.sort();
@@ -205,13 +219,13 @@ pub fn sql_findings(sql: &str) -> Vec<String> {
             "Subquery in a predicate; check whether it is planned as a scan or join.".to_string(),
         );
     }
-    if selects_star(sql) {
+    if selects_star(sql, &all_mask) {
         out.push(
             "SELECT * fetches every column; narrowing columns can help covering indexes."
                 .to_string(),
         );
     }
-    if contains_word(sql, "OFFSET") {
+    if contains_word_in(&all_words, "OFFSET") {
         out.push("OFFSET present; large offsets scan and discard rows.".to_string());
     }
     out
@@ -219,7 +233,7 @@ pub fn sql_findings(sql: &str) -> Vec<String> {
 
 // --------------------------------------------------------- SQL pattern helpers
 
-fn predicate_segments(sql: &str) -> Vec<&str> {
+fn predicate_ranges(sql: &str, words: &[Word]) -> Vec<(usize, usize)> {
     const START: &[&str] = &["WHERE", "ON", "HAVING"];
     const STOP: &[&str] = &[
         "GROUP",
@@ -245,35 +259,31 @@ fn predicate_segments(sql: &str) -> Vec<&str> {
     ];
     let mut out = Vec::new();
     let mut start: Option<usize> = None;
-    for word in word_spans(sql) {
+    for word in words {
         if START.contains(&word.upper.as_str()) {
-            if let Some(s) = start.take() {
-                let segment = sql[s..word.start].trim();
-                if !segment.is_empty() {
-                    out.push(segment);
-                }
+            if let Some(s) = start.take()
+                && !sql[s..word.start].trim().is_empty()
+            {
+                out.push((s, word.start));
             }
             start = Some(word.end);
         } else if STOP.contains(&word.upper.as_str())
             && let Some(s) = start.take()
+            && !sql[s..word.start].trim().is_empty()
         {
-            let segment = sql[s..word.start].trim();
-            if !segment.is_empty() {
-                out.push(segment);
-            }
+            out.push((s, word.start));
         }
     }
-    if let Some(s) = start {
-        let segment = sql[s..].trim();
-        if !segment.is_empty() {
-            out.push(segment);
-        }
+    if let Some(s) = start
+        && !sql[s..].trim().is_empty()
+    {
+        out.push((s, sql.len()));
     }
     out
 }
 
-fn has_leading_wildcard(segment: &str) -> bool {
-    for word in word_spans(segment) {
+fn has_leading_wildcard(segment: &str, words: &[Word]) -> bool {
+    for word in words {
         if word.upper != "LIKE" && word.upper != "ILIKE" {
             continue;
         }
@@ -294,8 +304,7 @@ fn has_leading_wildcard(segment: &str) -> bool {
     false
 }
 
-fn selects_star(sql: &str) -> bool {
-    let mask = code_mask(sql);
+fn selects_star(sql: &str, mask: &[bool]) -> bool {
     let bytes = sql.as_bytes();
     let mut depth = 0i32;
     let mut i = 0usize;
@@ -447,11 +456,15 @@ mod tests {
 
     #[test]
     fn select_star_ignores_count_and_multiply() {
-        assert!(selects_star("SELECT * FROM t"));
-        assert!(selects_star("SELECT DISTINCT * FROM t"));
-        assert!(!selects_star("SELECT count(*) FROM t"));
-        assert!(!selects_star("SELECT a * b FROM t"));
-        assert!(!selects_star("SELECT 'SELECT *' FROM t"));
+        let has_star = |sql: &str| {
+            let (_, mask) = lex_words_and_mask(sql);
+            selects_star(sql, &mask)
+        };
+        assert!(has_star("SELECT * FROM t"));
+        assert!(has_star("SELECT DISTINCT * FROM t"));
+        assert!(!has_star("SELECT count(*) FROM t"));
+        assert!(!has_star("SELECT a * b FROM t"));
+        assert!(!has_star("SELECT 'SELECT *' FROM t"));
     }
 
     #[test]

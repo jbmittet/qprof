@@ -391,7 +391,7 @@ impl App {
                     Some(Popup::SaveView { name })
                 } else {
                     match self.store.find_by_name(&name) {
-                        Ok(Some(_)) => Some(Popup::ConfirmOverwrite { name }),
+                        Ok(Some(_)) => Some(Popup::Confirm(ConfirmAction::OverwriteView { name })),
                         Ok(None) => {
                             self.save_view(&name);
                             None
@@ -403,15 +403,10 @@ impl App {
                     }
                 }
             }
-            KeyCode::Backspace => {
-                name.pop();
+            _ => {
+                apply_text_edit(&mut name, key, false);
                 Some(Popup::SaveView { name })
             }
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                name.push(c);
-                Some(Popup::SaveView { name })
-            }
-            _ => Some(Popup::SaveView { name }),
         }
     }
 
@@ -446,15 +441,10 @@ impl App {
                 }
                 None
             }
-            KeyCode::Backspace => {
-                value.pop();
+            _ => {
+                apply_text_edit(&mut value, key, false);
                 Some(Popup::Path { action, value })
             }
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                value.push(c);
-                Some(Popup::Path { action, value })
-            }
-            _ => Some(Popup::Path { action, value }),
         }
     }
 }

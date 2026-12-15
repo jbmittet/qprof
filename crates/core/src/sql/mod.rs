@@ -60,10 +60,9 @@ pub(crate) const FUNCTION_NAMES: &[&str] = &[
 
 pub fn line_has_function(line: &str) -> bool {
     // Reuse the predicate-aware detector so a function-looking string literal
-    // in the Filter line does not produce a false warning.
-    FUNCTION_NAMES
-        .iter()
-        .any(|name| function_wraps_column(line, name))
+    // in the Filter line does not produce a false warning, lexing once.
+    let words = word_spans(line);
+    !functions_wrapping_columns(line, &words).is_empty()
 }
 
 pub fn normalize_for_explain(sql: &str, engine: Engine) -> Result<String> {
@@ -167,6 +166,23 @@ pub(crate) struct Word {
     pub(crate) end: usize,
 }
 
+/// Lex `sql` once, returning both its unquoted code words and per-byte code mask.
+pub(crate) fn lex_words_and_mask(sql: &str) -> (Vec<Word>, Vec<bool>) {
+    let lexed = lexer::lex(sql, true);
+    let words = lexed
+        .tokens
+        .into_iter()
+        .filter(|token| token.kind == lexer::TokenKind::Word)
+        .map(|token| Word {
+            upper: token.upper.unwrap_or_default(),
+            start: token.start,
+            end: token.end,
+        })
+        .collect();
+    let mask = mask_from(sql, lexed.not_code);
+    (words, mask)
+}
+
 /// Unquoted words outside strings, comments and quoted identifiers.
 pub(crate) fn word_spans(sql: &str) -> Vec<Word> {
     lexer::tokenize(sql)
@@ -207,8 +223,7 @@ fn has_semicolon_outside_quotes(sql: &str) -> bool {
     sql.bytes().enumerate().any(|(i, b)| mask[i] && b == b';')
 }
 
-pub(crate) fn operator_outside_strings(text: &str, needle: &[u8]) -> bool {
-    let mask = code_mask(text);
+pub(crate) fn operator_in_mask(text: &str, mask: &[bool], needle: &[u8]) -> bool {
     let bytes = text.as_bytes();
     bytes
         .windows(needle.len())
@@ -216,24 +231,24 @@ pub(crate) fn operator_outside_strings(text: &str, needle: &[u8]) -> bool {
         .any(|(i, w)| w == needle && (i..i + needle.len()).all(|k| mask[k]))
 }
 
-pub(crate) fn contains_word(text: &str, word: &str) -> bool {
-    word_spans(text).iter().any(|w| w.upper == word)
+pub(crate) fn contains_word_in(words: &[Word], word: &str) -> bool {
+    words.iter().any(|w| w.upper == word)
 }
 
-pub(crate) fn function_wraps_column(segment: &str, name: &str) -> bool {
-    for word in word_spans(segment) {
-        if word.upper != name {
+/// Find every known non-sargable function wrapping a column reference in `text`,
+/// using pre-lexed `words` so `text` is only tokenized once.
+pub(crate) fn functions_wrapping_columns(text: &str, words: &[Word]) -> Vec<&'static str> {
+    let mut found = Vec::new();
+    for word in words {
+        let Some(&name) = FUNCTION_NAMES.iter().find(|&&n| n == word.upper) else {
             continue;
-        }
-        let rest = segment[word.end..].trim_start();
-        if !rest.starts_with('(') {
-            continue;
-        }
-        if function_arg_is_column(rest, name) {
-            return true;
+        };
+        let rest = text[word.end..].trim_start();
+        if rest.starts_with('(') && function_arg_is_column(rest, name) {
+            found.push(name);
         }
     }
-    false
+    found
 }
 
 fn function_arg_is_column(rest_after_name: &str, name: &str) -> bool {

@@ -15,6 +15,12 @@ use qprof_core::model::{Engine, QueryRow};
 use qprof_db::demo::DemoHistorySeed;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
+const SEGMENT_COLUMNS: &str = "id, started_at, ended_at, is_reset, sample_count, elapsed_secs,
+    calls, time_ms, rows_examined, rows_sent, no_index_used,
+    tmp_disk_tables, sort_merge_passes, shared_blks_hit,
+    shared_blks_read, temp_blks_written, anchor_mean_ms,
+    anchor_work_per_call";
+
 /// Summary of what a single TUI refresh recorded into SQLite.
 #[derive(Debug, Default, Clone)]
 pub struct RefreshRecordResult {
@@ -614,16 +620,12 @@ impl Store {
                 return Ok(None);
             };
 
-            let mut seg_stmt = conn.prepare(
-                "SELECT id, started_at, ended_at, is_reset, sample_count, elapsed_secs,
-                        calls, time_ms, rows_examined, rows_sent, no_index_used,
-                        tmp_disk_tables, sort_merge_passes, shared_blks_hit,
-                        shared_blks_read, temp_blks_written, anchor_mean_ms,
-                        anchor_work_per_call
+            let mut seg_stmt = conn.prepare(&format!(
+                "SELECT {SEGMENT_COLUMNS}
                  FROM metric_segments
                  WHERE query_id = ?1 AND (?2 IS NULL OR ended_at >= ?2)
-                 ORDER BY started_at ASC, id ASC",
-            )?;
+                 ORDER BY started_at ASC, id ASC"
+            ))?;
             let segments = seg_stmt
                 .query_map(params![query_id, since_ts], map_segment)?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1053,15 +1055,13 @@ fn update_last_raw(
 fn load_latest_segment(tx: &Transaction<'_>, query_id: i64) -> Result<Option<MetricSegment>> {
     let seg = tx
         .query_row(
-            "SELECT id, started_at, ended_at, is_reset, sample_count, elapsed_secs,
-                    calls, time_ms, rows_examined, rows_sent, no_index_used,
-                    tmp_disk_tables, sort_merge_passes, shared_blks_hit,
-                    shared_blks_read, temp_blks_written, anchor_mean_ms,
-                    anchor_work_per_call
-             FROM metric_segments
-             WHERE query_id = ?1
-             ORDER BY id DESC
-             LIMIT 1",
+            &format!(
+                "SELECT {SEGMENT_COLUMNS}
+                 FROM metric_segments
+                 WHERE query_id = ?1
+                 ORDER BY id DESC
+                 LIMIT 1"
+            ),
             params![query_id],
             map_segment,
         )
@@ -1274,7 +1274,7 @@ mod tests {
                 access: Some("ALL".into()),
                 index: None,
                 key_parts: vec![],
-                flags: vec![],
+                flags: std::collections::BTreeSet::new(),
             }],
         };
         let idx_scan = PlanSignature {
@@ -1285,7 +1285,7 @@ mod tests {
                 access: Some("range".into()),
                 index: Some("idx_created".into()),
                 key_parts: vec!["created_at".into()],
-                flags: vec![],
+                flags: std::collections::BTreeSet::new(),
             }],
         };
 
@@ -1378,7 +1378,7 @@ mod tests {
                 access: Some("ALL".into()),
                 index: None,
                 key_parts: vec![],
-                flags: vec![],
+                flags: std::collections::BTreeSet::new(),
             }],
         };
         store
@@ -1472,7 +1472,7 @@ mod tests {
                 access: Some("ALL".into()),
                 index: None,
                 key_parts: vec![],
-                flags: vec![],
+                flags: std::collections::BTreeSet::new(),
             }],
         };
         let sig2 = PlanSignature {
@@ -1483,7 +1483,7 @@ mod tests {
                 access: Some("range".into()),
                 index: Some("idx_id".into()),
                 key_parts: vec!["id".into()],
-                flags: vec![],
+                flags: std::collections::BTreeSet::new(),
             }],
         };
         store

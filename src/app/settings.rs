@@ -120,24 +120,12 @@ impl App {
                     }
                 }
             }
-            KeyCode::Backspace => {
-                value.pop();
-                error = None;
+            _ => {
+                if apply_text_edit(&mut value, key, true) {
+                    error = None;
+                }
                 Some(Popup::RefreshInterval { value, error })
             }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                value.clear();
-                error = None;
-                Some(Popup::RefreshInterval { value, error })
-            }
-            KeyCode::Char(c)
-                if c.is_ascii_digit() && !key.modifiers.contains(KeyModifiers::CONTROL) =>
-            {
-                value.push(c);
-                error = None;
-                Some(Popup::RefreshInterval { value, error })
-            }
-            _ => Some(Popup::RefreshInterval { value, error }),
         }
     }
 }

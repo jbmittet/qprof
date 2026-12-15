@@ -1,6 +1,6 @@
 mod plan;
 
-pub use plan::{postgres_json_plan_report, postgres_json_plan_signature, postgres_plan_report};
+pub use plan::{postgres_json_plan_report, postgres_plan_report};
 
 use crate::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_KEEPALIVE_IDLE, DEFAULT_STATEMENT_TIMEOUT_MS, QueryBatch,
@@ -341,7 +341,7 @@ impl PostgresSource {
             Ok(rows) => {
                 if let Some(row) = rows.first()
                     && let Ok(value) = row.try_get::<usize, serde_json::Value>(0)
-                    && let Ok(mut report) = postgres_json_plan_report(&value, params > 0)
+                    && let Ok(mut report) = postgres_json_plan_report(&value)
                 {
                     report.plan_source = PlanSource::DigestApprox;
                     report.note = Some(postgres_note(params, true, report.cost_basis.is_some()));
@@ -368,7 +368,7 @@ impl PostgresSource {
             .query(&format!("EXPLAIN (FORMAT TEXT) {sql}"), &[])
             .context("running EXPLAIN (the statement was not executed)")?;
         let lines = plan_text_rows(&rows);
-        let mut report = postgres_plan_report(&lines, params > 0);
+        let mut report = postgres_plan_report(&lines);
         report.plan_source = PlanSource::DigestApprox;
         report.note = Some(postgres_note(params, false, false));
         Ok(report)

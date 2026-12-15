@@ -1,7 +1,7 @@
 //! Engine-neutral helpers shared by the MySQL and PostgreSQL EXPLAIN parsers:
 //! cost roll-up, line capping and JSON field access.
 
-use qprof_core::model::PlanNode;
+use qprof_core::model::{PlanCostBasis, PlanCostSource, PlanNode};
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -145,6 +145,22 @@ pub(crate) fn cap_plan_lines(lines: &mut Vec<String>, nodes: &mut [PlanNode]) {
             node.line_index = None;
         }
     }
+}
+
+pub(crate) fn plan_cost_basis(
+    source: PlanCostSource,
+    total: f64,
+    nodes: &[PlanNode],
+) -> Option<PlanCostBasis> {
+    (total.is_finite()
+        && total > 0.0
+        && nodes
+            .iter()
+            .any(|node| node.percent.is_some_and(|percent| percent > 0.0)))
+    .then_some(PlanCostBasis {
+        source,
+        total_cost: total,
+    })
 }
 
 pub(crate) fn push_plan_warning(

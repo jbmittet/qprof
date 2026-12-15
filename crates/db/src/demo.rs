@@ -12,6 +12,7 @@ use qprof_core::sql::{
     extract_tables, normalize_for_explain, replace_mysql_placeholders, replace_pg_placeholders,
 };
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 /// Synthetic source used by `--demo` (and by the tests) so the TUI can be
 /// exercised without a live database. It deliberately mixes MySQL-only and
@@ -553,7 +554,7 @@ impl QuerySource for DemoSource {
                 .zip(row.rows_sent)
                 .is_some_and(|(examined, sent)| sent > 0 && examined / sent.max(1) >= 100);
         let plan = demo_short_plan(row, full_scan);
-        let mut report = postgres_json_plan_report(&plan, true)?;
+        let mut report = postgres_json_plan_report(&plan)?;
         report.plan_source = PlanSource::Demo;
         report.note = Some(
             "Demo plan — no database was contacted. Costs and parameters are synthetic \
@@ -600,7 +601,7 @@ pub fn demo_seed_history(now_ts: i64) -> Vec<DemoHistorySeed> {
                 access: None,
                 index: None,
                 key_parts: vec![],
-                flags: vec!["filesort".into()],
+                flags: BTreeSet::from(["filesort".into()]),
             },
             PlanStep {
                 depth: 1,
@@ -609,7 +610,7 @@ pub fn demo_seed_history(now_ts: i64) -> Vec<DemoHistorySeed> {
                 access: Some("ALL".into()),
                 index: None,
                 key_parts: vec![],
-                flags: vec![],
+                flags: BTreeSet::new(),
             },
             PlanStep {
                 depth: 1,
@@ -618,7 +619,7 @@ pub fn demo_seed_history(now_ts: i64) -> Vec<DemoHistorySeed> {
                 access: Some("eq_ref".into()),
                 index: Some("PRIMARY".into()),
                 key_parts: vec!["id".into()],
-                flags: vec![],
+                flags: BTreeSet::new(),
             },
         ],
     };
@@ -631,7 +632,7 @@ pub fn demo_seed_history(now_ts: i64) -> Vec<DemoHistorySeed> {
                 access: None,
                 index: None,
                 key_parts: vec![],
-                flags: vec![],
+                flags: BTreeSet::new(),
             },
             PlanStep {
                 depth: 1,
@@ -640,7 +641,7 @@ pub fn demo_seed_history(now_ts: i64) -> Vec<DemoHistorySeed> {
                 access: Some("range".into()),
                 index: Some("idx_orders_created_at".into()),
                 key_parts: vec!["created_at".into()],
-                flags: vec![],
+                flags: BTreeSet::new(),
             },
             PlanStep {
                 depth: 1,
@@ -649,7 +650,7 @@ pub fn demo_seed_history(now_ts: i64) -> Vec<DemoHistorySeed> {
                 access: Some("eq_ref".into()),
                 index: Some("PRIMARY".into()),
                 key_parts: vec!["id".into()],
-                flags: vec![],
+                flags: BTreeSet::new(),
             },
         ],
     };
@@ -733,7 +734,7 @@ pub fn demo_seed_history(now_ts: i64) -> Vec<DemoHistorySeed> {
             access: Some("range".into()),
             index: Some("idx_tenant_occurred".into()),
             key_parts: vec!["tenant_id".into(), "occurred_at".into()],
-            flags: vec![],
+            flags: BTreeSet::new(),
         }],
     };
     let events_bad_sig = PlanSignature {
@@ -744,7 +745,7 @@ pub fn demo_seed_history(now_ts: i64) -> Vec<DemoHistorySeed> {
             access: Some("ref".into()),
             index: Some("idx_tenant".into()),
             key_parts: vec!["tenant_id".into()],
-            flags: vec!["filesort".into(), "temporary_table".into()],
+            flags: BTreeSet::from(["filesort".into(), "temporary_table".into()]),
         }],
     };
     let events_seed = DemoHistorySeed {
@@ -1266,7 +1267,7 @@ fn long_demo_plan(row: &QueryRow) -> Result<PlanReport> {
     });
     let plan = json!([{ "Plan": sort }]);
 
-    let mut report = postgres_json_plan_report(&plan, true)?;
+    let mut report = postgres_json_plan_report(&plan)?;
     report.plan_source = PlanSource::Demo;
     report.note = Some(
         "Demo plan — no database was contacted. This is an intentionally long \

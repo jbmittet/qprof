@@ -867,8 +867,8 @@ pub struct PlanStep {
     pub index: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub key_parts: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub flags: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub flags: BTreeSet<String>,
 }
 
 /// Cost-free, literal-free structural signature of an execution plan.
@@ -909,11 +909,8 @@ impl PlanSignature {
                 }
             }
             if !step.flags.is_empty() {
-                let mut flags = step.flags.clone();
-                flags.sort();
-                flags.dedup();
-                out.push_str(&format!("|f={}", flags.len()));
-                for f in &flags {
+                out.push_str(&format!("|f={}", step.flags.len()));
+                for f in &step.flags {
                     out.push_str(&format!(",{}:{f}", f.len()));
                 }
             }
@@ -941,7 +938,8 @@ impl PlanSignature {
                     (None, None) => format!("{table}: {}", step.op),
                 };
                 if !step.flags.is_empty() {
-                    desc.push_str(&format!(" [{}]", step.flags.join(", ")));
+                    let flags: Vec<&str> = step.flags.iter().map(String::as_str).collect();
+                    desc.push_str(&format!(" [{}]", flags.join(", ")));
                 }
                 parts.push(desc);
             } else {
@@ -1419,7 +1417,7 @@ mod tests {
                     access: None,
                     index: None,
                     key_parts: vec![],
-                    flags: vec!["filesort".into()],
+                    flags: BTreeSet::from(["filesort".into()]),
                 },
                 PlanStep {
                     depth: 1,
@@ -1428,7 +1426,7 @@ mod tests {
                     access: Some("ALL".into()),
                     index: None,
                     key_parts: vec![],
-                    flags: vec![],
+                    flags: BTreeSet::new(),
                 },
                 PlanStep {
                     depth: 1,
@@ -1437,7 +1435,7 @@ mod tests {
                     access: Some("eq_ref".into()),
                     index: Some("PRIMARY".into()),
                     key_parts: vec!["id".into()],
-                    flags: vec![],
+                    flags: BTreeSet::new(),
                 },
             ],
         };
@@ -1450,7 +1448,7 @@ mod tests {
                     access: None,
                     index: None,
                     key_parts: vec![],
-                    flags: vec![],
+                    flags: BTreeSet::new(),
                 },
                 PlanStep {
                     depth: 1,
@@ -1459,7 +1457,7 @@ mod tests {
                     access: Some("range".into()),
                     index: Some("idx_orders_created".into()),
                     key_parts: vec!["created_at".into()],
-                    flags: vec![],
+                    flags: BTreeSet::new(),
                 },
                 PlanStep {
                     depth: 1,
@@ -1468,7 +1466,7 @@ mod tests {
                     access: Some("eq_ref".into()),
                     index: Some("PRIMARY".into()),
                     key_parts: vec!["id".into()],
-                    flags: vec![],
+                    flags: BTreeSet::new(),
                 },
             ],
         };
@@ -1543,7 +1541,7 @@ mod tests {
                 access: Some("c".into()),
                 index: None,
                 key_parts: Vec::new(),
-                flags: Vec::new(),
+                flags: BTreeSet::new(),
             }],
         };
         let sig_b = PlanSignature {
@@ -1554,11 +1552,32 @@ mod tests {
                 access: Some("b|c".into()),
                 index: None,
                 key_parts: Vec::new(),
-                flags: Vec::new(),
+                flags: BTreeSet::new(),
             }],
         };
         assert_ne!(sig_a.canonical_text(), sig_b.canonical_text());
         assert_ne!(sig_a.hash(), sig_b.hash());
+
+        // Reordered flags produce equal PlanSignatures and identical hashes.
+        let flags_a: PlanStep = serde_json::from_str(
+            r#"{"depth":0,"op":"table","flags":["temporary_table","filesort","filesort"]}"#,
+        )
+        .unwrap();
+        let flags_b: PlanStep = serde_json::from_str(
+            r#"{"depth":0,"op":"table","flags":["filesort","temporary_table"]}"#,
+        )
+        .unwrap();
+        assert_eq!(flags_a, flags_b);
+        assert_eq!(
+            PlanSignature {
+                steps: vec![flags_a]
+            }
+            .hash(),
+            PlanSignature {
+                steps: vec![flags_b]
+            }
+            .hash()
+        );
     }
 
     #[test]
