@@ -1,0 +1,247 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify tag matches Cargo.toml
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check tag against workspace version
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          TAG_VERSION="${TAG#v}"
+          CARGO_VERSION="$(awk -F'"' '/^\[workspace\.package\]/{in_ws=1; next} /^\[/{in_ws=0} in_ws && /^version[[:space:]]*=/{print $2; exit}' Cargo.toml)"
+          echo "Tag version:   ${TAG_VERSION}"
+          echo "Cargo version: ${CARGO_VERSION}"
+          if [ "${TAG_VERSION}" != "${CARGO_VERSION}" ]; then
+            echo "::error::Tag ${TAG} does not match Cargo.toml workspace version ${CARGO_VERSION}"
+            exit 1
+          fi
+          echo "version=${CARGO_VERSION}" >> "${GITHUB_OUTPUT}"
+          if [[ "${TAG_VERSION}" == *-* ]]; then
+            echo "prerelease=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "prerelease=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install OpenSSL build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package archive and SHA-256
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          PKG="qprof-${TAG}-${TARGET}"
+          mkdir -p "dist/${PKG}"
+          cp "target/${TARGET}/release/qprof" "dist/${PKG}/qprof"
+          cp LICENSE README.md qprof.toml.sample "dist/${PKG}/"
+          chmod +x "dist/${PKG}/qprof"
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          rm -rf "dist/${PKG}"
+          (
+            cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256"
+            else
+              shasum -a 256 "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256"
+            fi
+          )
+          cat "dist/${PKG}.tar.gz.sha256"
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Combine SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          LC_ALL=C cat dist/*.tar.gz.sha256 | sort -k2 > dist/SHA256SUMS.txt
+          cat dist/SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          prerelease: ${{ needs.verify.outputs.prerelease == 'true' }}
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
+
+  update-homebrew-tap:
+    name: Update Homebrew tap (jbmittet/homebrew-tap)
+    needs: [verify, release]
+    if: needs.verify.outputs.prerelease != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check whether HOMEBREW_TAP_TOKEN is configured
+        id: tap_auth
+        shell: bash
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -n "${TAP_TOKEN}" ]; then
+            echo "enabled=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::notice::HOMEBREW_TAP_TOKEN secret is not set; skipping Homebrew tap update."
+            echo "enabled=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Download checksums
+        if: steps.tap_auth.outputs.enabled == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Checkout jbmittet/homebrew-tap
+        if: steps.tap_auth.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: jbmittet/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+
+      - name: Update Formula/qprof.rb and push
+        if: steps.tap_auth.outputs.enabled == 'true'
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          SHA_MAC_ARM="$(awk '{print $1}' "dist/qprof-${TAG}-aarch64-apple-darwin.tar.gz.sha256")"
+          SHA_MAC_X64="$(awk '{print $1}' "dist/qprof-${TAG}-x86_64-apple-darwin.tar.gz.sha256")"
+          SHA_LIN_ARM="$(awk '{print $1}' "dist/qprof-${TAG}-aarch64-unknown-linux-gnu.tar.gz.sha256")"
+          SHA_LIN_X64="$(awk '{print $1}' "dist/qprof-${TAG}-x86_64-unknown-linux-gnu.tar.gz.sha256")"
+
+          mkdir -p homebrew-tap/Formula
+          cat > homebrew-tap/Formula/qprof.rb <<EOF
+          class Qprof < Formula
+            desc "TUI query-performance profiler and explorer for MySQL and PostgreSQL"
+            homepage "https://qprof.dev"
+            version "${VERSION}"
+            license "GPL-3.0-only"
+
+            on_macos do
+              on_arm do
+                url "https://github.com/jbmittet/qprof/releases/download/${TAG}/qprof-${TAG}-aarch64-apple-darwin.tar.gz"
+                sha256 "${SHA_MAC_ARM}"
+              end
+
+              on_intel do
+                url "https://github.com/jbmittet/qprof/releases/download/${TAG}/qprof-${TAG}-x86_64-apple-darwin.tar.gz"
+                sha256 "${SHA_MAC_X64}"
+              end
+            end
+
+            on_linux do
+              depends_on "openssl@3"
+
+              on_arm do
+                url "https://github.com/jbmittet/qprof/releases/download/${TAG}/qprof-${TAG}-aarch64-unknown-linux-gnu.tar.gz"
+                sha256 "${SHA_LIN_ARM}"
+              end
+
+              on_intel do
+                url "https://github.com/jbmittet/qprof/releases/download/${TAG}/qprof-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+                sha256 "${SHA_LIN_X64}"
+              end
+            end
+
+            def install
+              bin.install "qprof"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/qprof --version")
+            end
+          end
+          EOF
+
+          cd homebrew-tap
+          git config user.name "Jean-Baptiste Mittet"
+          git config user.email "1838004+jbmittet@users.noreply.github.com"
+          git add Formula/qprof.rb
+          if git diff --cached --quiet; then
+            echo "Formula/qprof.rb already up to date."
+          else
+            git commit -m "qprof ${VERSION}"
+            git push origin HEAD
+          fi
