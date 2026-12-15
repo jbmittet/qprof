@@ -246,25 +246,26 @@ impl ColumnLayout {
 
 impl App {
     pub(super) fn move_column_window(&mut self, delta: isize) {
-        self.columns
-            .slide(delta, self.profile.metrics, self.sort.column);
+        self.queries
+            .columns
+            .slide(delta, self.profile.metrics, self.queries.sort.column);
     }
 
     pub(super) fn toggle_sticky(&mut self, col: SortColumn) {
-        let message = self.columns.toggle_sticky(
+        let message = self.queries.columns.toggle_sticky(
             col,
             self.profile.metrics,
-            self.sort.column,
+            self.queries.sort.column,
             self.profile.label(),
         );
         self.set_status(message);
     }
 
     pub(super) fn toggle_hide(&mut self, col: SortColumn) {
-        let message = self.columns.toggle_hidden(
+        let message = self.queries.columns.toggle_hidden(
             col,
             self.profile.metrics,
-            self.sort.column,
+            self.queries.sort.column,
             self.profile.label(),
         );
         self.set_status(message);
@@ -272,46 +273,54 @@ impl App {
 
     pub(super) fn toggle_all_hidden(&mut self) {
         let message = self
+            .queries
             .columns
-            .toggle_all_hidden(self.profile.metrics, self.sort.column);
+            .toggle_all_hidden(self.profile.metrics, self.queries.sort.column);
         self.set_status(message);
     }
 
     pub(super) fn adjust_column_weight(&mut self, col: SortColumn, delta: i32) {
-        let message =
-            self.columns
-                .adjust_weight(col, delta, self.profile.metrics, self.sort.column);
+        let message = self.queries.columns.adjust_weight(
+            col,
+            delta,
+            self.profile.metrics,
+            self.queries.sort.column,
+        );
         self.set_status(message);
     }
 
     pub(super) fn set_column_weight(&mut self, col: SortColumn, weight: i32) {
-        let message = self
-            .columns
-            .set_weight(col, weight, self.profile.metrics, self.sort.column);
+        let message = self.queries.columns.set_weight(
+            col,
+            weight,
+            self.profile.metrics,
+            self.queries.sort.column,
+        );
         self.set_status(message);
     }
 
     pub(super) fn sort_popup_columns(&self) -> Vec<SortColumn> {
-        self.columns
-            .sort_popup_columns(self.profile.metrics, self.sort.column)
+        self.queries
+            .columns
+            .sort_popup_columns(self.profile.metrics, self.queries.sort.column)
     }
 
     pub(super) fn open_sort(&mut self) {
         let columns = self.sort_popup_columns();
         let selected = columns
             .iter()
-            .position(|c| *c == self.sort.column)
+            .position(|c| *c == self.queries.sort.column)
             .unwrap_or(0);
-        self.popup = Some(Popup::Sort {
+        self.modal.active = Some(Popup::Sort {
             selected,
             direction: None,
-            original: self.sort,
+            original: self.queries.sort,
             columns,
         });
     }
 
     pub(super) fn toggle_column_labels(&mut self) {
-        let message = self.columns.toggle_labels();
+        let message = self.queries.columns.toggle_labels();
         self.set_status(message);
     }
 
@@ -328,32 +337,32 @@ impl App {
     ) {
         match direction {
             Some(desc) => {
-                self.sort.column = col;
-                self.sort.desc = desc;
+                self.queries.sort.column = col;
+                self.queries.sort.desc = desc;
             }
-            None if col == self.sort.column && toggle_active => {
-                self.sort.desc = !self.sort.desc;
+            None if col == self.queries.sort.column && toggle_active => {
+                self.queries.sort.desc = !self.queries.sort.desc;
             }
-            None if col == self.sort.column => {}
+            None if col == self.queries.sort.column => {}
             None => {
-                self.sort.column = col;
-                self.sort.desc = default_sort_desc(col);
+                self.queries.sort.column = col;
+                self.queries.sort.desc = default_sort_desc(col);
             }
         }
-        self.columns.show(self.sort.column);
-        self.q_selected = 0;
+        self.queries.columns.show(self.queries.sort.column);
+        self.queries.selected = 0;
         self.recompute();
-        self.set_status(format!("Sorted by {}", self.sort.summary()));
+        self.set_status(format!("Sorted by {}", self.queries.sort.summary()));
     }
 
     /// Undo the live preview if the sort popup is cancelled.
     pub(super) fn restore_sort(&mut self, original: SortSpec) {
-        if self.sort.column != original.column || self.sort.desc != original.desc {
-            self.sort = original;
-            self.columns.show(self.sort.column);
-            self.q_selected = 0;
+        if self.queries.sort.column != original.column || self.queries.sort.desc != original.desc {
+            self.queries.sort = original;
+            self.queries.columns.show(self.queries.sort.column);
+            self.queries.selected = 0;
             self.recompute();
-            self.set_status(format!("Sort reverted to {}", self.sort.summary()));
+            self.set_status(format!("Sort reverted to {}", self.queries.sort.summary()));
         }
     }
 
@@ -505,8 +514,8 @@ impl App {
             KeyCode::Char('d') => {
                 let col = columns[selected];
                 let current = direction.unwrap_or_else(|| {
-                    if col == self.sort.column {
-                        self.sort.desc
+                    if col == self.queries.sort.column {
+                        self.queries.sort.desc
                     } else {
                         default_sort_desc(col)
                     }

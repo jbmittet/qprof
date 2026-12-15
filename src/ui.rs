@@ -76,7 +76,7 @@ pub fn draw(f: &mut Frame, app: &App, view: &mut ViewState) -> Clamped {
     }
     draw_footer(f, app, chunks[2], cols_overflow);
 
-    if let Some(popup) = &app.popup {
+    if let Some(popup) = &app.modal.active {
         clamped.detail_scroll = draw_popup(f, app, popup);
     }
     clamped
@@ -113,30 +113,34 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         tabs.push(Span::styled(format!(" {} {} ", i + 1, label), style));
     }
 
-    let auto = if app.auto_refresh {
-        format!("auto {}s", app.refresh_secs)
+    let auto = if app.refresh.enabled {
+        format!("auto {}s", app.refresh.interval_secs)
     } else {
-        format!("auto off ({}s)", app.refresh_secs)
+        format!("auto off ({}s)", app.refresh.interval_secs)
     };
     let count = match app.tab {
         Tab::Queries => {
-            let rates = match app.rate_window {
+            let rates = match app.queries.rate_window {
                 Some(window) => format!("rates over last {:.1} s", window.as_secs_f64()),
                 None => "rates after next refresh".to_string(),
             };
-            format!("{} / {} rows · {rates}", app.rows.len(), app.rows_all.len())
+            format!(
+                "{} / {} rows · {rates}",
+                app.queries.visible.len(),
+                app.queries.all.len()
+            )
         }
-        Tab::Sessions => format!("{} sessions", app.sessions.len()),
-        Tab::Views => format!("{} views", app.views.len()),
+        Tab::Sessions => format!("{} sessions", app.sessions.items.len()),
+        Tab::Views => format!("{} views", app.views.items.len()),
         Tab::History => {
-            let watched = app.history_items.iter().filter(|i| i.watched).count();
-            format!("{} tracked ({watched} ★)", app.history_items.len())
+            let watched = app.history.items.iter().filter(|i| i.watched).count();
+            format!("{} tracked ({watched} ★)", app.history.items.len())
         }
     };
-    let filter_summary = if app.filter.is_empty() {
+    let filter_summary = if app.queries.filter.is_empty() {
         "none".to_string()
     } else {
-        app.filter.summary()
+        app.queries.filter.summary()
     };
     let mut title_spans = vec![
         Span::styled(
@@ -155,7 +159,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         Span::raw("  "),
         Span::styled(app.connection.clone(), Style::default().fg(Color::Gray)),
     ];
-    if app.stale_since.is_some() {
+    if app.refresh.stale_since.is_some() {
         title_spans.push(Span::raw("  "));
         title_spans.push(Span::styled(
             " STALE (refresh failed) ",
@@ -176,7 +180,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
             )),
             Span::styled("   Sort: ", Style::default().fg(MUTED)),
             Span::styled(
-                app.sort.summary(),
+                app.queries.sort.summary(),
                 Style::default()
                     .fg(Color::White)
                     .add_modifier(Modifier::BOLD),
@@ -186,7 +190,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
             Span::raw("   "),
             Span::styled(
                 auto,
-                Style::default().fg(if app.auto_refresh { OK } else { MUTED }),
+                Style::default().fg(if app.refresh.enabled { OK } else { MUTED }),
             ),
         ]),
     ];
@@ -514,7 +518,7 @@ fn stable_query_width(
 
 /// Returns `(clamped_offset, cols_overflow)` for the scrollable Queries columns.
 fn draw_queries(f: &mut Frame, app: &App, state: &mut TableState, area: Rect) -> (usize, bool) {
-    let sort = app.sort;
+    let sort = app.queries.sort;
     let header = |label: &str, col: SortColumn, alignment: Alignment| -> Cell<'static> {
         let sorted = sort.column == col;
         let arrow = if sorted {
@@ -530,28 +534,28 @@ fn draw_queries(f: &mut Frame, app: &App, state: &mut TableState, area: Rect) ->
         Cell::from(Line::from(format!("{label}{arrow}")).alignment(alignment)).style(style)
     };
 
-    let hidden = app.columns.hidden.clone();
+    let hidden = app.queries.columns.hidden.clone();
     // `d` selects the column and its direction immediately, so the pinned area
     // follows the active sort column.
     let sticky = sticky_columns_for(
         app.profile.metrics,
         sort.column,
-        &app.columns.sticky,
-        &app.columns.weights,
+        &app.queries.columns.sticky,
+        &app.queries.columns.weights,
     );
     let scroll = scroll_columns_for(
         app.profile.metrics,
         sort.column,
         &sticky,
         &hidden,
-        &app.columns.weights,
+        &app.queries.columns.weights,
     );
-    let labels = app.columns.labels;
+    let labels = app.queries.columns.labels;
     let inner = area.width.saturating_sub(TABLE_CHROME);
     let query_width = stable_query_width(inner, &sticky, &scroll, labels, sort.column);
     let (start, end) = visible_scroll_window(
         &scroll,
-        app.columns.offset,
+        app.queries.columns.offset,
         scroll_budget(inner, &sticky, labels, sort.column),
         labels,
         sort.column,
@@ -584,7 +588,8 @@ fn draw_queries(f: &mut Frame, app: &App, state: &mut TableState, area: Rect) ->
         .style(Style::default().add_modifier(Modifier::BOLD));
 
     let rows: Vec<TuiRow> = app
-        .rows
+        .queries
+        .visible
         .iter()
         .map(|r| {
             let watched = app.is_row_watched(r);
@@ -608,9 +613,9 @@ fn draw_queries(f: &mut Frame, app: &App, state: &mut TableState, area: Rect) ->
 
     let mut title = format!(
         " Queries · {} match{} of {} · {}",
-        app.rows.len(),
-        if app.rows.len() == 1 { "" } else { "es" },
-        app.rows_all.len(),
+        app.queries.visible.len(),
+        if app.queries.visible.len() == 1 { "" } else { "es" },
+        app.queries.all.len(),
         sort.summary()
     );
     if start > 0 || end < scroll.len() {
@@ -624,9 +629,9 @@ fn draw_queries(f: &mut Frame, app: &App, state: &mut TableState, area: Rect) ->
     }
     title.push(' ');
     let mut title_spans = vec![Span::styled(title, Style::default().fg(ACCENT))];
-    if app.queries_truncated {
+    if app.queries.truncated {
         title_spans.push(Span::styled(
-            format!("· ⚠ capped at {} (--max-rows) ", app.max_rows),
+            format!("· ⚠ capped at {} (--max-rows) ", app.config.max_rows),
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
@@ -662,10 +667,10 @@ fn draw_queries(f: &mut Frame, app: &App, state: &mut TableState, area: Rect) ->
         )
         .highlight_symbol(HIGHLIGHT_SYMBOL);
 
-    state.select(if app.rows.is_empty() {
+    state.select(if app.queries.visible.is_empty() {
         None
     } else {
-        Some(app.q_selected)
+        Some(app.queries.selected)
     });
     f.render_stateful_widget(table, area, state);
 
@@ -676,14 +681,15 @@ fn draw_queries(f: &mut Frame, app: &App, state: &mut TableState, area: Rect) ->
     // Header row plus the blank margin row that holds the horizontal rule.
     let body_height = table_inner.height.saturating_sub(2);
     let visible_rows = app
-        .rows
+        .queries
+        .visible
         .len()
         .saturating_sub(state.offset())
         .min(body_height as usize) as u16;
     draw_column_separators(f, area, &col_widths, visible_rows);
 
-    if app.rows.is_empty() {
-        let msg = if app.rows_all.is_empty() {
+    if app.queries.visible.is_empty() {
+        let msg = if app.queries.all.is_empty() {
             "No query statistics yet. Press r to refresh."
         } else {
             "No query matches the current filters. Press c to clear them or f to edit."
@@ -758,6 +764,7 @@ fn draw_sessions(f: &mut Frame, app: &App, state: &mut TableState, area: Rect) {
 
     let rows: Vec<TuiRow> = app
         .sessions
+        .items
         .iter()
         .map(|s| {
             TuiRow::new(vec![
@@ -807,14 +814,14 @@ fn draw_sessions(f: &mut Frame, app: &App, state: &mut TableState, area: Rect) {
         )
         .highlight_symbol("▸ ");
 
-    state.select(if app.sessions.is_empty() {
+    state.select(if app.sessions.items.is_empty() {
         None
     } else {
-        Some(app.s_selected)
+        Some(app.sessions.selected)
     });
     f.render_stateful_widget(table, area, state);
 
-    if app.sessions.is_empty() {
+    if app.sessions.items.is_empty() {
         overlay_message(f, area, "No sessions returned. Press r to refresh.");
     }
 }
@@ -835,6 +842,7 @@ fn draw_views(f: &mut Frame, app: &App, state: &mut TableState, area: Rect) {
 
     let rows: Vec<TuiRow> = app
         .views
+        .items
         .iter()
         .map(|v| {
             TuiRow::new(vec![
@@ -868,7 +876,7 @@ fn draw_views(f: &mut Frame, app: &App, state: &mut TableState, area: Rect) {
                 .title(Span::styled(
                     format!(
                         " Saved views · {} · {} ",
-                        app.views.len(),
+                        app.views.items.len(),
                         app.store.path().display()
                     ),
                     Style::default().fg(ACCENT),
@@ -881,14 +889,14 @@ fn draw_views(f: &mut Frame, app: &App, state: &mut TableState, area: Rect) {
         )
         .highlight_symbol("▸ ");
 
-    state.select(if app.views.is_empty() {
+    state.select(if app.views.items.is_empty() {
         None
     } else {
-        Some(app.v_selected)
+        Some(app.views.selected)
     });
     f.render_stateful_widget(table, area, state);
 
-    if app.views.is_empty() {
+    if app.views.items.is_empty() {
         overlay_message(
             f,
             area,
@@ -898,18 +906,19 @@ fn draw_views(f: &mut Frame, app: &App, state: &mut TableState, area: Rect) {
 }
 
 fn draw_footer(f: &mut Frame, app: &App, area: Rect, cols_overflow: bool) {
-    let status_style = if app.status_is_error {
+    let status_style = if app.banner.is_error {
         Style::default().fg(ERROR).add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(OK)
     };
-    let status = if app.status.is_empty() {
+    let status = if app.banner.text.is_empty() {
         "Ready — press ? for help".to_string()
     } else {
-        app.status.clone()
+        app.banner.text.clone()
     };
     let refreshed = app
-        .last_refresh
+        .refresh
+        .last_completed
         .map(|t| {
             format!(
                 "  ·  refreshed {}",
@@ -935,7 +944,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect, cols_overflow: bool) {
 fn footer_hints(app: &App, cols_overflow: bool) -> (&'static str, &'static str) {
     const GLOBAL: &str =
         "1-4/Tab · j/k · Enter · r refresh · A auto · I delay · W save · ? help · q quit";
-    match &app.popup {
+    match &app.modal.active {
         None => {
             let context = match app.tab {
                 Tab::Queries if cols_overflow => {
@@ -1136,11 +1145,11 @@ fn draw_popup(f: &mut Frame, app: &App, popup: &Popup) -> Option<u16> {
                 .iter()
                 .enumerate()
                 .map(|(index, col)| {
-                    let current = *col == app.sort.column;
+                    let current = *col == app.queries.sort.column;
                     let shown_direction = if index == *selected {
-                        direction.or_else(|| current.then_some(app.sort.desc))
+                        direction.or_else(|| current.then_some(app.queries.sort.desc))
                     } else if direction.is_none() && current {
-                        Some(app.sort.desc)
+                        Some(app.queries.sort.desc)
                     } else {
                         None
                     };
@@ -1149,11 +1158,11 @@ fn draw_popup(f: &mut Frame, app: &App, popup: &Popup) -> Option<u16> {
                         Some(false) => "▲",
                         None => " ",
                     };
-                    let label = format!("{arrow} {}", app.columns.labels.label(*col));
-                    let hidden = app.columns.hidden.contains(col);
+                    let label = format!("{arrow} {}", app.queries.columns.labels.label(*col));
+                    let hidden = app.queries.columns.hidden.contains(col);
                     let mark = if hidden {
                         "✕"
-                    } else if app.columns.sticky.contains(col) {
+                    } else if app.queries.columns.sticky.contains(col) {
                         "*"
                     } else {
                         " "
@@ -1173,7 +1182,7 @@ fn draw_popup(f: &mut Frame, app: &App, popup: &Popup) -> Option<u16> {
                     } else {
                         col.hint().unwrap_or("")
                     };
-                    let weight = app.columns.weights.get(col).copied().unwrap_or(0);
+                    let weight = app.queries.columns.weights.get(col).copied().unwrap_or(0);
                     let weight_label = weight_text(*col, weight);
                     ListItem::new(Line::from(vec![
                         Span::styled(format!("{label:<22}"), label_style),
@@ -1321,7 +1330,7 @@ fn draw_popup(f: &mut Frame, app: &App, popup: &Popup) -> Option<u16> {
         }
         Popup::RefreshInterval { value, error } => {
             let area = centered(f.area(), 70, 10);
-            let state = if app.auto_refresh { "on" } else { "off" };
+            let state = if app.refresh.enabled { "on" } else { "off" };
             let mut text = vec![
                 Line::from("How often the Queries/Sessions views refresh automatically."),
                 Line::from(""),
@@ -1674,7 +1683,7 @@ mod tests {
             direction,
             columns,
             ..
-        }) = &mut app.popup
+        }) = &mut app.modal.active
         else {
             panic!("sort popup is not open");
         };
@@ -1835,15 +1844,15 @@ mod tests {
         fx.app.handle_key(key(KeyCode::Down)); // Total time -> Calls (sticky)
         fx.app.handle_key(key(KeyCode::Down)); // Calls -> Mean time
         fx.app.handle_key(key(KeyCode::Enter));
-        assert_eq!(fx.app.sort.column, SortColumn::MeanTime);
-        assert!(fx.app.sort.desc);
-        assert!(fx.app.popup.is_none());
+        assert_eq!(fx.app.queries.sort.column, SortColumn::MeanTime);
+        assert!(fx.app.queries.sort.desc);
+        assert!(fx.app.modal.active.is_none());
     }
 
     #[test]
     fn sort_popup_orders_sort_key_then_sticky_then_rest() {
         fn popup_columns(app: &App) -> (Vec<SortColumn>, usize) {
-            match &app.popup {
+            match &app.modal.active {
                 Some(Popup::Sort {
                     columns, selected, ..
                 }) => (columns.clone(), *selected),
@@ -1905,18 +1914,19 @@ mod tests {
         fx.app.handle_key(key(KeyCode::Char('s')));
         fx.app.handle_key(key(KeyCode::Char('d')));
         assert!(
-            !fx.app.sort.desc,
+            !fx.app.queries.sort.desc,
             "d must reorder the table immediately as a preview"
         );
         assert!(
             fx.app
-                .rows
+                .queries
+                .visible
                 .windows(2)
                 .all(|pair| pair[0].mean_time_ms <= pair[1].mean_time_ms),
             "the preview should sort the rows ascending"
         );
         assert!(matches!(
-            fx.app.popup,
+            fx.app.modal.active,
             Some(Popup::Sort {
                 direction: Some(false),
                 ..
@@ -1924,12 +1934,12 @@ mod tests {
         ));
 
         fx.app.handle_key(key(KeyCode::Enter));
-        assert_eq!(fx.app.sort.column, SortColumn::MeanTime);
+        assert_eq!(fx.app.queries.sort.column, SortColumn::MeanTime);
         assert!(
-            !fx.app.sort.desc,
+            !fx.app.queries.sort.desc,
             "Enter must not toggle the direction again"
         );
-        assert!(fx.app.popup.is_none());
+        assert!(fx.app.modal.active.is_none());
     }
 
     #[test]
@@ -1947,17 +1957,18 @@ mod tests {
 
         fx.app.handle_key(key(KeyCode::Char('s')));
         fx.app.handle_key(key(KeyCode::Char('d')));
-        assert!(!fx.app.sort.desc);
+        assert!(!fx.app.queries.sort.desc);
 
         fx.app.handle_key(key(KeyCode::Esc));
         assert!(
-            fx.app.sort.desc,
+            fx.app.queries.sort.desc,
             "Esc should restore the original direction"
         );
-        assert!(fx.app.popup.is_none());
+        assert!(fx.app.modal.active.is_none());
         assert!(
             fx.app
-                .rows
+                .queries
+                .visible
                 .windows(2)
                 .all(|pair| pair[0].mean_time_ms >= pair[1].mean_time_ms),
             "the original ordering should be restored"
@@ -1973,8 +1984,8 @@ mod tests {
         assert!(full.contains("cols 1-2/13 ▶"));
 
         fx.app.handle_key(key(KeyCode::Char('L')));
-        assert_eq!(fx.app.columns.labels, ColumnLabels::Compact);
-        assert!(fx.app.status.contains("Column labels: compact"));
+        assert_eq!(fx.app.queries.columns.labels, ColumnLabels::Compact);
+        assert!(fx.app.banner.text.contains("Column labels: compact"));
 
         let compact = render(&mut fx, 95, 30);
         assert!(compact.contains("Schema/DB"));
@@ -1993,8 +2004,8 @@ mod tests {
         // The toggle also works while the sort popup is open.
         fx.app.handle_key(key(KeyCode::Char('s')));
         fx.app.handle_key(key(KeyCode::Char('L')));
-        assert_eq!(fx.app.columns.labels, ColumnLabels::Full);
-        assert!(fx.app.status.contains("Column labels: full"));
+        assert_eq!(fx.app.queries.columns.labels, ColumnLabels::Full);
+        assert!(fx.app.banner.text.contains("Column labels: full"));
     }
 
     #[test]
@@ -2054,17 +2065,17 @@ mod tests {
         let screen = render(&mut fx, 140, 40);
         assert!(screen.contains("Filters"));
         fx.app.handle_key(key(KeyCode::Enter));
-        assert_eq!(fx.app.filter.query_contains, "orders");
-        assert!(!fx.app.rows.is_empty());
-        assert!(fx.app.rows.iter().all(|r| r.query.contains("orders")));
+        assert_eq!(fx.app.queries.filter.query_contains, "orders");
+        assert!(!fx.app.queries.visible.is_empty());
+        assert!(fx.app.queries.visible.iter().all(|r| r.query.contains("orders")));
 
         // Save it under a name.
         fx.app.handle_key(ctrl('s'));
         type_text(&mut fx.app, "order drilldown");
         fx.app.handle_key(key(KeyCode::Enter));
-        assert_eq!(fx.app.views.len(), 1);
-        assert_eq!(fx.app.views[0].name, "order drilldown");
-        assert!(fx.app.status.contains("Saved view"));
+        assert_eq!(fx.app.views.items.len(), 1);
+        assert_eq!(fx.app.views.items[0].name, "order drilldown");
+        assert!(fx.app.banner.text.contains("Saved view"));
 
         // The saved view is listed, then applied from the Saved views tab.
         fx.app.handle_key(key(KeyCode::Char('3')));
@@ -2073,7 +2084,7 @@ mod tests {
         assert!(screen.contains("order drilldown") && screen.contains("query ~"));
         fx.app.handle_key(key(KeyCode::Enter));
         assert_eq!(fx.app.tab, Tab::Queries);
-        assert_eq!(fx.app.filter.query_contains, "orders");
+        assert_eq!(fx.app.queries.filter.query_contains, "orders");
 
         // Delete it.
         fx.app.handle_key(key(KeyCode::Char('3')));
@@ -2081,7 +2092,7 @@ mod tests {
         let screen = render(&mut fx, 140, 40);
         assert!(screen.contains("Delete the saved view"));
         fx.app.handle_key(key(KeyCode::Char('y')));
-        assert!(fx.app.views.is_empty());
+        assert!(fx.app.views.items.is_empty());
     }
 
     #[test]
@@ -2098,7 +2109,7 @@ mod tests {
         assert!(screen.contains("Query detail"));
         assert!(screen.contains("Digest:"));
         assert!(screen.contains("Rows examined (MySQL):"));
-        match &fx.app.popup {
+        match &fx.app.modal.active {
             Some(Popup::Detail { doc, .. }) => {
                 let lines = &doc.plain_lines();
                 assert!(lines.iter().any(|l| l.contains("Schema objects:")));
@@ -2131,7 +2142,7 @@ mod tests {
         );
         fx.app.handle_key(key(KeyCode::Enter));
         fx.app.handle_key(key(KeyCode::Char('x')));
-        match &fx.app.popup {
+        match &fx.app.modal.active {
             Some(Popup::Detail { doc, .. }) => {
                 let lines = &doc.plain_lines();
                 let query_at = lines
@@ -2160,7 +2171,7 @@ mod tests {
         let screen = render(&mut fx, 140, 40);
         assert!(screen.contains("Diagnosis"));
         assert!(screen.contains("Press x to run EXPLAIN"));
-        match &fx.app.popup {
+        match &fx.app.modal.active {
             Some(Popup::Detail { doc, .. }) => {
                 let lines = &doc.plain_lines();
                 assert!(lines.iter().any(|l| l.contains("Diagnosis")));
@@ -2184,7 +2195,7 @@ mod tests {
             screen.contains("% est. cost"),
             "plan lines should carry estimated-cost annotations"
         );
-        match &fx.app.popup {
+        match &fx.app.modal.active {
             Some(Popup::Detail { doc, .. }) => {
                 let lines = &doc.plain_lines();
                 // The colors as the renderer draws them.
@@ -2294,7 +2305,7 @@ mod tests {
         // Esc from the plan goes back to the query detail.
         fx.app.handle_key(key(KeyCode::Esc));
         assert!(!fx.app.is_plan_popup());
-        match &fx.app.popup {
+        match &fx.app.modal.active {
             Some(Popup::Detail {
                 kind: DetailKind::Query(_),
                 ..
@@ -2304,13 +2315,13 @@ mod tests {
 
         // Esc from the detail closes it.
         fx.app.handle_key(key(KeyCode::Esc));
-        assert!(fx.app.popup.is_none());
+        assert!(fx.app.modal.active.is_none());
 
         // EXPLAIN is deliberately scoped to an open query detail: x must do
         // nothing on the query list.
         fx.app.handle_key(key(KeyCode::Char('x')));
         assert!(
-            fx.app.popup.is_none(),
+            fx.app.modal.active.is_none(),
             "x on the query list must not open an EXPLAIN popup"
         );
     }
@@ -2319,13 +2330,13 @@ mod tests {
     fn mouse_wheel_scrolls_detail_and_help() {
         let mut fx = fixture();
         fx.app.handle_key(key(KeyCode::Enter));
-        let scroll_before = match &fx.app.popup {
+        let scroll_before = match &fx.app.modal.active {
             Some(Popup::Detail { scroll, .. }) => *scroll,
             _ => panic!("expected query detail"),
         };
         assert!(fx.app.handle_mouse(wheel(MouseEventKind::ScrollDown)));
         let screen = render(&mut fx, 140, 40);
-        let scroll_after = match &fx.app.popup {
+        let scroll_after = match &fx.app.modal.active {
             Some(Popup::Detail { scroll, .. }) => *scroll,
             _ => panic!("expected query detail"),
         };
@@ -2341,7 +2352,7 @@ mod tests {
 
         assert!(fx.app.handle_mouse(wheel(MouseEventKind::ScrollUp)));
         render(&mut fx, 140, 40);
-        match &fx.app.popup {
+        match &fx.app.modal.active {
             Some(Popup::Detail { scroll, .. }) => assert_eq!(*scroll, 0),
             _ => panic!("expected query detail"),
         }
@@ -2350,7 +2361,7 @@ mod tests {
         fx.app.handle_key(key(KeyCode::Char('?')));
         assert!(fx.app.handle_mouse(wheel(MouseEventKind::ScrollDown)));
         render(&mut fx, 140, 40);
-        match &fx.app.popup {
+        match &fx.app.modal.active {
             Some(Popup::Help { scroll }) => assert!(*scroll > 0),
             _ => panic!("expected help popup"),
         }
@@ -2373,7 +2384,7 @@ mod tests {
         fx.app.handle_key(key(KeyCode::Char('3')));
         assert!(fx.app.copy_payload_for_test().is_none());
         fx.app.handle_key(key(KeyCode::Char('y')));
-        assert!(fx.app.status.contains("No query text to copy"));
+        assert!(fx.app.banner.text.contains("No query text to copy"));
 
         fx.app.handle_key(key(KeyCode::Char('1')));
         fx.app.handle_key(key(KeyCode::Enter));
@@ -2404,24 +2415,24 @@ mod tests {
     #[test]
     fn mouse_wheel_moves_the_list_selection() {
         let mut fx = fixture();
-        assert_eq!(fx.app.q_selected, 0);
+        assert_eq!(fx.app.queries.selected, 0);
         assert!(fx.app.handle_mouse(wheel(MouseEventKind::ScrollDown)));
-        assert_eq!(fx.app.q_selected, 3);
+        assert_eq!(fx.app.queries.selected, 3);
         assert!(fx.app.handle_mouse(wheel(MouseEventKind::ScrollUp)));
-        assert_eq!(fx.app.q_selected, 0);
+        assert_eq!(fx.app.queries.selected, 0);
         // At the top, scrolling up changes nothing and should not redraw.
         assert!(!fx.app.handle_mouse(wheel(MouseEventKind::ScrollUp)));
 
         fx.app.handle_key(key(KeyCode::Char('2')));
-        assert!(fx.app.sessions_loaded);
+        assert!(fx.app.sessions.loaded);
         assert!(fx.app.handle_mouse(wheel(MouseEventKind::ScrollDown)));
-        assert_eq!(fx.app.s_selected, 3);
+        assert_eq!(fx.app.sessions.selected, 3);
         assert!(fx.app.handle_mouse(wheel(MouseEventKind::ScrollUp)));
-        assert_eq!(fx.app.s_selected, 0);
+        assert_eq!(fx.app.sessions.selected, 0);
 
         // Empty saved-views list: nothing to select.
         fx.app.handle_key(key(KeyCode::Char('3')));
-        assert!(fx.app.views.is_empty());
+        assert!(fx.app.views.items.is_empty());
         assert!(!fx.app.handle_mouse(wheel(MouseEventKind::ScrollDown)));
     }
 
@@ -2436,7 +2447,7 @@ mod tests {
         assert!(fx.app.has_cached_explain());
         let screen = render(&mut fx, 140, 40);
         assert!(screen.contains("Esc back"));
-        let first_doc = match &fx.app.popup {
+        let first_doc = match &fx.app.modal.active {
             Some(Popup::Detail { doc, .. }) => doc.clone(),
             _ => panic!("expected EXPLAIN popup"),
         };
@@ -2453,7 +2464,7 @@ mod tests {
         fx.app.handle_key(key(KeyCode::Down));
         fx.app.handle_key(key(KeyCode::Down));
         render(&mut fx, 140, 40);
-        let plan_scroll = match &fx.app.popup {
+        let plan_scroll = match &fx.app.modal.active {
             Some(Popup::Detail { scroll, .. }) => *scroll,
             _ => panic!("expected EXPLAIN popup"),
         };
@@ -2462,7 +2473,7 @@ mod tests {
         fx.app.handle_key(key(KeyCode::Esc));
         assert!(!fx.app.is_plan_popup());
         assert!(fx.app.has_cached_explain());
-        match &fx.app.popup {
+        match &fx.app.modal.active {
             Some(Popup::Detail {
                 doc,
                 kind: DetailKind::Query(_),
@@ -2474,11 +2485,11 @@ mod tests {
         fx.app.handle_key(key(KeyCode::Char('x')));
         assert!(fx.app.is_plan_popup());
         assert!(
-            fx.app.status.contains("restored from cache"),
+            fx.app.banner.text.contains("restored from cache"),
             "the second x should reuse the cached plan, status was {:?}",
-            fx.app.status
+            fx.app.banner.text
         );
-        match &fx.app.popup {
+        match &fx.app.modal.active {
             Some(Popup::Detail { doc, scroll, .. }) => {
                 assert_eq!(
                     doc, &first_doc,
@@ -2492,7 +2503,7 @@ mod tests {
         // Closing the detail discards the cache.
         fx.app.handle_key(key(KeyCode::Esc)); // plan -> detail
         fx.app.handle_key(key(KeyCode::Esc)); // detail -> list
-        assert!(fx.app.popup.is_none());
+        assert!(fx.app.modal.active.is_none());
         assert!(!fx.app.has_cached_explain());
     }
 
@@ -2512,11 +2523,11 @@ mod tests {
             },
         );
         assert_eq!(fx.app.tab, Tab::Sessions);
-        assert!(fx.app.sessions_loaded);
-        assert_eq!(fx.app.sort.column, SortColumn::MeanTime);
-        assert!(!fx.app.sort.desc);
-        assert!(fx.app.auto_refresh);
-        assert_eq!(fx.app.refresh_secs, 7);
+        assert!(fx.app.sessions.loaded);
+        assert_eq!(fx.app.queries.sort.column, SortColumn::MeanTime);
+        assert!(!fx.app.queries.sort.desc);
+        assert!(fx.app.refresh.enabled);
+        assert_eq!(fx.app.refresh.interval_secs, 7);
     }
 
     #[test]
@@ -2538,7 +2549,7 @@ mod tests {
         );
 
         fx.app.handle_key(key(KeyCode::Char('W')));
-        assert!(fx.app.status.contains("Settings saved"));
+        assert!(fx.app.banner.text.contains("Settings saved"));
         let saved = config::load(Some(&fx.config_path))
             .unwrap()
             .resolve(&config::Overrides::default())
@@ -2556,15 +2567,15 @@ mod tests {
         );
 
         fx.app.handle_key(ctrl('w'));
-        match &fx.app.popup {
+        match &fx.app.modal.active {
             Some(Popup::Confirm(crate::app::ConfirmAction::ResetSettings { .. })) => {}
             _ => panic!("expected reset-settings confirmation"),
         }
         let screen = render(&mut fx, 140, 40);
         assert!(screen.contains("Reset settings?"));
         fx.app.handle_key(key(KeyCode::Char('y')));
-        assert!(fx.app.status.contains("reset to defaults"));
-        assert!(fx.app.popup.is_none());
+        assert!(fx.app.banner.text.contains("reset to defaults"));
+        assert!(fx.app.modal.active.is_none());
 
         let defaults = config::load(Some(&fx.config_path))
             .unwrap()
@@ -2595,14 +2606,14 @@ mod tests {
 
         // Change two settings in the running TUI: auto-refresh and sort.
         fx.app.handle_key(key(KeyCode::Char('A')));
-        assert!(fx.app.auto_refresh);
+        assert!(fx.app.refresh.enabled);
         fx.app.handle_key(key(KeyCode::Char('s')));
         highlight_sort_column(&mut fx.app, SortColumn::MeanTime);
         fx.app.handle_key(key(KeyCode::Enter));
-        assert_eq!(fx.app.sort.column, SortColumn::MeanTime);
+        assert_eq!(fx.app.queries.sort.column, SortColumn::MeanTime);
 
         fx.app.handle_key(key(KeyCode::Char('W')));
-        assert!(fx.app.status.contains("Settings saved"));
+        assert!(fx.app.banner.text.contains("Settings saved"));
 
         let saved = config::load(Some(&fx.config_path))
             .unwrap()
@@ -2634,12 +2645,12 @@ mod tests {
         // A used to be swallowed by the sort popup, which made a later W save
         // only the sort change.
         fx.app.handle_key(key(KeyCode::Char('A')));
-        assert!(fx.app.auto_refresh);
-        assert!(matches!(fx.app.popup, Some(Popup::Sort { .. })));
+        assert!(fx.app.refresh.enabled);
+        assert!(matches!(fx.app.modal.active, Some(Popup::Sort { .. })));
 
         // W applies the highlighted column and saves both settings at once.
         fx.app.handle_key(key(KeyCode::Char('W')));
-        assert!(fx.app.popup.is_none());
+        assert!(fx.app.modal.active.is_none());
 
         let saved = config::load(Some(&fx.config_path))
             .unwrap()
@@ -2662,11 +2673,11 @@ mod tests {
 
         fx.app.handle_key(key(KeyCode::Enter)); // query detail
         fx.app.handle_key(key(KeyCode::Char('A')));
-        assert!(fx.app.auto_refresh);
-        assert!(matches!(fx.app.popup, Some(Popup::Detail { .. })));
+        assert!(fx.app.refresh.enabled);
+        assert!(matches!(fx.app.modal.active, Some(Popup::Detail { .. })));
 
         fx.app.handle_key(key(KeyCode::Char('W')));
-        assert!(matches!(fx.app.popup, Some(Popup::Detail { .. })));
+        assert!(matches!(fx.app.modal.active, Some(Popup::Detail { .. })));
         let saved = config::load(Some(&fx.config_path))
             .unwrap()
             .resolve(&config::Overrides::default())
@@ -2687,7 +2698,7 @@ mod tests {
         );
 
         fx.app.handle_key(key(KeyCode::Char('I')));
-        match &fx.app.popup {
+        match &fx.app.modal.active {
             Some(Popup::RefreshInterval { value, error }) => {
                 assert_eq!(value, "10");
                 assert!(error.is_none());
@@ -2701,9 +2712,9 @@ mod tests {
         fx.app.handle_key(ctrl('u'));
         type_text(&mut fx.app, "4");
         fx.app.handle_key(key(KeyCode::Enter));
-        assert!(fx.app.popup.is_none());
-        assert_eq!(fx.app.refresh_secs, 4);
-        assert!(fx.app.status.contains("every 4s"));
+        assert!(fx.app.modal.active.is_none());
+        assert_eq!(fx.app.refresh.interval_secs, 4);
+        assert!(fx.app.banner.text.contains("every 4s"));
 
         fx.app.handle_key(key(KeyCode::Char('W')));
         let saved = config::load(Some(&fx.config_path))
@@ -2730,8 +2741,8 @@ mod tests {
         type_text(&mut fx.app, "0");
         fx.app.handle_key(key(KeyCode::Enter));
 
-        assert_eq!(fx.app.refresh_secs, 9);
-        match &fx.app.popup {
+        assert_eq!(fx.app.refresh.interval_secs, 9);
+        match &fx.app.modal.active {
             Some(Popup::RefreshInterval {
                 error: Some(error), ..
             }) => assert!(error.contains("at least 1")),
@@ -2742,8 +2753,8 @@ mod tests {
 
         fx.app.handle_key(key(KeyCode::Backspace));
         fx.app.handle_key(key(KeyCode::Enter));
-        assert_eq!(fx.app.refresh_secs, 9);
-        match &fx.app.popup {
+        assert_eq!(fx.app.refresh.interval_secs, 9);
+        match &fx.app.modal.active {
             Some(Popup::RefreshInterval {
                 error: Some(error), ..
             }) => assert!(error.contains("whole number")),
@@ -2751,8 +2762,8 @@ mod tests {
         }
 
         fx.app.handle_key(key(KeyCode::Esc));
-        assert!(fx.app.popup.is_none());
-        assert_eq!(fx.app.refresh_secs, 9);
+        assert!(fx.app.modal.active.is_none());
+        assert_eq!(fx.app.refresh.interval_secs, 9);
     }
 
     #[test]
@@ -2771,8 +2782,8 @@ mod tests {
         type_text(&mut fx.app, "7");
         fx.app.handle_key(key(KeyCode::Char('W')));
 
-        assert!(fx.app.popup.is_none());
-        assert_eq!(fx.app.refresh_secs, 7);
+        assert!(fx.app.modal.active.is_none());
+        assert_eq!(fx.app.refresh.interval_secs, 7);
         let saved = config::load(Some(&fx.config_path))
             .unwrap()
             .resolve(&config::Overrides::default())
@@ -2796,9 +2807,9 @@ mod tests {
         type_text(&mut fx.app, "3");
         fx.app.handle_key(key(KeyCode::Enter));
 
-        assert!(!fx.app.auto_refresh);
-        assert_eq!(fx.app.refresh_secs, 3);
-        assert!(fx.app.status.contains("press A"));
+        assert!(!fx.app.refresh.enabled);
+        assert_eq!(fx.app.refresh.interval_secs, 3);
+        assert!(fx.app.banner.text.contains("press A"));
     }
 
     #[test]
@@ -2852,15 +2863,15 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(!fx.app.auto_refresh);
-        assert_eq!(fx.app.refresh_secs, 1);
+        assert!(!fx.app.refresh.enabled);
+        assert_eq!(fx.app.refresh.interval_secs, 1);
         assert!(!fx.app.tick());
 
-        fx.app.refresh_secs = 0;
-        fx.app.auto_refresh = false;
+        fx.app.refresh.interval_secs = 0;
+        fx.app.refresh.enabled = false;
         fx.app.handle_key(key(KeyCode::Char('A')));
-        assert!(!fx.app.auto_refresh);
-        assert!(fx.app.status.contains("unavailable"));
+        assert!(!fx.app.refresh.enabled);
+        assert!(fx.app.banner.text.contains("unavailable"));
     }
 
     #[test]
@@ -2892,7 +2903,7 @@ mod tests {
         // The intentionally long query is second when sorted by total time.
         fx.app.handle_key(key(KeyCode::Down));
         fx.app.handle_key(key(KeyCode::Enter));
-        let detail_len = match &fx.app.popup {
+        let detail_len = match &fx.app.modal.active {
             Some(Popup::Detail { doc, .. }) => doc.lines.len(),
             _ => panic!("expected long query detail"),
         };
@@ -2939,7 +2950,7 @@ mod tests {
         );
 
         fx.app.handle_key(key(KeyCode::Char('x')));
-        let plan_len = match &fx.app.popup {
+        let plan_len = match &fx.app.modal.active {
             Some(Popup::Detail { doc, .. }) => doc.lines.len(),
             _ => panic!("expected long EXPLAIN popup"),
         };
@@ -2971,7 +2982,7 @@ mod tests {
     fn sessions_tab_renders_live_rows() {
         let mut fx = fixture();
         fx.app.handle_key(key(KeyCode::Char('2')));
-        assert!(fx.app.sessions_loaded);
+        assert!(fx.app.sessions.loaded);
         let screen = render(&mut fx, 140, 40);
         assert!(screen.contains("Sessions ·"));
         assert!(screen.contains("queue_worker"));
@@ -3045,7 +3056,7 @@ mod tests {
         }
         let end = render(&mut fx, 95, 30);
         assert_eq!(
-            fx.app.columns.offset, 10,
+            fx.app.queries.columns.offset, 10,
             "offset clamps to the last window"
         );
         assert!(end.contains("cols 11-13/13 ◀"));
@@ -3062,7 +3073,7 @@ mod tests {
             fx.app.handle_key(key(KeyCode::Left));
         }
         let start = render(&mut fx, 95, 30);
-        assert_eq!(fx.app.columns.offset, 0);
+        assert_eq!(fx.app.queries.columns.offset, 0);
         assert!(start.contains("cols 1-2/13 ▶"));
 
         // Widening the terminal makes everything fit, so the offset snaps back.
@@ -3071,7 +3082,7 @@ mod tests {
         }
         let _ = render(&mut fx, 95, 30);
         let resized = render(&mut fx, 260, 30);
-        assert_eq!(fx.app.columns.offset, 0);
+        assert_eq!(fx.app.queries.columns.offset, 0);
         assert!(!resized.contains('◀'));
         assert!(!resized.contains('▶'));
         // With everything visible, neither the title nor the footer advertises
@@ -3080,17 +3091,17 @@ mod tests {
         assert!(!resized.contains("←→ cols"));
 
         // Pure geometry checks.
-        let sticky = fx.app.columns.sticky.clone();
+        let sticky = fx.app.queries.columns.sticky.clone();
         let scroll = scroll_columns_for(
             Metrics::ALL,
-            fx.app.sort.column,
+            fx.app.queries.sort.column,
             &sticky,
             &[],
-            &fx.app.columns.weights,
+            &fx.app.queries.columns.weights,
         );
         assert_eq!(scroll.len(), 13);
-        let labels = fx.app.columns.labels;
-        let sort = fx.app.sort.column;
+        let labels = fx.app.queries.columns.labels;
+        let sort = fx.app.queries.sort.column;
         let offset_at = |width: u16| {
             let inner = width.saturating_sub(TABLE_CHROME);
             max_scroll_offset(
@@ -3195,7 +3206,7 @@ mod tests {
     fn hidden_columns_render_their_real_values() {
         let mut fx = fixture();
         let fixed = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
-        let row = &mut fx.app.rows[0];
+        let row = &mut fx.app.queries.visible[0];
         row.max_time_ms = Some(2_312.7);
         row.no_index_used = Some(12_004);
         row.blocks_touched = Some(5_154_249);
@@ -3229,21 +3240,21 @@ mod tests {
         highlight_sort_column(&mut fx.app, SortColumn::MeanTime);
         fx.app.handle_key(key(KeyCode::Char(' ')));
 
-        assert_eq!(fx.app.sort.column, SortColumn::TotalTime);
-        assert!(fx.app.columns.sticky.contains(&SortColumn::MeanTime));
-        assert!(matches!(fx.app.popup, Some(Popup::Sort { .. })));
-        assert!(fx.app.status.contains("Pinned Mean time"));
+        assert_eq!(fx.app.queries.sort.column, SortColumn::TotalTime);
+        assert!(fx.app.queries.columns.sticky.contains(&SortColumn::MeanTime));
+        assert!(matches!(fx.app.modal.active, Some(Popup::Sort { .. })));
+        assert!(fx.app.banner.text.contains("Pinned Mean time"));
 
         fx.app.handle_key(key(KeyCode::Char(' ')));
-        assert!(!fx.app.columns.sticky.contains(&SortColumn::MeanTime));
-        assert!(fx.app.status.contains("Unpinned Mean time"));
+        assert!(!fx.app.queries.columns.sticky.contains(&SortColumn::MeanTime));
+        assert!(fx.app.banner.text.contains("Unpinned Mean time"));
 
         // Query cannot be pinned: it is always visible.
         highlight_sort_column(&mut fx.app, SortColumn::Query);
-        let before = fx.app.columns.sticky.clone();
+        let before = fx.app.queries.columns.sticky.clone();
         fx.app.handle_key(key(KeyCode::Char(' ')));
-        assert_eq!(fx.app.columns.sticky, before);
-        assert!(fx.app.status.contains("always pinned"));
+        assert_eq!(fx.app.queries.columns.sticky, before);
+        assert!(fx.app.banner.text.contains("always pinned"));
     }
 
     #[test]
@@ -3321,12 +3332,12 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(fx.app.sort.column, SortColumn::TotalTime);
-        assert!(fx.app.sort.desc);
+        assert_eq!(fx.app.queries.sort.column, SortColumn::TotalTime);
+        assert!(fx.app.queries.sort.desc);
         assert!(
-            fx.app.status.contains("not available"),
+            fx.app.banner.text.contains("not available"),
             "status should explain the fallback: {}",
-            fx.app.status
+            fx.app.banner.text
         );
     }
 
@@ -3347,7 +3358,7 @@ mod tests {
         fx.app.handle_key(key(KeyCode::Char('s')));
         highlight_sort_column(&mut fx.app, SortColumn::MeanTime);
         fx.app.handle_key(key(KeyCode::Enter));
-        assert_eq!(fx.app.sort.column, SortColumn::MeanTime);
+        assert_eq!(fx.app.queries.sort.column, SortColumn::MeanTime);
 
         let screen = render(&mut fx, 95, 30);
         let mean = header_x(&screen, "Mean");
@@ -3376,13 +3387,13 @@ mod tests {
         // The popup starts on the active sort column (Total time).
         fx.app.handle_key(key(KeyCode::Char('s')));
         fx.app.handle_key(key(KeyCode::Char('h')));
-        assert!(fx.app.columns.hidden.is_empty());
-        assert!(fx.app.status.contains("sort column"));
+        assert!(fx.app.queries.columns.hidden.is_empty());
+        assert!(fx.app.banner.text.contains("sort column"));
 
         // Mass hide also leaves the sort column visible.
         fx.app.handle_key(key(KeyCode::Char('H')));
-        assert!(!fx.app.columns.hidden.contains(&SortColumn::TotalTime));
-        assert_eq!(fx.app.columns.hidden.len(), 13);
+        assert!(!fx.app.queries.columns.hidden.contains(&SortColumn::TotalTime));
+        assert_eq!(fx.app.queries.columns.hidden.len(), 13);
         fx.app.handle_key(key(KeyCode::Esc));
 
         let screen = render(&mut fx, 140, 30);
@@ -3398,11 +3409,11 @@ mod tests {
         highlight_sort_column(&mut fx.app, SortColumn::MeanTime);
         fx.app.handle_key(key(KeyCode::Char('d')));
         assert_eq!(
-            fx.app.sort.column,
+            fx.app.queries.sort.column,
             SortColumn::MeanTime,
             "d selects the highlighted column"
         );
-        assert!(!fx.app.sort.desc, "d flips its direction");
+        assert!(!fx.app.queries.sort.desc, "d flips its direction");
 
         // Tall enough that the popup does not cover the table header row.
         let selected = render(&mut fx, 95, 60);
@@ -3414,7 +3425,7 @@ mod tests {
         // Moving to another row to pin or hide it must not change the sort.
         highlight_sort_column(&mut fx.app, SortColumn::MaxTime);
         assert_eq!(
-            fx.app.sort.column,
+            fx.app.queries.sort.column,
             SortColumn::MeanTime,
             "navigation must not select a new sort column"
         );
@@ -3432,17 +3443,17 @@ mod tests {
 
         // Pinning or hiding the highlighted row must not change the sort.
         fx.app.handle_key(key(KeyCode::Char(' ')));
-        assert!(fx.app.columns.sticky.contains(&SortColumn::MaxTime));
-        assert_eq!(fx.app.sort.column, SortColumn::MeanTime);
+        assert!(fx.app.queries.columns.sticky.contains(&SortColumn::MaxTime));
+        assert_eq!(fx.app.queries.sort.column, SortColumn::MeanTime);
 
         fx.app.handle_key(key(KeyCode::Char(' '))); // unpin it again
         fx.app.handle_key(key(KeyCode::Char('h')));
-        assert_eq!(fx.app.sort.column, SortColumn::MeanTime);
-        assert!(fx.app.columns.hidden.contains(&SortColumn::MaxTime));
+        assert_eq!(fx.app.queries.sort.column, SortColumn::MeanTime);
+        assert!(fx.app.queries.columns.hidden.contains(&SortColumn::MaxTime));
 
         // Esc still reverts the sort made with d.
         fx.app.handle_key(key(KeyCode::Esc));
-        assert_eq!(fx.app.sort.column, SortColumn::TotalTime);
+        assert_eq!(fx.app.queries.sort.column, SortColumn::TotalTime);
     }
 
     #[test]
@@ -3451,20 +3462,20 @@ mod tests {
         fx.app.handle_key(key(KeyCode::Char('s')));
         highlight_sort_column(&mut fx.app, SortColumn::MaxTime);
         fx.app.handle_key(key(KeyCode::Char('h')));
-        assert_eq!(fx.app.columns.hidden, vec![SortColumn::MaxTime]);
+        assert_eq!(fx.app.queries.columns.hidden, vec![SortColumn::MaxTime]);
 
         // `d` selects the column immediately, so it is shown again.
         fx.app.handle_key(key(KeyCode::Char('d')));
-        assert_eq!(fx.app.sort.column, SortColumn::MaxTime);
+        assert_eq!(fx.app.queries.sort.column, SortColumn::MaxTime);
         assert!(
-            fx.app.columns.hidden.is_empty(),
+            fx.app.queries.columns.hidden.is_empty(),
             "selecting a hidden column with d shows it"
         );
 
         fx.app.handle_key(key(KeyCode::Enter));
-        assert_eq!(fx.app.sort.column, SortColumn::MaxTime);
+        assert_eq!(fx.app.queries.sort.column, SortColumn::MaxTime);
         assert!(
-            fx.app.columns.hidden.is_empty(),
+            fx.app.queries.columns.hidden.is_empty(),
             "the sort column cannot stay hidden"
         );
 
@@ -3489,8 +3500,8 @@ mod tests {
         fx.app.handle_key(key(KeyCode::Char('s')));
         highlight_sort_column(&mut fx.app, SortColumn::MeanTime);
         fx.app.handle_key(key(KeyCode::Char('h')));
-        assert_eq!(fx.app.columns.hidden, vec![SortColumn::MeanTime]);
-        assert!(fx.app.status.contains("Hid Mean time"));
+        assert_eq!(fx.app.queries.columns.hidden, vec![SortColumn::MeanTime]);
+        assert!(fx.app.banner.text.contains("Hid Mean time"));
         fx.app.handle_key(key(KeyCode::Esc));
 
         let buffer = render_buffer(&mut fx, 140, 30);
@@ -3543,8 +3554,8 @@ mod tests {
         fx.app.handle_key(key(KeyCode::Char('s')));
         highlight_sort_column(&mut fx.app, SortColumn::Query);
         fx.app.handle_key(key(KeyCode::Char('h')));
-        assert!(fx.app.columns.hidden.is_empty());
-        assert!(fx.app.status.contains("cannot be hidden"));
+        assert!(fx.app.queries.columns.hidden.is_empty());
+        assert!(fx.app.banner.text.contains("cannot be hidden"));
     }
 
     #[test]
@@ -3554,8 +3565,8 @@ mod tests {
         fx.app.handle_key(key(KeyCode::Char('s')));
         highlight_sort_column(&mut fx.app, SortColumn::Calls);
         fx.app.handle_key(key(KeyCode::Char('h')));
-        assert!(fx.app.columns.hidden.is_empty());
-        assert!(fx.app.status.contains("pinned"));
+        assert!(fx.app.queries.columns.hidden.is_empty());
+        assert!(fx.app.banner.text.contains("pinned"));
         fx.app.handle_key(key(KeyCode::Esc));
 
         let screen = render(&mut fx, 140, 30);
@@ -3572,7 +3583,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(fx.app.columns.hidden, vec![SortColumn::MaxTime]);
+        assert_eq!(fx.app.queries.columns.hidden, vec![SortColumn::MaxTime]);
         let screen = render(&mut fx, 200, 30);
         assert!(header_has(&screen, "Calls"), "pinned wins over hidden");
         assert!(!header_has(&screen, "Max"));
@@ -3602,9 +3613,9 @@ mod tests {
         let mut fx = fixture();
         let hideable = hideable_columns(
             Metrics::ALL,
-            fx.app.sort.column,
-            &fx.app.columns.sticky,
-            &fx.app.columns.weights,
+            fx.app.queries.sort.column,
+            &fx.app.queries.columns.sticky,
+            &fx.app.queries.columns.weights,
         );
         assert_eq!(hideable.len(), 13);
         assert!(!hideable.contains(&SortColumn::Calls));
@@ -3614,23 +3625,23 @@ mod tests {
 
         // Nothing hidden: H hides every hideable column.
         fx.app.handle_key(key(KeyCode::Char('H')));
-        assert_eq!(fx.app.columns.hidden, hideable);
-        assert!(fx.app.status.contains("Hid all 13"));
+        assert_eq!(fx.app.queries.columns.hidden, hideable);
+        assert!(fx.app.banner.text.contains("Hid all 13"));
 
         // Everything hideable is hidden: H shows them all again.
         fx.app.handle_key(key(KeyCode::Char('H')));
-        assert!(fx.app.columns.hidden.is_empty());
-        assert!(fx.app.status.contains("Unhid all"));
+        assert!(fx.app.queries.columns.hidden.is_empty());
+        assert!(fx.app.banner.text.contains("Unhid all"));
 
         // A single hidden column is enough for H to hide all the rest.
         highlight_sort_column(&mut fx.app, SortColumn::MeanTime);
         fx.app.handle_key(key(KeyCode::Char('h')));
-        assert_eq!(fx.app.columns.hidden.len(), 1);
+        assert_eq!(fx.app.queries.columns.hidden.len(), 1);
         fx.app.handle_key(key(KeyCode::Char('H')));
-        assert_eq!(fx.app.columns.hidden, hideable);
+        assert_eq!(fx.app.queries.columns.hidden, hideable);
 
         fx.app.handle_key(key(KeyCode::Char('H')));
-        assert!(fx.app.columns.hidden.is_empty());
+        assert!(fx.app.queries.columns.hidden.is_empty());
 
         fx.app.handle_key(key(KeyCode::Esc));
         let screen = render(&mut fx, 140, 30);
@@ -3649,8 +3660,8 @@ mod tests {
         assert!(header_x(&before, "Mean") < header_x(&before, "Schema"));
 
         fx.app.handle_key(key(KeyCode::Char('+')));
-        assert_eq!(fx.app.columns.weights.get(&SortColumn::Schema), Some(&1));
-        assert!(fx.app.status.contains("weight +1"));
+        assert_eq!(fx.app.queries.columns.weights.get(&SortColumn::Schema), Some(&1));
+        assert!(fx.app.banner.text.contains("weight +1"));
         let after = render(&mut fx, 160, 60);
         assert!(
             header_x(&after, "Schema") < header_x(&after, "Mean"),
@@ -3658,12 +3669,12 @@ mod tests {
         );
 
         fx.app.handle_key(key(KeyCode::Char('=')));
-        assert_eq!(fx.app.columns.weights.get(&SortColumn::Schema), Some(&2));
+        assert_eq!(fx.app.queries.columns.weights.get(&SortColumn::Schema), Some(&2));
 
         fx.app.handle_key(key(KeyCode::Char('-')));
         fx.app.handle_key(key(KeyCode::Char('_')));
-        assert!(!fx.app.columns.weights.contains_key(&SortColumn::Schema));
-        assert!(fx.app.status.contains("reset to 0"));
+        assert!(!fx.app.queries.columns.weights.contains_key(&SortColumn::Schema));
+        assert!(fx.app.banner.text.contains("reset to 0"));
     }
 
     #[test]
@@ -3676,15 +3687,15 @@ mod tests {
         assert!(header_x(&before, "Mean") < header_x(&before, "Schema"));
 
         fx.app.handle_key(key(KeyCode::Char('5')));
-        assert_eq!(fx.app.columns.weights.get(&SortColumn::Schema), Some(&5));
+        assert_eq!(fx.app.queries.columns.weights.get(&SortColumn::Schema), Some(&5));
         assert!(
-            fx.app.status.contains("Schema / database weight set to 5"),
+            fx.app.banner.text.contains("Schema / database weight set to 5"),
             "status: {}",
-            fx.app.status
+            fx.app.banner.text
         );
         let Some(Popup::Sort {
             selected, columns, ..
-        }) = &fx.app.popup
+        }) = &fx.app.modal.active
         else {
             panic!("sort popup closed");
         };
@@ -3697,19 +3708,20 @@ mod tests {
 
         // 0 clears the weight and restores the default position.
         fx.app.handle_key(key(KeyCode::Char('0')));
-        assert!(!fx.app.columns.weights.contains_key(&SortColumn::Schema));
+        assert!(!fx.app.queries.columns.weights.contains_key(&SortColumn::Schema));
         assert!(
             fx.app
-                .status
+                .banner
+                .text
                 .contains("Schema / database weight reset to 0")
         );
 
         // Query stays unweighted.
         highlight_sort_column(&mut fx.app, SortColumn::Query);
         fx.app.handle_key(key(KeyCode::Char('9')));
-        assert!(!fx.app.columns.weights.contains_key(&SortColumn::Query));
-        assert!(fx.app.status.contains("Query is always first"));
-        assert!(matches!(fx.app.popup, Some(Popup::Sort { .. })));
+        assert!(!fx.app.queries.columns.weights.contains_key(&SortColumn::Query));
+        assert!(fx.app.banner.text.contains("Query is always first"));
+        assert!(matches!(fx.app.modal.active, Some(Popup::Sort { .. })));
     }
 
     #[test]
@@ -3722,7 +3734,7 @@ mod tests {
             fx.app.handle_key(key(key_code));
             let Some(Popup::Sort {
                 selected, columns, ..
-            }) = &fx.app.popup
+            }) = &fx.app.modal.active
             else {
                 panic!("sort popup closed");
             };
@@ -3735,7 +3747,7 @@ mod tests {
         let mut fx = fixture();
         fx.app.handle_key(key(KeyCode::Char('s')));
 
-        let last = match &fx.app.popup {
+        let last = match &fx.app.modal.active {
             Some(Popup::Sort { columns, .. }) => columns.last().copied(),
             _ => panic!("sort popup is not open"),
         };
@@ -3743,8 +3755,8 @@ mod tests {
 
         highlight_sort_column(&mut fx.app, SortColumn::Query);
         fx.app.handle_key(key(KeyCode::Char('+')));
-        assert!(!fx.app.columns.weights.contains_key(&SortColumn::Query));
-        assert!(fx.app.status.contains("always first"));
+        assert!(!fx.app.queries.columns.weights.contains_key(&SortColumn::Query));
+        assert!(fx.app.banner.text.contains("always first"));
 
         let screen = render(&mut fx, 160, 60);
         assert!(screen.contains("w=—"));
@@ -3799,7 +3811,7 @@ mod tests {
     fn weights_are_saved_by_w_even_when_unavailable() {
         let mut fx = fixture_engine(SourceProfile::server(Engine::MySql));
         // Blocks touched is not available on MySQL, but its weight must survive.
-        fx.app.columns.weights.insert(SortColumn::BlocksTouched, 7);
+        fx.app.queries.columns.weights.insert(SortColumn::BlocksTouched, 7);
         fx.app.handle_key(key(KeyCode::Char('s')));
         highlight_sort_column(&mut fx.app, SortColumn::Schema);
         fx.app.handle_key(key(KeyCode::Char('+')));
@@ -3894,18 +3906,18 @@ mod tests {
         let started = std::time::Instant::now();
         let mut fx = slow_fixture(300);
         assert!(started.elapsed() < std::time::Duration::from_millis(200));
-        assert!(fx.app.rows.is_empty());
+        assert!(fx.app.queries.visible.is_empty());
         assert!(fx.app.has_pending());
-        assert!(fx.app.status.contains("Loading query digests"));
+        assert!(fx.app.banner.text.contains("Loading query digests"));
         // The screen can be drawn while loading.
         render(&mut fx, 120, 30);
 
         settle(&mut fx.app);
-        assert!(!fx.app.rows.is_empty());
+        assert!(!fx.app.queries.visible.is_empty());
         assert!(
-            fx.app.status.contains("query digests loaded"),
+            fx.app.banner.text.contains("query digests loaded"),
             "{}",
-            fx.app.status
+            fx.app.banner.text
         );
     }
 
@@ -3914,7 +3926,7 @@ mod tests {
         let mut fx = slow_fixture(1_000);
         let started = std::time::Instant::now();
         fx.app.handle_key(key(KeyCode::Char('?')));
-        assert!(matches!(fx.app.popup, Some(Popup::Help { .. })));
+        assert!(matches!(fx.app.modal.active, Some(Popup::Help { .. })));
         fx.app.handle_key(key(KeyCode::Esc));
         // A second refresh while one is pending is coalesced, not queued.
         fx.app.handle_key(key(KeyCode::Char('r')));
@@ -3929,7 +3941,7 @@ mod tests {
         settle(&mut fx.app);
         fx.app.handle_key(key(KeyCode::Enter));
         settle(&mut fx.app);
-        let Some(Popup::Detail { doc, .. }) = &fx.app.popup else {
+        let Some(Popup::Detail { doc, .. }) = &fx.app.modal.active else {
             panic!("query detail expected");
         };
         let lines = doc.plain_lines();
@@ -3940,10 +3952,10 @@ mod tests {
             !fx.app.is_plan_popup(),
             "plan must not block the key handler"
         );
-        assert!(fx.app.status.contains("Running EXPLAIN"));
+        assert!(fx.app.banner.text.contains("Running EXPLAIN"));
         // Pressing x again does not queue a second EXPLAIN.
         fx.app.handle_key(key(KeyCode::Char('x')));
-        assert!(fx.app.status.contains("already running"));
+        assert!(fx.app.banner.text.contains("already running"));
 
         settle(&mut fx.app);
         assert!(fx.app.is_plan_popup());
@@ -3964,20 +3976,20 @@ mod tests {
         settle(&mut fx.app);
         fx.app.handle_key(key(KeyCode::Char('x')));
         fx.app.handle_key(key(KeyCode::Esc));
-        assert!(fx.app.popup.is_none());
+        assert!(fx.app.modal.active.is_none());
         assert!(!fx.app.has_pending());
 
         // The late plan must not pop up over the main screen.
         std::thread::sleep(std::time::Duration::from_millis(300));
         fx.app.poll_db();
-        assert!(fx.app.popup.is_none());
+        assert!(fx.app.modal.active.is_none());
         assert!(!fx.app.has_cached_explain());
     }
 
     // ------------------------------------------- render feedback (Clamped)
 
     fn detail_scroll(app: &App) -> u16 {
-        match &app.popup {
+        match &app.modal.active {
             Some(Popup::Detail { scroll, .. }) => *scroll,
             _ => panic!("detail expected"),
         }
@@ -4008,7 +4020,7 @@ mod tests {
     #[test]
     fn table_scroll_offset_lives_in_view_state_between_frames() {
         let mut fx = fixture();
-        let n = fx.app.rows.len();
+        let n = fx.app.queries.visible.len();
         // A short screen so the list must scroll: go to the end, then one up.
         fx.app.handle_key(key(KeyCode::End));
         render(&mut fx, 140, 16);
@@ -4029,18 +4041,19 @@ mod tests {
     #[test]
     fn rates_appear_after_the_second_refresh() {
         let mut fx = fixture();
-        assert!(fx.app.rows.iter().all(|row| row.interval.is_none()));
-        assert_eq!(fx.app.rate_window, None);
+        assert!(fx.app.queries.visible.iter().all(|row| row.interval.is_none()));
+        assert_eq!(fx.app.queries.rate_window, None);
 
         // Demo counters grow with wall time; leave a measurable window.
         std::thread::sleep(std::time::Duration::from_millis(300));
         fx.app.handle_key(key(KeyCode::Char('r')));
-        let window = fx.app.rate_window.expect("second snapshot sets the window");
+        let window = fx.app.queries.rate_window.expect("second snapshot sets the window");
         assert!(window >= std::time::Duration::from_millis(300));
-        assert!(fx.app.rows.iter().all(|row| row.interval.is_some()));
+        assert!(fx.app.queries.visible.iter().all(|row| row.interval.is_some()));
         assert!(
             fx.app
-                .rows
+                .queries
+                .visible
                 .iter()
                 .any(|row| row.interval.unwrap().calls_per_sec() > 0.0)
         );
@@ -4052,7 +4065,7 @@ mod tests {
         );
 
         // Sorting by Time/s puts the busiest statement first.
-        fx.app.sort = SortSpec {
+        fx.app.queries.sort = SortSpec {
             column: SortColumn::TimePerSec,
             desc: true,
         };
@@ -4060,13 +4073,14 @@ mod tests {
         let busiest = |row: &QueryRow| row.interval.unwrap().time_per_sec();
         assert!(
             fx.app
-                .rows
+                .queries
+                .visible
                 .windows(2)
                 .all(|w| busiest(&w[0]) >= busiest(&w[1]))
         );
 
         fx.app.handle_key(key(KeyCode::Enter));
-        let Some(Popup::Detail { doc, .. }) = &fx.app.popup else {
+        let Some(Popup::Detail { doc, .. }) = &fx.app.modal.active else {
             panic!("query detail expected");
         };
         assert!(
@@ -4084,7 +4098,7 @@ mod tests {
         let seeds = qprof_db::demo::demo_seed_history(now_ts);
         fx.app
             .store
-            .seed_demo(fx.app.history_target_id.unwrap(), &seeds, now_ts)
+            .seed_demo(fx.app.history.target_id.unwrap(), &seeds, now_ts)
             .unwrap();
         fx.app.reload_history_summaries();
 
@@ -4122,7 +4136,7 @@ mod tests {
         fx.app.handle_key(key(KeyCode::Enter));
         assert!(!fx.app.is_plan_popup());
         assert!(matches!(
-            fx.app.popup,
+            fx.app.modal.active,
             Some(Popup::Detail {
                 kind: DetailKind::HistoryPlan,
                 ..
@@ -4134,11 +4148,11 @@ mod tests {
         assert!(plan_diff.contains("Stored plan:"));
         // Pressing x inside a historical plan must not confuse it with live EXPLAIN.
         fx.app.handle_key(key(KeyCode::Char('x')));
-        assert!(fx.app.status.contains("stored plan version"));
+        assert!(fx.app.banner.text.contains("stored plan version"));
 
         // Esc returns to the Timeline popup, and Tab switches to Segments.
         fx.app.handle_key(key(KeyCode::Esc));
-        assert!(matches!(fx.app.popup, Some(Popup::History(_))));
+        assert!(matches!(fx.app.modal.active, Some(Popup::History(_))));
         fx.app.handle_key(key(KeyCode::Tab));
         let segs_screen = render(&mut fx, 140, 40);
         assert!(segs_screen.contains("Counter reset"));
@@ -4153,16 +4167,16 @@ mod tests {
 
         // Esc closes the Timeline popup back to the History tab.
         fx.app.handle_key(key(KeyCode::Esc));
-        assert!(fx.app.popup.is_none());
+        assert!(fx.app.modal.active.is_none());
 
         // From Queries -> Query Detail -> `t` opens Timeline -> Esc returns to Detail.
         fx.app.handle_key(key(KeyCode::Char('1')));
         fx.app.handle_key(key(KeyCode::Enter));
-        assert!(matches!(fx.app.popup, Some(Popup::Detail { .. })));
+        assert!(matches!(fx.app.modal.active, Some(Popup::Detail { .. })));
         fx.app.handle_key(key(KeyCode::Char('t')));
-        assert!(matches!(fx.app.popup, Some(Popup::History(_))));
+        assert!(matches!(fx.app.modal.active, Some(Popup::History(_))));
         fx.app.handle_key(key(KeyCode::Esc));
-        assert!(matches!(fx.app.popup, Some(Popup::Detail { .. })));
+        assert!(matches!(fx.app.modal.active, Some(Popup::Detail { .. })));
     }
 
     #[test]
@@ -4209,11 +4223,11 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(fx.app.stale_since.is_some());
+        assert!(fx.app.refresh.stale_since.is_some());
         // Even after another UI action replaces the footer status line,
         // the header continues to show the STALE badge.
         fx.app.handle_key(key(KeyCode::Char('A')));
-        assert!(!fx.app.status_is_error);
+        assert!(!fx.app.banner.is_error);
         let screen = render(&mut fx, 140, 40);
         assert!(screen.contains("STALE (refresh failed)"));
     }
@@ -4256,7 +4270,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(fx.app.queries_truncated);
+        assert!(fx.app.queries.truncated);
         let screen = render(&mut fx, 140, 40);
         assert!(screen.contains("capped at 500 (--max-rows)"), "{screen}");
     }
@@ -4269,7 +4283,7 @@ mod tests {
             fx.app.handle_key(key(KeyCode::PageDown));
         }
         let _ = render(&mut fx, 100, 24);
-        let clamped = match fx.app.popup {
+        let clamped = match fx.app.modal.active {
             Some(Popup::Help { scroll }) => scroll,
             _ => panic!("expected help popup"),
         };
@@ -4281,7 +4295,7 @@ mod tests {
             fx.app.handle_key(key(KeyCode::Char(ch)));
         }
         fx.app.handle_key(ctrl('u'));
-        match &fx.app.popup {
+        match &fx.app.modal.active {
             Some(Popup::SaveView { name }) => assert!(name.is_empty()),
             other => panic!("expected empty SaveView popup, got {other:?}"),
         }

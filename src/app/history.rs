@@ -53,18 +53,18 @@ impl HistoryViewState {
 
 impl App {
     pub fn reload_history_summaries(&mut self) -> bool {
-        let Some(target_id) = self.history_target_id else {
+        let Some(target_id) = self.history.target_id else {
             return true;
         };
         match self.store.list_summaries(target_id) {
             Ok(items) => {
-                self.watched_digests = items
+                self.history.watched_digests = items
                     .iter()
                     .filter(|item| item.watched)
                     .map(|item| item.identity.clone())
                     .collect();
-                self.history_items = items;
-                self.clamp_selection();
+                self.history.items = items;
+                self.history.clamp_selection();
                 true
             }
             Err(e) => {
@@ -75,37 +75,36 @@ impl App {
     }
 
     pub fn is_row_watched(&self, row: &QueryRow) -> bool {
-        !self.watched_digests.is_empty()
-            && self.watched_digests.iter().any(|id| id.matches_row(row))
+        self.history.is_row_watched(row)
     }
 
     /// Persist freshly fetched query counters into the coalesced history store
-    /// (throttled to `history_settings.interval_secs`), and queue background
+    /// (throttled to `history.settings.interval_secs`), and queue background
     /// EXPLAIN checks for watched queries that changed or are due. Returns an
     /// error message when persistence fails so callers do not clobber it.
     pub(super) fn record_queries_for_history(&mut self) -> Option<String> {
-        let target_id = self.history_target_id?;
-        if !self.history_settings.enabled || self.rows_all.is_empty() {
+        let target_id = self.history.target_id?;
+        if !self.history.settings.enabled || self.queries.all.is_empty() {
             return None;
         }
-        let interval = Duration::from_secs(self.history_settings.interval_secs.max(1));
-        if let Some(last) = self.last_history_record
+        let interval = Duration::from_secs(self.history.settings.interval_secs.max(1));
+        if let Some(last) = self.history.last_record
             && last.elapsed() < interval
         {
             return None;
         }
         let now_ts = Utc::now().timestamp();
-        let plan_check_secs = self.history_settings.plan_check_secs.max(1) as i64;
+        let plan_check_secs = self.history.settings.plan_check_secs.max(1) as i64;
         match self.store.record_refresh(
             target_id,
-            &self.rows_all,
+            &self.queries.all,
             now_ts,
             plan_check_secs,
         ) {
             Ok(res) => {
-                self.last_history_record = Some(Instant::now());
+                self.history.last_record = Some(Instant::now());
                 for (query_id, row_idx, _priority) in res.plan_check_candidates {
-                    if let Some(row) = self.rows_all.get(row_idx) {
+                    if let Some(row) = self.queries.all.get(row_idx) {
                         self.enqueue_history_plan_check(query_id, row.clone());
                     }
                 }
@@ -127,7 +126,7 @@ impl App {
         row: &QueryRow,
         report: &PlanReport,
     ) -> Result<Option<String>, String> {
-        let Some(target_id) = self.history_target_id else {
+        let Some(target_id) = self.history.target_id else {
             return Ok(None);
         };
         let Some(signature) = report.signature.as_ref() else {
@@ -166,20 +165,21 @@ impl App {
             return;
         }
         if self
+            .history
             .pending_plan_queue
             .iter()
             .any(|(qid, _)| *qid == query_id)
         {
             return;
         }
-        self.pending_plan_queue.push_back((query_id, row));
+        self.history.pending_plan_queue.push_back((query_id, row));
     }
 
     pub(super) fn pump_history_plan_queue(&mut self) {
         if self.pending.history_plan.is_some() {
             return;
         }
-        if let Some((query_id, row)) = self.pending_plan_queue.pop_front() {
+        if let Some((query_id, row)) = self.history.pending_plan_queue.pop_front() {
             let id = self.db.send(DbRequest::ExplainForHistory(Box::new(row)));
             self.pending.history_plan = Some((id, query_id));
         }
@@ -214,7 +214,7 @@ impl App {
                             self.set_status("Plan baseline recorded in history");
                         }
                         Ok(PlanRecordOutcome::Unchanged) => {
-                            if matches!(self.popup, Some(Popup::History(_))) {
+                            if matches!(self.modal.active, Some(Popup::History(_))) {
                                 self.set_status("Plan checked — structure unchanged");
                             }
                         }
@@ -224,7 +224,7 @@ impl App {
                         self.reload_history_summaries();
                     }
                     self.refresh_open_history_popup();
-                } else if matches!(self.popup, Some(Popup::History(_))) {
+                } else if matches!(self.modal.active, Some(Popup::History(_))) {
                     self.set_status("EXPLAIN returned no JSON plan signature");
                 }
             }
@@ -232,7 +232,8 @@ impl App {
             Err(e) => {
                 // Only surface background EXPLAIN errors prominently when the
                 // user is actively viewing History; otherwise keep browsing quiet.
-                if matches!(self.popup, Some(Popup::History(_))) || self.tab == Tab::History {
+                if matches!(self.modal.active, Some(Popup::History(_))) || self.tab == Tab::History
+                {
                     self.set_error(format!("Plan check failed: {e:#}"));
                 }
             }
@@ -245,13 +246,13 @@ impl App {
         let now_ts = Utc::now().timestamp();
         match self.tab {
             Tab::Queries => {
-                let Some(row) = self.rows.get(self.q_selected).cloned() else {
+                let Some(row) = self.queries.selected_row().cloned() else {
                     return;
                 };
                 self.toggle_watch_row(&row, now_ts);
             }
             Tab::History => {
-                let Some(item) = self.history_items.get(self.h_selected).cloned() else {
+                let Some(item) = self.history.items.get(self.history.selected).cloned() else {
                     return;
                 };
                 let next = !item.watched;
@@ -281,7 +282,7 @@ impl App {
     }
 
     pub(super) fn toggle_watch_row(&mut self, row: &QueryRow, now_ts: i64) -> Option<bool> {
-        let Some(target_id) = self.history_target_id else {
+        let Some(target_id) = self.history.target_id else {
             self.set_error("History store is unavailable for this session");
             return None;
         };
@@ -313,13 +314,13 @@ impl App {
     pub(super) fn open_history_for_selected(&mut self) {
         match self.tab {
             Tab::Queries => {
-                let Some(row) = self.rows.get(self.q_selected).cloned() else {
+                let Some(row) = self.queries.selected_row().cloned() else {
                     return;
                 };
                 self.open_history_for_row(&row, None);
             }
             Tab::History => {
-                let Some(item) = self.history_items.get(self.h_selected).cloned() else {
+                let Some(item) = self.history.items.get(self.history.selected).cloned() else {
                     return;
                 };
                 let live_row = self.find_live_row(&item.identity);
@@ -330,7 +331,7 @@ impl App {
     }
 
     pub(super) fn open_history_for_row(&mut self, row: &QueryRow, back: Option<Popup>) {
-        let Some(target_id) = self.history_target_id else {
+        let Some(target_id) = self.history.target_id else {
             self.set_error("History store is unavailable for this session");
             return;
         };
@@ -358,8 +359,8 @@ impl App {
                 };
                 let plan_selected = history.plans.len().saturating_sub(1);
                 let segment_selected = history.segments.len().saturating_sub(1);
-                self.history_back = back.map(Box::new);
-                self.popup = Some(Popup::History(Box::new(HistoryViewState {
+                self.modal.history_back = back.map(Box::new);
+                self.modal.active = Some(Popup::History(Box::new(HistoryViewState {
                     query_id,
                     history,
                     metrics,
@@ -377,16 +378,17 @@ impl App {
     }
 
     pub(super) fn find_live_row(&self, identity: &DigestIdentity) -> Option<QueryRow> {
-        self.rows_all
+        self.queries
+            .all
             .iter()
-            .find(|r| DigestIdentity::from_row(r) == *identity)
+            .find(|r| identity.matches_row(r))
             .cloned()
     }
 
     /// Reload data inside an open `Popup::History` (e.g. after a new refresh or
     /// background plan check finishes).
     fn refresh_open_history_popup(&mut self) {
-        let Some(Popup::History(state)) = self.popup.as_mut() else {
+        let Some(Popup::History(state)) = self.modal.active.as_mut() else {
             return;
         };
         let now_ts = Utc::now().timestamp();
@@ -398,7 +400,7 @@ impl App {
     }
 
     pub(super) fn trigger_plan_check_on_history_tab(&mut self) {
-        let Some(item) = self.history_items.get(self.h_selected).cloned() else {
+        let Some(item) = self.history.items.get(self.history.selected).cloned() else {
             return;
         };
         if let Some(row) = self.find_live_row(&item.identity) {
@@ -429,8 +431,8 @@ impl App {
     ) -> Option<Popup> {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
-                if let Some(back) = self.history_back.take() {
-                    self.popup = Some(*back);
+                if let Some(back) = self.modal.history_back.take() {
+                    self.modal.active = Some(*back);
                 }
                 None
             }
@@ -500,7 +502,7 @@ impl App {
                     state.plan_selected,
                     self.profile.metrics,
                 );
-                self.detail_back = Some(Box::new(Popup::History(state)));
+                self.modal.detail_back = Some(Box::new(Popup::History(state)));
                 Some(Popup::Detail {
                     doc,
                     scroll: 0,
@@ -572,7 +574,7 @@ impl App {
 
     /// Brief one-line history badge for the Query Detail popup, if recorded.
     pub(super) fn query_history_badge(&self, row: &QueryRow) -> Option<String> {
-        let target_id = self.history_target_id?;
+        let target_id = self.history.target_id?;
         let id = self
             .store
             .find_query_id(target_id, &DigestIdentity::from_row(row))

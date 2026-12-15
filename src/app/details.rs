@@ -10,12 +10,10 @@ use qprof_db::worker::{DbPayload, DbRequest};
 impl App {
     pub(super) fn open_detail(&mut self) {
         // A new detail starts a fresh EXPLAIN cache.
-        self.explain_cache = None;
-        self.detail_back = None;
         self.pending.explain = None;
-        self.detail_seq += 1;
+        self.modal.begin_detail();
         let detail: Option<(Doc, DetailKind)> = match self.tab {
-            Tab::Queries => self.rows.get(self.q_selected).cloned().map(|row| {
+            Tab::Queries => self.queries.selected_row().cloned().map(|row| {
                 let (schemas, note) = self.table_schemas_for(&row);
                 let history_note = self.query_history_badge(&row);
                 let doc = detail::query_detail(
@@ -29,16 +27,18 @@ impl App {
             }),
             Tab::Sessions => self
                 .sessions
-                .get(self.s_selected)
+                .items
+                .get(self.sessions.selected)
                 .map(|row| (detail::session_detail(row), DetailKind::Info)),
             Tab::Views => self
                 .views
-                .get(self.v_selected)
+                .items
+                .get(self.views.selected)
                 .map(|row| (detail::view_detail(row), DetailKind::Info)),
             Tab::History => None,
         };
         if let Some((doc, kind)) = detail {
-            self.popup = Some(Popup::Detail {
+            self.modal.active = Some(Popup::Detail {
                 doc,
                 scroll: 0,
                 kind,
@@ -51,25 +51,25 @@ impl App {
     /// Open the plan for a query detail, reusing the cached plan when present.
     /// `original` is the detail popup we must return to on Esc.
     pub(super) fn open_plan_from_detail(&mut self, original: Popup, row: QueryRow) {
-        if let Some(cache) = &self.explain_cache {
+        if let Some(cache) = &self.modal.explain_cache {
             let plan = Popup::Detail {
                 doc: cache.plan.clone(),
                 scroll: cache.plan_scroll,
                 kind: DetailKind::LivePlan,
             };
-            self.detail_back = Some(Box::new(original));
-            self.popup = Some(plan);
+            self.modal.detail_back = Some(Box::new(original));
+            self.modal.active = Some(plan);
             self.set_status("EXPLAIN plan restored from cache (Esc goes back)");
             return;
         }
         // Stay on the detail while the plan is computed.
-        self.popup = Some(original);
+        self.modal.active = Some(original);
         if self.pending.explain.is_some() {
             self.set_status("EXPLAIN is already running (Esc closes the detail)");
             return;
         }
         let id = self.db.send(DbRequest::Explain(Box::new(row)));
-        self.pending.explain = Some((id, self.detail_seq));
+        self.pending.explain = Some((id, self.modal.detail_seq));
         self.set_status("Running EXPLAIN… (Esc closes the detail and discards it)");
         self.poll_db();
     }
@@ -77,10 +77,10 @@ impl App {
     /// Show a finished EXPLAIN if the query detail that asked for it is still
     /// open and not already showing a plan.
     pub(super) fn finish_explain(&mut self, seq: u64, result: anyhow::Result<DbPayload>) {
-        let still_open = seq == self.detail_seq
-            && self.detail_back.is_none()
+        let still_open = seq == self.modal.detail_seq
+            && self.modal.detail_back.is_none()
             && matches!(
-                &self.popup,
+                &self.modal.active,
                 Some(Popup::Detail {
                     kind: DetailKind::Query(_),
                     ..
@@ -89,7 +89,7 @@ impl App {
         if !still_open {
             return;
         }
-        let original = self.popup.take().expect("checked above");
+        let original = self.modal.active.take().expect("checked above");
         let Popup::Detail {
             kind: DetailKind::Query(row),
             ..
@@ -100,14 +100,14 @@ impl App {
         match result {
             Ok(DbPayload::Plan(report)) => {
                 let row_clone = (**row).clone();
-                let plan = detail::plan_detail(row, &report, self.explain_query_position);
+                let plan = detail::plan_detail(row, &report, self.config.explain_query_position);
                 let history_result = self.record_interactive_plan(&row_clone, &report);
-                self.explain_cache = Some(ExplainCache {
+                self.modal.explain_cache = Some(ExplainCache {
                     plan: plan.clone(),
                     plan_scroll: 0,
                 });
-                self.detail_back = Some(Box::new(original));
-                self.popup = Some(Popup::Detail {
+                self.modal.detail_back = Some(Box::new(original));
+                self.modal.active = Some(Popup::Detail {
                     doc: plan,
                     scroll: 0,
                     kind: DetailKind::LivePlan,
@@ -124,7 +124,7 @@ impl App {
             Err(e) => {
                 // Stay on the detail (with its scroll position) and report the
                 // failure in the status line.
-                self.popup = Some(original);
+                self.modal.active = Some(original);
                 self.set_error(format!("EXPLAIN failed: {e:#}"));
             }
         }
@@ -133,7 +133,7 @@ impl App {
     #[cfg(test)]
     pub fn is_plan_popup(&self) -> bool {
         matches!(
-            self.popup,
+            self.modal.active,
             Some(Popup::Detail {
                 kind: DetailKind::LivePlan,
                 ..
@@ -143,7 +143,7 @@ impl App {
 
     #[cfg(test)]
     pub fn has_cached_explain(&self) -> bool {
-        self.explain_cache.is_some()
+        self.modal.explain_cache.is_some()
     }
 
     /// Cached columns and indexes for the tables referenced by a query, plus a
@@ -188,7 +188,7 @@ impl App {
             .pending
             .schemas
             .as_ref()
-            .is_some_and(|pending| pending.seq == self.detail_seq)
+            .is_some_and(|pending| pending.seq == self.modal.detail_seq)
         {
             return (schemas, Some("Loading table metadata…".to_string()));
         }
@@ -198,7 +198,7 @@ impl App {
         });
         self.pending.schemas = Some(SchemaRequest {
             id,
-            seq: self.detail_seq,
+            seq: self.modal.detail_seq,
             row: row.clone(),
             default_schema,
             tables: missing,
@@ -262,7 +262,7 @@ impl App {
             Ok(_) => unreachable!("schemas request answered with another payload"),
             Err(e) => note = Some(format!("Table metadata unavailable: {e:#}")),
         }
-        if request.seq != self.detail_seq {
+        if request.seq != self.modal.detail_seq {
             return;
         }
         let limited: Vec<String> = request
@@ -281,7 +281,7 @@ impl App {
             history_note.as_deref(),
             self.profile.metrics,
         );
-        let target = if let Some(back) = self.detail_back.as_deref_mut()
+        let target = if let Some(back) = self.modal.detail_back.as_deref_mut()
             && matches!(
                 back,
                 Popup::Detail {
@@ -290,7 +290,7 @@ impl App {
                 }
             ) {
             Some(back)
-        } else if let Some(back) = self.history_back.as_deref_mut()
+        } else if let Some(back) = self.modal.history_back.as_deref_mut()
             && matches!(
                 back,
                 Popup::Detail {
@@ -300,7 +300,7 @@ impl App {
             ) {
             Some(back)
         } else {
-            self.popup.as_mut()
+            self.modal.active.as_mut()
         };
         if let Some(Popup::Detail {
             doc,
@@ -323,16 +323,16 @@ impl App {
         // Esc/Enter/q in a nested plan popup goes back to the previous modal.
         // Closing the query detail itself discards the live plan cache.
         if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
-            if let Some(back) = self.detail_back.take() {
+            if let Some(back) = self.modal.detail_back.take() {
                 if matches!(kind, DetailKind::LivePlan)
-                    && let Some(cache) = self.explain_cache.as_mut()
+                    && let Some(cache) = self.modal.explain_cache.as_mut()
                 {
                     cache.plan_scroll = scroll;
                 }
-                self.popup = Some(*back);
+                self.modal.active = Some(*back);
                 return None;
             }
-            self.explain_cache = None;
+            self.modal.explain_cache = None;
             self.pending.explain = None;
             return None;
         }

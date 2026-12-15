@@ -49,7 +49,8 @@ pub fn draw_history_tab(f: &mut Frame, app: &App, state: &mut TableState, area: 
     );
 
     let rows: Vec<TuiRow> = app
-        .history_items
+        .history
+        .items
         .iter()
         .map(|item| {
             let star = if item.watched {
@@ -121,10 +122,10 @@ pub fn draw_history_tab(f: &mut Frame, app: &App, state: &mut TableState, area: 
         .history_path()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "in-memory (demo)".to_string());
-    let watched_count = app.history_items.iter().filter(|i| i.watched).count();
+    let watched_count = app.history.items.iter().filter(|i| i.watched).count();
     let title = format!(
         " History · {} tracked ({} ★ watched) · {} ",
-        app.history_items.len(),
+        app.history.items.len(),
         watched_count,
         store_label
     );
@@ -145,14 +146,14 @@ pub fn draw_history_tab(f: &mut Frame, app: &App, state: &mut TableState, area: 
         )
         .highlight_symbol("▸ ");
 
-    state.select(if app.history_items.is_empty() {
+    state.select(if app.history.items.is_empty() {
         None
     } else {
-        Some(app.h_selected)
+        Some(app.history.selected)
     });
     f.render_stateful_widget(table, area, state);
 
-    if app.history_items.is_empty() {
+    if app.history.items.is_empty() {
         overlay_message(
             f,
             area,

@@ -172,8 +172,8 @@ impl App {
     pub fn reload_views(&mut self) -> bool {
         match self.store.list_views() {
             Ok(views) => {
-                self.views = views;
-                self.clamp_selection();
+                self.views.items = views;
+                self.views.clamp_selection();
                 true
             }
             Err(e) => {
@@ -184,39 +184,42 @@ impl App {
     }
 
     pub(super) fn open_filter(&mut self) {
-        self.popup = Some(Popup::Filter(Box::new(FilterForm::from_filter(
-            &self.filter,
+        self.modal.active = Some(Popup::Filter(Box::new(FilterForm::from_filter(
+            &self.queries.filter,
         ))));
     }
 
     pub(super) fn apply_filter(&mut self, form: FilterForm) {
         match form.to_filter() {
             Ok(filter) => {
-                self.filter = filter;
-                self.q_selected = 0;
+                self.queries.filter = filter;
+                self.queries.selected = 0;
                 self.recompute();
                 let mut note = String::new();
-                if self.profile.metrics == Metrics::MYSQL && !self.filter.user.trim().is_empty() {
+                if self.profile.metrics == Metrics::MYSQL
+                    && !self.queries.filter.user.trim().is_empty()
+                {
                     note = " — MySQL digest metrics have no user dimension; see the Sessions tab"
                         .to_string();
                 } else if self.profile.metrics == Metrics::POSTGRES
-                    && (self.filter.min_rows_examined.is_some() || self.filter.only_no_index)
+                    && (self.queries.filter.min_rows_examined.is_some()
+                        || self.queries.filter.only_no_index)
                 {
                     note = " — PostgreSQL does not track rows examined or index usage per query"
                         .to_string();
                 }
                 self.set_status(format!(
                     "Filters applied ({} active): {} — {} matching{}",
-                    self.filter.active_count(),
-                    self.filter.summary(),
-                    self.rows.len(),
+                    self.queries.filter.active_count(),
+                    self.queries.filter.summary(),
+                    self.queries.visible.len(),
                     note
                 ));
             }
             Err(msg) => {
                 let mut form = form;
                 form.error = Some(msg);
-                self.popup = Some(Popup::Filter(Box::new(form)));
+                self.modal.active = Some(Popup::Filter(Box::new(form)));
             }
         }
     }
@@ -226,8 +229,8 @@ impl App {
             name,
             "",
             self.profile.engine,
-            self.filter.clone(),
-            self.sort,
+            self.queries.filter.clone(),
+            self.queries.sort,
         );
         match self.store.save_view(&view) {
             Ok(saved) => {
@@ -244,10 +247,10 @@ impl App {
     }
 
     pub(super) fn apply_view(&mut self, index: usize) {
-        let Some(view) = self.views.get(index).cloned() else {
+        let Some(view) = self.views.items.get(index).cloned() else {
             return;
         };
-        self.filter = view.filters.clone();
+        self.queries.filter = view.filters.clone();
         let mut sort = view.sort;
         let mut sort_note = String::new();
         if !sort.column.available_for(self.profile.metrics) {
@@ -258,10 +261,10 @@ impl App {
             );
             sort = SortSpec::default();
         }
-        self.sort = sort;
+        self.queries.sort = sort;
         // The sort column is always shown as the first pinned column.
-        self.columns.show(self.sort.column);
-        self.q_selected = 0;
+        self.queries.columns.show(self.queries.sort.column);
+        self.queries.selected = 0;
         self.recompute();
         self.tab = Tab::Queries;
         let engine_note = match view.engine {
@@ -273,8 +276,8 @@ impl App {
         self.set_status(format!(
             "Applied view \"{}\": {} · sorted by {}{}{}",
             view.name,
-            self.filter.summary(),
-            self.sort.summary(),
+            self.queries.filter.summary(),
+            self.queries.sort.summary(),
             sort_note,
             engine_note
         ));
@@ -428,14 +431,14 @@ impl App {
                 match action {
                     PathAction::Import => self.import_views(&path),
                     PathAction::ExportSelected => {
-                        if let Some(view) = self.views.get(self.v_selected).cloned() {
+                        if let Some(view) = self.views.items.get(self.views.selected).cloned() {
                             self.export_views(&path, &[view]);
                         } else {
                             self.set_status("No saved view selected to export");
                         }
                     }
                     PathAction::ExportAll => {
-                        let views = self.views.clone();
+                        let views = self.views.items.clone();
                         self.export_views(&path, &views);
                     }
                 }

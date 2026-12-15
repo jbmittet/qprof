@@ -10,28 +10,28 @@ use qprof_core::model::FilterSet;
 impl App {
     pub(super) fn current_len(&self) -> usize {
         match self.tab {
-            Tab::Queries => self.rows.len(),
-            Tab::Sessions => self.sessions.len(),
-            Tab::Views => self.views.len(),
-            Tab::History => self.history_items.len(),
+            Tab::Queries => self.queries.visible.len(),
+            Tab::Sessions => self.sessions.items.len(),
+            Tab::Views => self.views.items.len(),
+            Tab::History => self.history.items.len(),
         }
     }
 
     pub(super) fn current_selection(&self) -> usize {
         match self.tab {
-            Tab::Queries => self.q_selected,
-            Tab::Sessions => self.s_selected,
-            Tab::Views => self.v_selected,
-            Tab::History => self.h_selected,
+            Tab::Queries => self.queries.selected,
+            Tab::Sessions => self.sessions.selected,
+            Tab::Views => self.views.selected,
+            Tab::History => self.history.selected,
         }
     }
 
     pub(super) fn selected_mut(&mut self) -> &mut usize {
         match self.tab {
-            Tab::Queries => &mut self.q_selected,
-            Tab::Sessions => &mut self.s_selected,
-            Tab::Views => &mut self.v_selected,
-            Tab::History => &mut self.h_selected,
+            Tab::Queries => &mut self.queries.selected,
+            Tab::Sessions => &mut self.sessions.selected,
+            Tab::Views => &mut self.views.selected,
+            Tab::History => &mut self.history.selected,
         }
     }
 
@@ -56,20 +56,22 @@ impl App {
     pub(super) fn copy_payload(&self) -> Option<(String, &'static str)> {
         match self.tab {
             Tab::Queries => self
-                .rows
-                .get(self.q_selected)
+                .queries
+                .selected_row()
                 .filter(|row| !row.query.trim().is_empty())
                 .map(|row| (row.query.clone(), "query")),
             Tab::Sessions => self
                 .sessions
-                .get(self.s_selected)
+                .items
+                .get(self.sessions.selected)
                 .and_then(|row| row.query.as_deref())
                 .filter(|query| !query.trim().is_empty())
                 .map(|query| (query.to_string(), "session statement")),
             Tab::Views => None,
             Tab::History => self
-                .history_items
-                .get(self.h_selected)
+                .history
+                .items
+                .get(self.history.selected)
                 .filter(|item| !item.digest_text.trim().is_empty())
                 .map(|item| (item.digest_text.clone(), "query")),
         }
@@ -132,7 +134,7 @@ impl App {
 
     #[cfg(test)]
     pub fn copy_payload_for_test(&self) -> Option<(String, &'static str)> {
-        match &self.popup {
+        match &self.modal.active {
             Some(popup) => self.copy_detail_payload(popup),
             None => self.copy_payload(),
         }
@@ -144,7 +146,7 @@ impl App {
     /// real clipboard.
     #[cfg(test)]
     pub fn copy_full_payload_for_test(&self) -> Option<(String, &'static str)> {
-        match &self.popup {
+        match &self.modal.active {
             Some(Popup::Detail { doc, kind, .. }) if !doc.is_empty() => {
                 let label = match kind {
                     DetailKind::LivePlan | DetailKind::HistoryPlan => "plan text",
@@ -161,7 +163,7 @@ impl App {
     /// only when the visible state changed, so the event loop can skip redraws
     /// for motion events.
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> bool {
-        if self.popup.is_none() {
+        if self.modal.active.is_none() {
             let delta = match mouse.kind {
                 MouseEventKind::ScrollUp => -3,
                 MouseEventKind::ScrollDown => 3,
@@ -174,7 +176,7 @@ impl App {
             self.move_selection(delta);
             return self.current_selection() != before;
         }
-        let Some(popup) = self.popup.take() else {
+        let Some(popup) = self.modal.active.take() else {
             return false;
         };
         let mut changed = false;
@@ -240,7 +242,7 @@ impl App {
             }
             other => other,
         };
-        self.popup = Some(popup);
+        self.modal.active = Some(popup);
         changed
     }
 
@@ -250,9 +252,9 @@ impl App {
         {
             return;
         }
-        if let Some(popup) = self.popup.take() {
+        if let Some(popup) = self.modal.active.take() {
             if let Some(p) = self.handle_popup_key(popup, key) {
-                self.popup = Some(p);
+                self.modal.active = Some(p);
             }
             return;
         }
@@ -269,21 +271,23 @@ impl App {
             if self.tab == Tab::Sessions {
                 self.set_status("Switch to Queries to save filter views");
             } else {
-                self.popup = Some(Popup::SaveView {
+                self.modal.active = Some(Popup::SaveView {
                     name: String::new(),
                 });
             }
             return;
         }
         if ctrl && matches!(key.code, KeyCode::Char('w')) {
-            self.popup = Some(Popup::Confirm(ConfirmAction::ResetSettings {
-                path: self.config_path.clone(),
+            self.modal.active = Some(Popup::Confirm(ConfirmAction::ResetSettings {
+                path: self.config.path.clone(),
             }));
             return;
         }
         match key.code {
             KeyCode::Char('q') => self.quit = true,
-            KeyCode::Char('?') | KeyCode::F(1) => self.popup = Some(Popup::Help { scroll: 0 }),
+            KeyCode::Char('?') | KeyCode::F(1) => {
+                self.modal.active = Some(Popup::Help { scroll: 0 });
+            }
             KeyCode::Tab => {
                 let t = self.tab.next();
                 self.switch_tab(t);
@@ -306,8 +310,8 @@ impl App {
             }
             KeyCode::Char('A') => self.toggle_auto_refresh(),
             KeyCode::Char('I') => {
-                self.popup = Some(Popup::RefreshInterval {
-                    value: self.refresh_secs.to_string(),
+                self.modal.active = Some(Popup::RefreshInterval {
+                    value: self.refresh.interval_secs.to_string(),
                     error: None,
                 });
             }
@@ -319,8 +323,8 @@ impl App {
             KeyCode::Char('s') if self.tab == Tab::Queries => self.open_sort(),
             KeyCode::Char('f') if self.tab == Tab::Queries => self.open_filter(),
             KeyCode::Char('c') if self.tab == Tab::Queries => {
-                self.filter = FilterSet::default();
-                self.q_selected = 0;
+                self.queries.filter = FilterSet::default();
+                self.queries.selected = 0;
                 self.recompute();
                 self.set_status("Filters cleared");
             }
@@ -334,14 +338,14 @@ impl App {
                 self.trigger_plan_check_on_history_tab();
             }
             KeyCode::Char('d') if self.tab == Tab::History => {
-                if let Some(item) = self.history_items.get(self.h_selected) {
+                if let Some(item) = self.history.items.get(self.history.selected) {
                     let preview = item
                         .digest_text
                         .chars()
                         .take(50)
                         .collect::<String>()
                         .replace('\n', " ");
-                    self.popup = Some(Popup::Confirm(ConfirmAction::DeleteHistory {
+                    self.modal.active = Some(Popup::Confirm(ConfirmAction::DeleteHistory {
                         query_id: item.query_id,
                         preview,
                     }));
@@ -349,7 +353,7 @@ impl App {
             }
             KeyCode::Enter => {
                 if self.tab == Tab::Views {
-                    self.apply_view(self.v_selected);
+                    self.apply_view(self.views.selected);
                 } else if self.tab == Tab::History {
                     self.open_history_for_selected();
                 } else {
@@ -359,32 +363,34 @@ impl App {
             KeyCode::Char('d') if self.tab == Tab::Views => {
                 let target = self
                     .views
-                    .get(self.v_selected)
+                    .items
+                    .get(self.views.selected)
                     .and_then(|v| v.id.map(|id| (id, v.name.clone())));
                 if let Some((id, name)) = target {
-                    self.popup = Some(Popup::Confirm(ConfirmAction::DeleteView { id, name }));
+                    self.modal.active =
+                        Some(Popup::Confirm(ConfirmAction::DeleteView { id, name }));
                 }
             }
             KeyCode::Char('e') if self.tab == Tab::Views => {
-                self.popup = Some(Popup::Path {
+                self.modal.active = Some(Popup::Path {
                     action: PathAction::ExportSelected,
                     value: suggest_export_path(false),
                 });
             }
             KeyCode::Char('E') if self.tab == Tab::Views => {
-                self.popup = Some(Popup::Path {
+                self.modal.active = Some(Popup::Path {
                     action: PathAction::ExportAll,
                     value: suggest_export_path(true),
                 });
             }
             KeyCode::Char('i') if self.tab == Tab::Views => {
-                self.popup = Some(Popup::Path {
+                self.modal.active = Some(Popup::Path {
                     action: PathAction::Import,
                     value: String::new(),
                 });
             }
             KeyCode::Char('n') if self.tab == Tab::Views => {
-                self.popup = Some(Popup::SaveView {
+                self.modal.active = Some(Popup::SaveView {
                     name: String::new(),
                 });
             }

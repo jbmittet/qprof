@@ -250,72 +250,281 @@ struct SchemaRequest {
     note: Option<String>,
 }
 
-pub struct App {
-    db: DbHandle,
-    pending: Pending,
-    /// Startup notice `(message, is_error)` shown instead of the first "loaded" status.
-    deferred_status: Option<(String, bool)>,
-    /// Incremented whenever a detail popup opens, so late responses can tell
-    /// whether the detail that asked for them is still the one on screen.
-    detail_seq: u64,
-    pub store: Store,
-    pub history_target_id: Option<i64>,
-    pub history_settings: HistorySettings,
-    /// What we are connected to: dialect (if a server) and reported counters.
-    pub profile: SourceProfile,
-    pub connection: String,
-    pub tab: Tab,
-    pub rows_all: Vec<QueryRow>,
-    pub rows: Vec<QueryRow>,
+/// State for the Queries tab: snapshots, client-side filtering/sorting,
+/// column layout, selection, and rate-window tracking.
+pub struct QueriesState {
+    pub all: Vec<QueryRow>,
+    pub visible: Vec<QueryRow>,
     /// True when the latest snapshot hit `max_rows` and additional digests exist
     /// on the server beyond the fetched cap.
-    pub queries_truncated: bool,
-    pub sessions: Vec<SessionRow>,
-    pub views: Vec<SavedView>,
-    pub history_items: Vec<TrackedQuerySummary>,
-    pub watched_digests: HashSet<DigestIdentity>,
+    pub truncated: bool,
     pub filter: FilterSet,
     pub sort: SortSpec,
     /// Label style, pinned/hidden columns, weights and window offset.
     pub columns: ColumnLayout,
-    pub q_selected: usize,
-    pub s_selected: usize,
-    pub v_selected: usize,
-    pub h_selected: usize,
-    /// Catalog metadata cached with fetch timestamp, keyed by (default schema, requested table).
-    pub schema_cache: HashMap<(Option<String>, String), (TableSchema, Instant)>,
-    pub popup: Option<Popup>,
-    /// Plan and scroll position cached while the current query detail is open.
-    explain_cache: Option<ExplainCache>,
-    /// The query detail (or history view) to return to when a nested detail popup closes.
-    detail_back: Option<Box<Popup>>,
-    /// The query detail to return to when the History popup closes.
-    history_back: Option<Box<Popup>>,
-    /// Queue of watched queries awaiting a background EXPLAIN check.
-    pending_plan_queue: VecDeque<(i64, QueryRow)>,
-    /// When we last wrote a history snapshot from the TUI.
-    last_history_record: Option<Instant>,
-    pub status: String,
-    pub status_is_error: bool,
-    /// Set when a `Queries` or `Sessions` refresh fails, and cleared only once
-    /// a subsequent refresh succeeds, so stale data stays visibly flagged.
-    pub stale_since: Option<Instant>,
-    pub last_refresh: Option<DateTime<Local>>,
-    pub auto_refresh: bool,
-    pub refresh_secs: u64,
-    pub last_fetch: Instant,
-    pub sessions_loaded: bool,
-    pub quit: bool,
-    /// Effective fetch limit, persisted by the settings save action.
-    pub max_rows: usize,
-    pub explain_query_position: ExplainQueryPosition,
-    /// TOML file written by the TUI save/reset actions.
-    pub config_path: PathBuf,
+    pub selected: usize,
     /// When the current query snapshot arrived.
     snapshot_at: Option<Instant>,
     /// Time covered by the rates in the current snapshot (`None` until the
     /// second snapshot).
     pub rate_window: Option<Duration>,
+}
+
+impl QueriesState {
+    fn new(sort: SortSpec, columns: ColumnLayout) -> Self {
+        Self {
+            all: Vec::new(),
+            visible: Vec::new(),
+            truncated: false,
+            filter: FilterSet::default(),
+            sort,
+            columns,
+            selected: 0,
+            snapshot_at: None,
+            rate_window: None,
+        }
+    }
+
+    pub fn selected_row(&self) -> Option<&QueryRow> {
+        self.visible.get(self.selected)
+    }
+
+    pub fn clamp_selection(&mut self) {
+        self.selected = self.selected.min(self.visible.len().saturating_sub(1));
+    }
+
+    pub fn recompute(&mut self) {
+        let mut rows: Vec<QueryRow> = self
+            .all
+            .iter()
+            .filter(|r| self.filter.matches(r))
+            .cloned()
+            .collect();
+        sort_rows(&mut rows, self.sort);
+        self.visible = rows;
+        self.clamp_selection();
+    }
+
+    fn apply_batch(&mut self, batch: qprof_db::QueryBatch, now: Instant) -> usize {
+        let mut rows = batch.rows;
+        self.truncated = batch.truncated;
+        let n = rows.len();
+        // Rates use the real time between snapshots, which differs from the
+        // configured interval after `r` or a pause.
+        if let Some(previous_at) = self.snapshot_at {
+            let window = now - previous_at;
+            rates::attach_intervals(&self.all, &mut rows, window);
+            self.rate_window = Some(window);
+        }
+        self.snapshot_at = Some(now);
+        self.all = rows;
+        self.recompute();
+        n
+    }
+}
+
+/// State for the Sessions tab.
+#[derive(Default)]
+pub struct SessionsState {
+    pub items: Vec<SessionRow>,
+    pub selected: usize,
+    pub loaded: bool,
+}
+
+impl SessionsState {
+    pub fn clamp_selection(&mut self) {
+        self.selected = self.selected.min(self.items.len().saturating_sub(1));
+    }
+}
+
+/// State for the Saved Views tab.
+#[derive(Default)]
+pub struct ViewsState {
+    pub items: Vec<SavedView>,
+    pub selected: usize,
+}
+
+impl ViewsState {
+    pub fn clamp_selection(&mut self) {
+        self.selected = self.selected.min(self.items.len().saturating_sub(1));
+    }
+}
+
+/// State for query history tracking, watch set, and background plan queue.
+pub struct HistoryState {
+    pub target_id: Option<i64>,
+    pub settings: HistorySettings,
+    pub items: Vec<TrackedQuerySummary>,
+    pub watched_digests: HashSet<DigestIdentity>,
+    pub selected: usize,
+    /// Queue of watched queries awaiting a background EXPLAIN check.
+    pub(super) pending_plan_queue: VecDeque<(i64, QueryRow)>,
+    /// When we last wrote a history snapshot from the TUI.
+    pub(super) last_record: Option<Instant>,
+}
+
+impl HistoryState {
+    fn new(target_id: Option<i64>, settings: HistorySettings) -> Self {
+        Self {
+            target_id,
+            settings,
+            items: Vec::new(),
+            watched_digests: HashSet::new(),
+            selected: 0,
+            pending_plan_queue: VecDeque::new(),
+            last_record: None,
+        }
+    }
+
+    pub fn clamp_selection(&mut self) {
+        self.selected = self.selected.min(self.items.len().saturating_sub(1));
+    }
+
+    pub fn is_row_watched(&self, row: &QueryRow) -> bool {
+        !self.watched_digests.is_empty()
+            && self.watched_digests.iter().any(|id| id.matches_row(row))
+    }
+}
+
+/// Active modal popup, back-navigation stack, and per-detail EXPLAIN cache.
+#[derive(Default)]
+pub struct ModalState {
+    pub active: Option<Popup>,
+    /// Incremented whenever a detail popup opens, so late responses can tell
+    /// whether the detail that asked for them is still the one on screen.
+    pub(super) detail_seq: u64,
+    /// Plan and scroll position cached while the current query detail is open.
+    explain_cache: Option<ExplainCache>,
+    /// The query detail (or history view) to return to when a nested detail popup closes.
+    pub(super) detail_back: Option<Box<Popup>>,
+    /// The query detail to return to when the History popup closes.
+    pub(super) history_back: Option<Box<Popup>>,
+}
+
+impl ModalState {
+    pub(super) fn begin_detail(&mut self) -> u64 {
+        self.explain_cache = None;
+        self.detail_back = None;
+        self.detail_seq += 1;
+        self.detail_seq
+    }
+
+    pub(super) fn open_error(&mut self, title: impl Into<String>, body: String) {
+        self.detail_back = None;
+        self.history_back = None;
+        self.active = Some(Popup::Error {
+            title: title.into(),
+            body,
+        });
+    }
+}
+
+/// Auto-refresh schedule, last completion timestamp, and staleness tracking.
+pub struct RefreshSchedule {
+    pub enabled: bool,
+    pub interval_secs: u64,
+    pub last_fetch: Instant,
+    pub last_completed: Option<DateTime<Local>>,
+    /// Set when a `Queries` or `Sessions` refresh fails, and cleared only once
+    /// a subsequent refresh succeeds, so stale data stays visibly flagged.
+    pub stale_since: Option<Instant>,
+}
+
+impl RefreshSchedule {
+    fn new(enabled: bool, interval_secs: u64) -> Self {
+        Self {
+            enabled: enabled && interval_secs > 0,
+            interval_secs: interval_secs.max(1),
+            last_fetch: Instant::now(),
+            last_completed: None,
+            stale_since: None,
+        }
+    }
+
+    pub(super) fn is_due(&self) -> bool {
+        self.enabled
+            && self.interval_secs > 0
+            && self.last_fetch.elapsed() >= Duration::from_secs(self.interval_secs)
+    }
+
+    pub(super) fn mark_succeeded(&mut self) {
+        self.stale_since = None;
+        self.last_completed = Some(Local::now());
+    }
+
+    pub(super) fn mark_failed(&mut self) {
+        self.stale_since.get_or_insert_with(Instant::now);
+    }
+}
+
+/// Footer status line and startup notice queue.
+pub struct StatusBanner {
+    pub text: String,
+    pub is_error: bool,
+    /// Startup notice `(message, is_error)` shown instead of the first "loaded" status.
+    deferred: Option<(String, bool)>,
+}
+
+impl StatusBanner {
+    fn new(deferred: Option<(String, bool)>) -> Self {
+        Self {
+            text: String::new(),
+            is_error: false,
+            deferred,
+        }
+    }
+
+    pub(super) fn set(&mut self, msg: impl Into<String>) {
+        self.text = msg.into();
+        self.is_error = false;
+    }
+
+    pub(super) fn set_error(&mut self, msg: impl Into<String>) {
+        self.text = msg.into();
+        self.is_error = true;
+    }
+
+    pub(super) fn clear_deferred(&mut self) {
+        self.deferred = None;
+    }
+
+    pub(super) fn apply_deferred_or(&mut self, fallback: impl FnOnce() -> String) {
+        match self.deferred.take() {
+            Some((notice, true)) => self.set_error(notice),
+            Some((notice, false)) => self.set(notice),
+            None => self.set(fallback()),
+        }
+    }
+}
+
+/// Persisted configuration metadata held by the running TUI session.
+pub struct AppConfig {
+    /// Effective fetch limit, persisted by the settings save action.
+    pub max_rows: usize,
+    pub explain_query_position: ExplainQueryPosition,
+    /// TOML file written by the TUI save/reset actions.
+    pub path: PathBuf,
+}
+
+pub struct App {
+    db: DbHandle,
+    pending: Pending,
+    pub store: Store,
+    /// What we are connected to: dialect (if a server) and reported counters.
+    pub profile: SourceProfile,
+    pub connection: String,
+    pub tab: Tab,
+    pub queries: QueriesState,
+    pub sessions: SessionsState,
+    pub views: ViewsState,
+    pub history: HistoryState,
+    pub modal: ModalState,
+    pub refresh: RefreshSchedule,
+    pub banner: StatusBanner,
+    pub config: AppConfig,
+    /// Catalog metadata cached with fetch timestamp, keyed by (default schema, requested table).
+    pub schema_cache: HashMap<(Option<String>, String), (TableSchema, Instant)>,
+    pub quit: bool,
 }
 
 impl App {
@@ -377,49 +586,24 @@ impl App {
         let mut app = Self {
             db,
             pending: Pending::default(),
-            deferred_status,
-            detail_seq: 0,
             store,
-            history_target_id,
-            history_settings: startup.history,
             profile,
             connection,
             tab: startup.tab,
-            rows_all: Vec::new(),
-            rows: Vec::new(),
-            queries_truncated: false,
-            sessions: Vec::new(),
-            views: Vec::new(),
-            history_items: Vec::new(),
-            watched_digests: HashSet::new(),
-            filter: FilterSet::default(),
-            sort,
-            columns,
-            q_selected: 0,
-            s_selected: 0,
-            v_selected: 0,
-            h_selected: 0,
+            queries: QueriesState::new(sort, columns),
+            sessions: SessionsState::default(),
+            views: ViewsState::default(),
+            history: HistoryState::new(history_target_id, startup.history),
+            modal: ModalState::default(),
+            refresh: RefreshSchedule::new(startup.auto_refresh, startup.refresh_secs),
+            banner: StatusBanner::new(deferred_status),
+            config: AppConfig {
+                max_rows: startup.max_rows,
+                explain_query_position: startup.explain_query_position,
+                path: startup.config_path,
+            },
             schema_cache: HashMap::new(),
-            popup: None,
-            explain_cache: None,
-            detail_back: None,
-            history_back: None,
-            pending_plan_queue: VecDeque::new(),
-            last_history_record: None,
-            status: String::new(),
-            status_is_error: false,
-            stale_since: None,
-            last_refresh: None,
-            auto_refresh: startup.auto_refresh && startup.refresh_secs > 0,
-            refresh_secs: startup.refresh_secs.max(1),
-            last_fetch: Instant::now(),
-            sessions_loaded: false,
             quit: false,
-            max_rows: startup.max_rows,
-            explain_query_position: startup.explain_query_position,
-            config_path: startup.config_path,
-            snapshot_at: None,
-            rate_window: None,
         };
         app.reload_views();
         app.reload_history_summaries();
@@ -431,30 +615,24 @@ impl App {
     }
 
     fn set_status(&mut self, msg: impl Into<String>) {
-        self.status = msg.into();
-        self.status_is_error = false;
+        self.banner.set(msg);
     }
 
     fn set_error(&mut self, msg: impl Into<String>) {
-        self.status = msg.into();
-        self.status_is_error = true;
+        self.banner.set_error(msg);
     }
 
     fn error_popup(&mut self, title: impl Into<String>, err: &anyhow::Error) {
         let body = format!("{err:#}");
-        self.set_error(body.lines().next().unwrap_or("error").to_string());
-        self.detail_back = None;
-        self.history_back = None;
-        self.popup = Some(Popup::Error {
-            title: title.into(),
-            body,
-        });
+        self.banner
+            .set_error(body.lines().next().unwrap_or("error").to_string());
+        self.modal.open_error(title, body);
     }
 
     // ---------------------------------------------------------------- data
 
     pub fn refresh_current(&mut self) {
-        self.last_fetch = Instant::now();
+        self.refresh.last_fetch = Instant::now();
         match self.tab {
             Tab::Queries => self.refresh_queries(),
             Tab::Sessions => self.refresh_sessions(),
@@ -519,41 +697,22 @@ impl App {
             self.pending.queries = None;
             match result {
                 Ok(DbPayload::Queries(batch)) => {
-                    let mut rows = batch.rows;
-                    self.queries_truncated = batch.truncated;
-                    let n = rows.len();
-                    // Rates use the real time between snapshots, which differs
-                    // from the configured interval after `r` or a pause.
-                    let now = Instant::now();
-                    if let Some(previous_at) = self.snapshot_at {
-                        let window = now - previous_at;
-                        rates::attach_intervals(&self.rows_all, &mut rows, window);
-                        self.rate_window = Some(window);
-                    }
-                    self.snapshot_at = Some(now);
-                    self.rows_all = rows;
-                    self.stale_since = None;
-                    self.recompute();
+                    let n = self.queries.apply_batch(batch, Instant::now());
+                    self.refresh.mark_succeeded();
                     let history_err = self.record_queries_for_history();
-                    self.mark_refreshed();
                     if let Some(err) = history_err {
-                        self.deferred_status = None;
+                        self.banner.clear_deferred();
                         self.set_error(err);
                     } else {
-                        match self.deferred_status.take() {
-                            Some((notice, true)) => self.set_error(notice),
-                            Some((notice, false)) => self.set_status(notice),
-                            None => self.set_status(format!(
-                                "{n} query digests loaded in {} ms",
-                                elapsed.as_millis()
-                            )),
-                        }
+                        self.banner.apply_deferred_or(|| {
+                            format!("{n} query digests loaded in {} ms", elapsed.as_millis())
+                        });
                     }
                 }
                 Ok(_) => unreachable!("queries request answered with another payload"),
                 Err(e) => {
-                    self.deferred_status = None;
-                    self.stale_since.get_or_insert_with(Instant::now);
+                    self.banner.clear_deferred();
+                    self.refresh.mark_failed();
                     self.set_error(format!("{e:#}"));
                 }
             }
@@ -562,11 +721,10 @@ impl App {
             match result {
                 Ok(DbPayload::Sessions(rows)) => {
                     let n = rows.len();
-                    self.sessions = rows;
-                    self.sessions_loaded = true;
-                    self.stale_since = None;
-                    self.mark_refreshed();
-                    self.clamp_selection();
+                    self.sessions.items = rows;
+                    self.sessions.loaded = true;
+                    self.sessions.clamp_selection();
+                    self.refresh.mark_succeeded();
                     self.set_status(format!(
                         "{n} sessions loaded in {} ms",
                         elapsed.as_millis()
@@ -574,7 +732,7 @@ impl App {
                 }
                 Ok(_) => unreachable!("sessions request answered with another payload"),
                 Err(e) => {
-                    self.stale_since.get_or_insert_with(Instant::now);
+                    self.refresh.mark_failed();
                     self.set_error(format!("{e:#}"));
                 }
             }
@@ -598,44 +756,23 @@ impl App {
     /// Adopt values the renderer fitted to the screen (see `ui::Clamped`).
     pub fn apply_clamped(&mut self, clamped: Clamped) {
         if let Some(offset) = clamped.q_col_offset {
-            self.columns.offset = offset;
+            self.queries.columns.offset = offset;
         }
         if let (Some(value), Some(Popup::Detail { scroll, .. } | Popup::Help { scroll })) =
-            (clamped.detail_scroll, self.popup.as_mut())
+            (clamped.detail_scroll, self.modal.active.as_mut())
         {
             *scroll = value;
         }
     }
 
-    fn mark_refreshed(&mut self) {
-        self.last_refresh = Some(Local::now());
-    }
-
     pub fn recompute(&mut self) {
-        let mut rows: Vec<QueryRow> = self
-            .rows_all
-            .iter()
-            .filter(|r| self.filter.matches(r))
-            .cloned()
-            .collect();
-        sort_rows(&mut rows, self.sort);
-        self.rows = rows;
-        self.clamp_selection();
-    }
-
-    fn clamp_selection(&mut self) {
-        self.q_selected = self.q_selected.min(self.rows.len().saturating_sub(1));
-        self.s_selected = self.s_selected.min(self.sessions.len().saturating_sub(1));
-        self.v_selected = self.v_selected.min(self.views.len().saturating_sub(1));
-        self.h_selected = self
-            .h_selected
-            .min(self.history_items.len().saturating_sub(1));
+        self.queries.recompute();
     }
 
     pub fn switch_tab(&mut self, tab: Tab) {
         self.tab = tab;
         match tab {
-            Tab::Sessions if !self.sessions_loaded => self.refresh_sessions(),
+            Tab::Sessions if !self.sessions.loaded => self.refresh_sessions(),
             Tab::Views => {
                 self.reload_views();
             }
@@ -646,19 +783,13 @@ impl App {
         }
     }
 
-    // -------------------------------------------------------------- popups
-
-    // ---------------------------------------------------------------- input
-
     /// Called from the event loop when no event arrived. Triggers periodic
     /// refresh, but never while a modal window is open.
     pub fn tick(&mut self) -> bool {
-        if self.quit || !self.auto_refresh || self.popup.is_some() || self.refresh_secs == 0 {
+        if self.quit || self.modal.active.is_some() || !self.refresh.is_due() {
             return false;
         }
-        if matches!(self.tab, Tab::Queries | Tab::Sessions | Tab::History)
-            && self.last_fetch.elapsed() >= Duration::from_secs(self.refresh_secs)
-        {
+        if matches!(self.tab, Tab::Queries | Tab::Sessions | Tab::History) {
             self.refresh_current();
             return true;
         }

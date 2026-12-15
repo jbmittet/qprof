@@ -20,24 +20,24 @@ pub(super) fn parse_refresh_interval(value: &str) -> Result<u64, String> {
 
 impl App {
     pub(super) fn toggle_auto_refresh(&mut self) {
-        if self.refresh_secs == 0 {
+        if self.refresh.interval_secs == 0 {
             self.set_error("Auto-refresh unavailable: refresh interval is 0s");
             return;
         }
-        self.auto_refresh = !self.auto_refresh;
+        self.refresh.enabled = !self.refresh.enabled;
         self.set_status(format!(
             "Auto-refresh {} (every {}s)",
-            if self.auto_refresh { "on" } else { "off" },
-            self.refresh_secs
+            if self.refresh.enabled { "on" } else { "off" },
+            self.refresh.interval_secs
         ));
     }
 
     pub(super) fn set_refresh_interval(&mut self, secs: u64) {
-        self.refresh_secs = secs;
+        self.refresh.interval_secs = secs;
         // Start the new delay from now instead of firing immediately because
         // the previous interval had already elapsed.
-        self.last_fetch = Instant::now();
-        if self.auto_refresh {
+        self.refresh.last_fetch = Instant::now();
+        if self.refresh.enabled {
             self.set_status(format!("Auto-refresh every {secs}s"));
         } else {
             self.set_status(format!(
@@ -50,20 +50,20 @@ impl App {
     /// state and tab to the active TOML file.
     pub(super) fn save_settings(&mut self) -> bool {
         let values = config::Settings {
-            refresh_enabled: self.auto_refresh,
-            refresh_secs: self.refresh_secs,
-            sort: self.sort,
-            column_labels: self.columns.labels,
-            sticky_columns: self.columns.sticky.clone(),
-            hidden_columns: self.columns.hidden.clone(),
-            column_weights: self.columns.weights.clone(),
-            max_rows: self.max_rows,
+            refresh_enabled: self.refresh.enabled,
+            refresh_secs: self.refresh.interval_secs,
+            sort: self.queries.sort,
+            column_labels: self.queries.columns.labels,
+            sticky_columns: self.queries.columns.sticky.clone(),
+            hidden_columns: self.queries.columns.hidden.clone(),
+            column_weights: self.queries.columns.weights.clone(),
+            max_rows: self.config.max_rows,
             store_path: self.store.path().to_path_buf(),
-            history: self.history_settings.clone(),
+            history: self.history.settings.clone(),
             startup_tab: self.tab,
-            explain_query_position: self.explain_query_position,
+            explain_query_position: self.config.explain_query_position,
         };
-        match config::write_settings(&self.config_path, &values) {
+        match config::write_settings(&self.config.path, &values) {
             Ok(path) => {
                 self.set_status(format!("Settings saved to {}", path.display()));
                 true
