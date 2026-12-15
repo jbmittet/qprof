@@ -4,7 +4,7 @@
 //! (`palette::styled_lines`), so this module has no terminal dependency.
 
 use crate::config::ExplainQueryPosition;
-use crate::history_store::QueryHistory;
+use crate::store::QueryHistory;
 use chrono::{DateTime, Local};
 use qprof_core::attribution::{self, Segment};
 use qprof_core::diagnose;

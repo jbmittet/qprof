@@ -1072,7 +1072,9 @@ crates/db/        qprof_db: query-performance sources
   postgres/       pg_stat_statements provider (mod, tls, plan)
   demo/           synthetic dataset, schemas, EXPLAIN generator, and seeded history for --demo and tests
 src/              qprof binary (TUI)
-  main.rs         CLI, settings/config resolution, connection setup, event loop
+  main.rs         startup orchestration (config resolution, connection, app wiring)
+  cli.rs          CLI arguments and non-interactive subcommands (views, history, settings)
+  terminal.rs     RAII terminal lifecycle, mouse-wheel reporting, and TUI event loop
   app/            application state split by concern (mod, ports, input, columns,
                   views, details, history, settings)
   ui/             ratatui rendering split by concern (mod, tables, popups,
@@ -1081,8 +1083,8 @@ src/              qprof binary (TUI)
   tab.rs          top-level tabs
   clipboard.rs    OSC 52 / native clipboard copy
   config.rs       TOML schema, XDG + local loading, validation, save/reset, CLI precedence
-  store.rs        unified SQLite database (saved views + JSON import/export)
-  history_store.rs history & plan-version persistence methods on Store
+  store/          unified SQLite database (mod: saved views + JSON import/export;
+                  history: coalesced metric segments & structural plan versions)
 ARCHITECTURE.md   workspace layering, coalescing pipeline & SQLite ER diagrams
 qprof.toml.sample committed settings template (all defaults)
 qprof.toml        optional project-local settings override (git-ignored)

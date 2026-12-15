@@ -1,7 +1,6 @@
 use crate::config::{ExplainQueryPosition, HistorySettings};
 use crate::detail::Doc;
-use crate::history_store::TrackedQuerySummary;
-use crate::store::Store;
+use crate::store::{Store, TrackedQuerySummary};
 use crate::tab::Tab;
 use crate::ui::Clamped;
 use chrono::{DateTime, Local};
@@ -219,6 +218,17 @@ pub enum Popup {
         title: String,
         body: String,
     },
+}
+
+/// Explicit outcome of handling a key event inside an open modal popup.
+pub(super) enum PopupAction {
+    /// Keep the popup open (or transition directly to the returned popup).
+    Keep(Popup),
+    /// Dismiss the popup and return to the main screen.
+    Close,
+    /// The handler already updated `self.modal.active` (e.g. opened an error,
+    /// EXPLAIN, confirmation, or history modal); leave `self.modal.active` as-is.
+    Replaced,
 }
 
 /// Tables whose catalog metadata is shown in a query detail.

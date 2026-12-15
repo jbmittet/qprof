@@ -7,10 +7,9 @@
 
 use crate::clipboard::{self, CopyOutcome};
 use crate::config;
-use crate::history_store::{
-    PlanRecordOutcome, QueryHistory, RefreshRecordResult, TrackedQuerySummary,
+use crate::store::{
+    self, PlanRecordOutcome, QueryHistory, RefreshRecordResult, Store, TrackedQuerySummary,
 };
-use crate::store::{self, Store};
 use anyhow::Result;
 use chrono::{DateTime, Local, Utc};
 use qprof_core::history::{DigestIdentity, PlanSignature, PlanSource};

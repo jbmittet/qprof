@@ -204,8 +204,10 @@ impl App {
             return;
         }
         if let Some(popup) = self.modal.active.take() {
-            if let Some(p) = self.handle_popup_key(popup, key) {
-                self.modal.active = Some(p);
+            match self.handle_popup_key(popup, key) {
+                PopupAction::Keep(p) => self.modal.active = Some(p),
+                PopupAction::Close => self.modal.active = None,
+                PopupAction::Replaced => {}
             }
             return;
         }
@@ -357,27 +359,27 @@ impl App {
         }
     }
 
-    pub(super) fn handle_popup_key(&mut self, popup: Popup, key: KeyEvent) -> Option<Popup> {
+    pub(super) fn handle_popup_key(&mut self, popup: Popup, key: KeyEvent) -> PopupAction {
         match popup {
             Popup::Help { scroll } => self.help_popup_key(key, scroll),
             Popup::Error { title, body } => match key.code {
-                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => None,
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => PopupAction::Close,
                 KeyCode::Char('y') => {
                     self.copy_text(&body, "error text");
-                    Some(Popup::Error { title, body })
+                    PopupAction::Keep(Popup::Error { title, body })
                 }
                 KeyCode::Char('A') => {
                     self.toggle_auto_refresh();
-                    Some(Popup::Error { title, body })
+                    PopupAction::Keep(Popup::Error { title, body })
                 }
                 KeyCode::Char('W') => {
                     if self.save_settings() {
-                        Some(Popup::Error { title, body })
+                        PopupAction::Keep(Popup::Error { title, body })
                     } else {
-                        None
+                        PopupAction::Replaced
                     }
                 }
-                _ => Some(Popup::Error { title, body }),
+                _ => PopupAction::Keep(Popup::Error { title, body }),
             },
             Popup::Sort {
                 selected,
@@ -397,13 +399,13 @@ impl App {
                         }
                         ConfirmAction::ResetSettings { path } => self.reset_settings(&path),
                     }
-                    None
+                    PopupAction::Replaced
                 }
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                     self.set_status(action.cancel_status());
-                    None
+                    PopupAction::Close
                 }
-                _ => Some(Popup::Confirm(action)),
+                _ => PopupAction::Keep(Popup::Confirm(action)),
             },
             Popup::RefreshInterval { value, error } => {
                 self.refresh_interval_popup_key(key, value, error)
@@ -415,39 +417,41 @@ impl App {
     }
 
     /// Keys in the help popup.
-    pub(super) fn help_popup_key(&mut self, key: KeyEvent, mut scroll: u16) -> Option<Popup> {
+    pub(super) fn help_popup_key(&mut self, key: KeyEvent, mut scroll: u16) -> PopupAction {
         match key.code {
-            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('?') => None,
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('?') => {
+                PopupAction::Close
+            }
             KeyCode::Down | KeyCode::Char('j') => {
                 scroll = scroll.saturating_add(1);
-                Some(Popup::Help { scroll })
+                PopupAction::Keep(Popup::Help { scroll })
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 scroll = scroll.saturating_sub(1);
-                Some(Popup::Help { scroll })
+                PopupAction::Keep(Popup::Help { scroll })
             }
             KeyCode::PageDown | KeyCode::Char(' ') => {
                 scroll = scroll.saturating_add(15);
-                Some(Popup::Help { scroll })
+                PopupAction::Keep(Popup::Help { scroll })
             }
             KeyCode::PageUp => {
                 scroll = scroll.saturating_sub(15);
-                Some(Popup::Help { scroll })
+                PopupAction::Keep(Popup::Help { scroll })
             }
-            KeyCode::Home | KeyCode::Char('g') => Some(Popup::Help { scroll: 0 }),
+            KeyCode::Home | KeyCode::Char('g') => PopupAction::Keep(Popup::Help { scroll: 0 }),
             // Settings shortcuts stay available in read-only popups.
             KeyCode::Char('A') => {
                 self.toggle_auto_refresh();
-                Some(Popup::Help { scroll })
+                PopupAction::Keep(Popup::Help { scroll })
             }
             KeyCode::Char('W') => {
                 if self.save_settings() {
-                    Some(Popup::Help { scroll })
+                    PopupAction::Keep(Popup::Help { scroll })
                 } else {
-                    None
+                    PopupAction::Replaced
                 }
             }
-            _ => Some(Popup::Help { scroll }),
+            _ => PopupAction::Keep(Popup::Help { scroll }),
         }
     }
 }

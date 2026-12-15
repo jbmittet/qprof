@@ -319,7 +319,7 @@ impl App {
         doc: Doc,
         mut scroll: u16,
         kind: DetailKind,
-    ) -> Option<Popup> {
+    ) -> PopupAction {
         // Esc/Enter/q in a nested plan popup goes back to the previous modal.
         // Closing the query detail itself discards the live plan cache.
         if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
@@ -329,29 +329,28 @@ impl App {
                 {
                     cache.plan_scroll = scroll;
                 }
-                self.modal.active = Some(*back);
-                return None;
+                return PopupAction::Keep(*back);
             }
             self.modal.explain_cache = None;
             self.pending.explain = None;
-            return None;
+            return PopupAction::Close;
         }
 
         if matches!(key.code, KeyCode::Char('x')) && !key.modifiers.contains(KeyModifiers::CONTROL) {
             match &kind {
                 DetailKind::LivePlan => {
                     self.set_status("Already showing the cached EXPLAIN plan; Esc goes back");
-                    return Some(Popup::Detail { doc, scroll, kind });
+                    return PopupAction::Keep(Popup::Detail { doc, scroll, kind });
                 }
                 DetailKind::HistoryPlan => {
                     self.set_status("Inspecting a stored plan version; Esc returns to timeline");
-                    return Some(Popup::Detail { doc, scroll, kind });
+                    return PopupAction::Keep(Popup::Detail { doc, scroll, kind });
                 }
                 DetailKind::Query(row) => {
                     let row = (**row).clone();
                     let original = Popup::Detail { doc, scroll, kind };
                     self.open_plan_from_detail(original, row);
-                    return None;
+                    return PopupAction::Replaced;
                 }
                 DetailKind::Info => {
                     self.set_status("EXPLAIN is only available for query details");
@@ -365,7 +364,7 @@ impl App {
             let row = (**row).clone();
             let original = Popup::Detail { doc, scroll, kind };
             self.open_history_for_row(&row, Some(original));
-            return None;
+            return PopupAction::Replaced;
         }
         if matches!(key.code, KeyCode::Char('w'))
             && !key.modifiers.contains(KeyModifiers::CONTROL)
@@ -383,7 +382,7 @@ impl App {
                 history_note.as_deref(),
                 self.profile.metrics,
             );
-            return Some(Popup::Detail {
+            return PopupAction::Keep(Popup::Detail {
                 doc: rebuilt,
                 scroll,
                 kind,
@@ -399,7 +398,7 @@ impl App {
                     DetailKind::Info => ("detail text", doc.text()),
                 };
                 self.copy_text(&text, label);
-                Some(Popup::Detail { doc, scroll, kind })
+                PopupAction::Keep(Popup::Detail { doc, scroll, kind })
             }
             KeyCode::Char('Y') => {
                 let label = match &kind {
@@ -407,30 +406,30 @@ impl App {
                     DetailKind::Query(_) | DetailKind::Info => "detail text",
                 };
                 self.copy_text(&doc.text(), label);
-                Some(Popup::Detail { doc, scroll, kind })
+                PopupAction::Keep(Popup::Detail { doc, scroll, kind })
             }
             KeyCode::Down | KeyCode::Char('j') => {
                 scroll = scroll.saturating_add(1);
-                Some(Popup::Detail { doc, scroll, kind })
+                PopupAction::Keep(Popup::Detail { doc, scroll, kind })
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 scroll = scroll.saturating_sub(1);
-                Some(Popup::Detail { doc, scroll, kind })
+                PopupAction::Keep(Popup::Detail { doc, scroll, kind })
             }
             KeyCode::PageDown | KeyCode::Char(' ') => {
                 scroll = scroll.saturating_add(15);
-                Some(Popup::Detail { doc, scroll, kind })
+                PopupAction::Keep(Popup::Detail { doc, scroll, kind })
             }
             KeyCode::PageUp => {
                 scroll = scroll.saturating_sub(15);
-                Some(Popup::Detail { doc, scroll, kind })
+                PopupAction::Keep(Popup::Detail { doc, scroll, kind })
             }
-            KeyCode::Home | KeyCode::Char('g') => Some(Popup::Detail {
+            KeyCode::Home | KeyCode::Char('g') => PopupAction::Keep(Popup::Detail {
                 doc,
                 scroll: 0,
                 kind,
             }),
-            KeyCode::End | KeyCode::Char('G') => Some(Popup::Detail {
+            KeyCode::End | KeyCode::Char('G') => PopupAction::Keep(Popup::Detail {
                 doc,
                 scroll: u16::MAX,
                 kind,
@@ -439,16 +438,16 @@ impl App {
             // detail or plan.
             KeyCode::Char('A') => {
                 self.toggle_auto_refresh();
-                Some(Popup::Detail { doc, scroll, kind })
+                PopupAction::Keep(Popup::Detail { doc, scroll, kind })
             }
             KeyCode::Char('W') => {
                 if self.save_settings() {
-                    Some(Popup::Detail { doc, scroll, kind })
+                    PopupAction::Keep(Popup::Detail { doc, scroll, kind })
                 } else {
-                    None
+                    PopupAction::Replaced
                 }
             }
-            _ => Some(Popup::Detail { doc, scroll, kind }),
+            _ => PopupAction::Keep(Popup::Detail { doc, scroll, kind }),
         }
     }
 }

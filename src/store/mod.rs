@@ -1,4 +1,8 @@
-use crate::history_store;
+mod history;
+
+pub use history::{
+    PlanRecordOutcome, QueryHistory, RefreshRecordResult, TrackedQuerySummary,
+};
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use qprof_core::model::{Engine, FilterSet, SavedView, SortSpec};
@@ -15,10 +19,10 @@ const CURRENT_SCHEMA_VERSION: u32 = 1;
 /// Unified local SQLite persistence for saved filter views, coalesced query
 /// performance history, and structural EXPLAIN plan versions.
 pub struct Store {
-    pub(crate) conn: Connection,
+    conn: Connection,
     /// In `--demo` mode, synthetic history lives in an ephemeral in-memory
     /// database so demo runs never pollute the real SQLite file on disk.
-    pub(crate) demo_history: Option<Connection>,
+    demo_history: Option<Connection>,
     path: PathBuf,
 }
 
@@ -57,7 +61,7 @@ impl Store {
     pub fn enable_demo_history(&mut self) -> Result<()> {
         let conn = Connection::open_in_memory().context("opening in-memory demo history")?;
         configure_pragmas(&conn)?;
-        history_store::init_history_tables(&conn)?;
+        history::init_history_tables(&conn)?;
         self.demo_history = Some(conn);
         Ok(())
     }
@@ -75,11 +79,11 @@ impl Store {
         }
     }
 
-    pub(crate) fn history_conn(&self) -> &Connection {
+    fn history_conn(&self) -> &Connection {
         self.demo_history.as_ref().unwrap_or(&self.conn)
     }
 
-    pub(crate) fn history_conn_mut(&mut self) -> &mut Connection {
+    fn history_conn_mut(&mut self) -> &mut Connection {
         self.demo_history.as_mut().unwrap_or(&mut self.conn)
     }
 
@@ -189,7 +193,7 @@ fn save_view_on(conn: &Connection, view: &SavedView) -> Result<SavedView> {
 
 /// Configure SQLite connection PRAGMAs in the required order: set `busy_timeout`
 /// BEFORE switching `journal_mode = WAL` (which requires a write lock).
-pub(crate) fn configure_pragmas(conn: &Connection) -> Result<()> {
+fn configure_pragmas(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "PRAGMA busy_timeout = 5000;
          PRAGMA foreign_keys = ON;
@@ -224,7 +228,7 @@ fn init_unified_schema(conn: &mut Connection) -> Result<()> {
          );",
     )
     .context("initializing saved-views schema")?;
-    history_store::init_history_tables(&tx)?;
+    history::init_history_tables(&tx)?;
     if version < CURRENT_SCHEMA_VERSION {
         tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
             .context("updating SQLite schema version")?;

@@ -5,7 +5,7 @@
 //! literal-free structural plan signatures are stored on disk — never raw
 //! `QUERY_SAMPLE_TEXT` literals or connection credentials.
 
-use crate::store::Store;
+use super::Store;
 use anyhow::{Context, Result};
 use qprof_core::history::{
     DeltaOutcome, DigestIdentity, MAX_COALESCE_GAP_SECS, MetricSegment, PlanSignature, PlanSource,
@@ -806,7 +806,7 @@ fn count_rows<P: rusqlite::Params>(tx: &Transaction<'_>, sql: &str, params: P) -
     Ok(count.max(0) as usize)
 }
 
-pub(crate) fn init_history_tables(conn: &Connection) -> Result<()> {
+pub(super) fn init_history_tables(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS targets (
              id         INTEGER PRIMARY KEY AUTOINCREMENT,

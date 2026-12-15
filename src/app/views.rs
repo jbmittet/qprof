@@ -343,33 +343,33 @@ impl App {
         &mut self,
         key: KeyEvent,
         mut form: Box<FilterForm>,
-    ) -> Option<Popup> {
+    ) -> PopupAction {
         match key.code {
-            KeyCode::Esc => None,
+            KeyCode::Esc => PopupAction::Close,
             KeyCode::Enter => {
                 self.apply_filter(*form);
-                None
+                PopupAction::Replaced
             }
             KeyCode::Up | KeyCode::BackTab => {
                 form.selected = form.selected.saturating_sub(1);
                 form.error = None;
-                Some(Popup::Filter(form))
+                PopupAction::Keep(Popup::Filter(form))
             }
             KeyCode::Down | KeyCode::Tab => {
                 form.selected = (form.selected + 1).min(FILTER_FIELDS.len() - 1);
                 form.error = None;
-                Some(Popup::Filter(form))
+                PopupAction::Keep(Popup::Filter(form))
             }
             KeyCode::Char(' ') if FilterForm::is_toggle(form.selected) => {
                 form.toggle(form.selected);
-                Some(Popup::Filter(form))
+                PopupAction::Keep(Popup::Filter(form))
             }
             KeyCode::Backspace => {
                 if let Some(text) = form.text_mut(form.selected) {
                     text.pop();
                 }
                 form.error = None;
-                Some(Popup::Filter(form))
+                PopupAction::Keep(Popup::Filter(form))
             }
             KeyCode::Char(c)
                 if !key.modifiers.contains(KeyModifiers::CONTROL)
@@ -379,38 +379,40 @@ impl App {
                     text.push(c);
                 }
                 form.error = None;
-                Some(Popup::Filter(form))
+                PopupAction::Keep(Popup::Filter(form))
             }
-            _ => Some(Popup::Filter(form)),
+            _ => PopupAction::Keep(Popup::Filter(form)),
         }
     }
 
     /// Keys while naming a saved view.
-    pub(super) fn save_view_popup_key(&mut self, key: KeyEvent, mut name: String) -> Option<Popup> {
+    pub(super) fn save_view_popup_key(&mut self, key: KeyEvent, mut name: String) -> PopupAction {
         match key.code {
-            KeyCode::Esc => None,
+            KeyCode::Esc => PopupAction::Close,
             KeyCode::Enter => {
                 let name = name.trim().to_string();
                 if name.is_empty() {
                     self.set_error("A view name is required");
-                    Some(Popup::SaveView { name })
+                    PopupAction::Keep(Popup::SaveView { name })
                 } else {
                     match self.store.find_by_name(&name) {
-                        Ok(Some(_)) => Some(Popup::Confirm(ConfirmAction::OverwriteView { name })),
+                        Ok(Some(_)) => {
+                            PopupAction::Keep(Popup::Confirm(ConfirmAction::OverwriteView { name }))
+                        }
                         Ok(None) => {
                             self.save_view(&name);
-                            None
+                            PopupAction::Replaced
                         }
                         Err(err) => {
                             self.set_error(format!("Checking existing views: {err:#}"));
-                            Some(Popup::SaveView { name })
+                            PopupAction::Keep(Popup::SaveView { name })
                         }
                     }
                 }
             }
             _ => {
                 apply_text_edit(&mut name, key, false);
-                Some(Popup::SaveView { name })
+                PopupAction::Keep(Popup::SaveView { name })
             }
         }
     }
@@ -421,14 +423,14 @@ impl App {
         key: KeyEvent,
         action: PathAction,
         mut value: String,
-    ) -> Option<Popup> {
+    ) -> PopupAction {
         match key.code {
-            KeyCode::Esc => None,
+            KeyCode::Esc => PopupAction::Close,
             KeyCode::Enter => {
                 let path = value.trim().to_string();
                 if path.is_empty() {
                     self.set_error("A file path is required");
-                    return Some(Popup::Path { action, value });
+                    return PopupAction::Keep(Popup::Path { action, value });
                 }
                 match action {
                     PathAction::Import => self.import_views(&path),
@@ -444,11 +446,11 @@ impl App {
                         self.export_views(&path, &views);
                     }
                 }
-                None
+                PopupAction::Replaced
             }
             _ => {
                 apply_text_edit(&mut value, key, false);
-                Some(Popup::Path { action, value })
+                PopupAction::Keep(Popup::Path { action, value })
             }
         }
     }

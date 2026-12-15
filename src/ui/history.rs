@@ -1078,7 +1078,7 @@ fn format_segment_span(start: i64, end: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::history_store::QueryHistory;
+    use crate::store::QueryHistory;
     use qprof_core::history::{CounterDelta, DigestIdentity, PlanSource, PlanVersion};
 
     fn sample_state(panel: HistoryPanel) -> HistoryViewState {

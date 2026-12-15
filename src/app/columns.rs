@@ -374,18 +374,18 @@ impl App {
         mut direction: Option<bool>,
         original: SortSpec,
         mut columns: Vec<SortColumn>,
-    ) -> Option<Popup> {
+    ) -> PopupAction {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.restore_sort(original);
-                None
+                PopupAction::Close
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 selected = selected.saturating_sub(1);
                 // Moving the highlight only picks the row to pin or hide;
                 // the column chosen with `d` stays the sort column.
                 direction = None;
-                Some(Popup::Sort {
+                PopupAction::Keep(Popup::Sort {
                     selected,
                     direction,
                     original,
@@ -395,7 +395,7 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => {
                 selected = (selected + 1).min(columns.len().saturating_sub(1));
                 direction = None;
-                Some(Popup::Sort {
+                PopupAction::Keep(Popup::Sort {
                     selected,
                     direction,
                     original,
@@ -404,7 +404,7 @@ impl App {
             }
             KeyCode::Enter => {
                 self.apply_sort_column(columns[selected], direction, true);
-                None
+                PopupAction::Close
             }
             KeyCode::Char(' ') => {
                 let column = columns[selected];
@@ -414,7 +414,7 @@ impl App {
                     .iter()
                     .position(|candidate| *candidate == column)
                     .unwrap_or(selected);
-                Some(Popup::Sort {
+                PopupAction::Keep(Popup::Sort {
                     selected,
                     direction,
                     original,
@@ -423,7 +423,7 @@ impl App {
             }
             KeyCode::Char('h') => {
                 self.toggle_hide(columns[selected]);
-                Some(Popup::Sort {
+                PopupAction::Keep(Popup::Sort {
                     selected,
                     direction,
                     original,
@@ -438,7 +438,7 @@ impl App {
                     .iter()
                     .position(|candidate| *candidate == column)
                     .unwrap_or(selected);
-                Some(Popup::Sort {
+                PopupAction::Keep(Popup::Sort {
                     selected,
                     direction,
                     original,
@@ -453,7 +453,7 @@ impl App {
                     .iter()
                     .position(|candidate| *candidate == column)
                     .unwrap_or(selected);
-                Some(Popup::Sort {
+                PopupAction::Keep(Popup::Sort {
                     selected,
                     direction,
                     original,
@@ -468,7 +468,7 @@ impl App {
                     .iter()
                     .position(|candidate| *candidate == column)
                     .unwrap_or(selected);
-                Some(Popup::Sort {
+                PopupAction::Keep(Popup::Sort {
                     selected,
                     direction,
                     original,
@@ -477,7 +477,7 @@ impl App {
             }
             KeyCode::Char('H') => {
                 self.toggle_all_hidden();
-                Some(Popup::Sort {
+                PopupAction::Keep(Popup::Sort {
                     selected,
                     direction,
                     original,
@@ -486,7 +486,7 @@ impl App {
             }
             KeyCode::Char('A') => {
                 self.toggle_auto_refresh();
-                Some(Popup::Sort {
+                PopupAction::Keep(Popup::Sort {
                     selected,
                     direction,
                     original,
@@ -495,7 +495,7 @@ impl App {
             }
             KeyCode::Char('L') => {
                 self.toggle_column_labels();
-                Some(Popup::Sort {
+                PopupAction::Keep(Popup::Sort {
                     selected,
                     direction,
                     original,
@@ -508,8 +508,11 @@ impl App {
                 // everything at once. Saving does not flip the active
                 // column's direction when no pending direction was chosen.
                 self.apply_sort_column(columns[selected], direction, false);
-                self.save_settings();
-                None
+                if self.save_settings() {
+                    PopupAction::Close
+                } else {
+                    PopupAction::Replaced
+                }
             }
             KeyCode::Char('d') => {
                 let col = columns[selected];
@@ -529,14 +532,14 @@ impl App {
                     .iter()
                     .position(|candidate| *candidate == col)
                     .unwrap_or(selected);
-                Some(Popup::Sort {
+                PopupAction::Keep(Popup::Sort {
                     selected,
                     direction,
                     original,
                     columns,
                 })
             }
-            _ => Some(Popup::Sort {
+            _ => PopupAction::Keep(Popup::Sort {
                 selected,
                 direction,
                 original,

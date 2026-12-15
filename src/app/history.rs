@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::detail;
-use crate::history_store::{PlanRecordOutcome, QueryHistory};
+use crate::store::{PlanRecordOutcome, QueryHistory};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use qprof_core::history::{DigestIdentity, HistoryMetric, TimeRange};
 use qprof_core::model::{PlanReport, QueryRow};
@@ -428,43 +428,41 @@ impl App {
         &mut self,
         key: KeyEvent,
         mut state: Box<HistoryViewState>,
-    ) -> Option<Popup> {
+    ) -> PopupAction {
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => {
-                if let Some(back) = self.modal.history_back.take() {
-                    self.modal.active = Some(*back);
-                }
-                None
-            }
+            KeyCode::Esc | KeyCode::Char('q') => match self.modal.history_back.take() {
+                Some(back) => PopupAction::Keep(*back),
+                None => PopupAction::Close,
+            },
             KeyCode::Right | KeyCode::Char('m') => {
                 if !state.metrics.is_empty() {
                     state.metric_idx = (state.metric_idx + 1) % state.metrics.len();
                 }
-                Some(Popup::History(state))
+                PopupAction::Keep(Popup::History(state))
             }
             KeyCode::Left => {
                 if !state.metrics.is_empty() {
                     state.metric_idx =
                         (state.metric_idx + state.metrics.len() - 1) % state.metrics.len();
                 }
-                Some(Popup::History(state))
+                PopupAction::Keep(Popup::History(state))
             }
             KeyCode::Char('[') => {
                 state.range = state.range.prev();
                 self.reload_history_state(&mut state);
-                Some(Popup::History(state))
+                PopupAction::Keep(Popup::History(state))
             }
             KeyCode::Char(']') => {
                 state.range = state.range.next();
                 self.reload_history_state(&mut state);
-                Some(Popup::History(state))
+                PopupAction::Keep(Popup::History(state))
             }
             KeyCode::Tab | KeyCode::BackTab => {
                 state.panel = match state.panel {
                     HistoryPanel::Plans => HistoryPanel::Segments,
                     HistoryPanel::Segments => HistoryPanel::Plans,
                 };
-                Some(Popup::History(state))
+                PopupAction::Keep(Popup::History(state))
             }
             KeyCode::Down | KeyCode::Char('j') => {
                 match state.panel {
@@ -479,7 +477,7 @@ impl App {
                         }
                     }
                 }
-                Some(Popup::History(state))
+                PopupAction::Keep(Popup::History(state))
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 match state.panel {
@@ -490,12 +488,12 @@ impl App {
                         state.segment_selected = state.segment_selected.saturating_sub(1);
                     }
                 }
-                Some(Popup::History(state))
+                PopupAction::Keep(Popup::History(state))
             }
             KeyCode::Enter if state.panel == HistoryPanel::Plans => {
                 if state.history.plans.is_empty() {
                     self.set_status("No plan versions recorded yet (press x to capture now)");
-                    return Some(Popup::History(state));
+                    return PopupAction::Keep(Popup::History(state));
                 }
                 let doc = detail::plan_version_detail(
                     &state.history,
@@ -503,7 +501,7 @@ impl App {
                     self.profile.metrics,
                 );
                 self.modal.detail_back = Some(Box::new(Popup::History(state)));
-                Some(Popup::Detail {
+                PopupAction::Keep(Popup::Detail {
                     doc,
                     scroll: 0,
                     kind: DetailKind::HistoryPlan,
@@ -521,7 +519,7 @@ impl App {
                 } else {
                     self.set_status("Query not in current live snapshot; cannot run EXPLAIN");
                 }
-                Some(Popup::History(state))
+                PopupAction::Keep(Popup::History(state))
             }
             KeyCode::Char('w') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 let next = !state.history.watched;
@@ -542,20 +540,20 @@ impl App {
                     }
                     Err(e) => self.set_error(format!("Could not toggle watch: {e:#}")),
                 }
-                Some(Popup::History(state))
+                PopupAction::Keep(Popup::History(state))
             }
             KeyCode::Char('A') => {
                 self.toggle_auto_refresh();
-                Some(Popup::History(state))
+                PopupAction::Keep(Popup::History(state))
             }
             KeyCode::Char('W') => {
                 if self.save_settings() {
-                    Some(Popup::History(state))
+                    PopupAction::Keep(Popup::History(state))
                 } else {
-                    None
+                    PopupAction::Replaced
                 }
             }
-            _ => Some(Popup::History(state)),
+            _ => PopupAction::Keep(Popup::History(state)),
         }
     }
 

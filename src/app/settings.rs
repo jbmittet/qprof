@@ -90,32 +90,35 @@ impl App {
         key: KeyEvent,
         mut value: String,
         mut error: Option<String>,
-    ) -> Option<Popup> {
+    ) -> PopupAction {
         match key.code {
             KeyCode::Esc => {
                 self.set_status("Refresh interval unchanged");
-                None
+                PopupAction::Close
             }
             KeyCode::Enter => match parse_refresh_interval(&value) {
                 Ok(secs) => {
                     self.set_refresh_interval(secs);
-                    None
+                    PopupAction::Close
                 }
                 Err(msg) => {
                     error = Some(msg);
-                    Some(Popup::RefreshInterval { value, error })
+                    PopupAction::Keep(Popup::RefreshInterval { value, error })
                 }
             },
             KeyCode::Char('W') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 match parse_refresh_interval(&value) {
                     Ok(secs) => {
                         self.set_refresh_interval(secs);
-                        self.save_settings();
-                        None
+                        if self.save_settings() {
+                            PopupAction::Close
+                        } else {
+                            PopupAction::Replaced
+                        }
                     }
                     Err(msg) => {
                         error = Some(msg);
-                        Some(Popup::RefreshInterval { value, error })
+                        PopupAction::Keep(Popup::RefreshInterval { value, error })
                     }
                 }
             }
@@ -123,7 +126,7 @@ impl App {
                 if apply_text_edit(&mut value, key, true) {
                     error = None;
                 }
-                Some(Popup::RefreshInterval { value, error })
+                PopupAction::Keep(Popup::RefreshInterval { value, error })
             }
         }
     }
