@@ -153,11 +153,11 @@ pub fn query_detail(
     if show_pg {
         lines.push(format!(
             "Blocks touched (PG):   {}",
-            fmt_opt(row.blocks_touched)
+            fmt_opt(row.blocks_touched())
         ));
         lines.push(format!(
             "Cache hit (PG): {}",
-            row.cache_hit_pct
+            row.cache_hit_pct()
                 .map(|v| format!("{v:.1}%"))
                 .unwrap_or_else(|| "—".into())
         ));
@@ -732,8 +732,8 @@ mod tests {
             rows_sent: Some(10),
             no_index_used: Some(2),
             tmp_disk_tables: Some(1),
-            blocks_touched: Some(500),
-            cache_hit_pct: Some(90.0),
+            shared_blks_hit: Some(450),
+            shared_blks_read: Some(50),
             first_seen: None,
             last_seen: None,
             interval: None,

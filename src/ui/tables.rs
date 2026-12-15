@@ -214,15 +214,16 @@ fn no_index_cell(r: &QueryRow) -> Cell<'static> {
 }
 
 fn blocks_cell(r: &QueryRow) -> Cell<'static> {
-    Cell::from(right(fmt_compact_opt(r.blocks_touched))).style(na_style(r.blocks_touched.is_none()))
+    let blocks = r.blocks_touched();
+    Cell::from(right(fmt_compact_opt(blocks))).style(na_style(blocks.is_none()))
 }
 
 fn cache_hit_cell(r: &QueryRow) -> Cell<'static> {
-    let text = r
-        .cache_hit_pct
-        .map(|pct| format!("{pct:.1}%"))
+    let pct = r.cache_hit_pct();
+    let text = pct
+        .map(|p| format!("{p:.1}%"))
         .unwrap_or_else(|| "—".to_string());
-    Cell::from(right(text)).style(na_style(r.cache_hit_pct.is_none()))
+    Cell::from(right(text)).style(na_style(pct.is_none()))
 }
 
 fn last_seen_cell(r: &QueryRow) -> Cell<'static> {

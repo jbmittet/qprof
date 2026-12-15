@@ -841,11 +841,11 @@ pub(super) fn init_history_tables(conn: &Connection) -> Result<()> {
              id                   INTEGER PRIMARY KEY AUTOINCREMENT,
              query_id             INTEGER NOT NULL REFERENCES tracked_queries(id) ON DELETE CASCADE,
              started_at           INTEGER NOT NULL,
-             ended_at             INTEGER NOT NULL,
+             ended_at             INTEGER NOT NULL CHECK (ended_at >= started_at),
              is_reset             INTEGER NOT NULL DEFAULT 0,
-             sample_count         INTEGER NOT NULL,
+             sample_count         INTEGER NOT NULL CHECK (sample_count >= 0),
              elapsed_secs         REAL NOT NULL,
-             calls                INTEGER NOT NULL,
+             calls                INTEGER NOT NULL CHECK (calls >= 0),
              time_ms              REAL NOT NULL,
              rows_examined        INTEGER,
              rows_sent            INTEGER,
@@ -878,6 +878,59 @@ pub(super) fn init_history_tables(conn: &Connection) -> Result<()> {
              ON plan_versions(query_id, captured_at);",
     )
     .context("initializing history database schema")?;
+    Ok(())
+}
+
+/// Migrate a schema v1 database to v2 by rebuilding `metric_segments` with
+/// `CHECK` constraints (`calls >= 0`, `sample_count >= 0`, `ended_at >= started_at`),
+/// clamping any pre-existing out-of-range rows while preserving all history.
+pub(super) fn migrate_v1_to_v2(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE metric_segments_v2 (
+             id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+             query_id             INTEGER NOT NULL REFERENCES tracked_queries(id) ON DELETE CASCADE,
+             started_at           INTEGER NOT NULL,
+             ended_at             INTEGER NOT NULL CHECK (ended_at >= started_at),
+             is_reset             INTEGER NOT NULL DEFAULT 0,
+             sample_count         INTEGER NOT NULL CHECK (sample_count >= 0),
+             elapsed_secs         REAL NOT NULL,
+             calls                INTEGER NOT NULL CHECK (calls >= 0),
+             time_ms              REAL NOT NULL,
+             rows_examined        INTEGER,
+             rows_sent            INTEGER,
+             no_index_used        INTEGER,
+             tmp_disk_tables      INTEGER,
+             sort_merge_passes    INTEGER,
+             shared_blks_hit      INTEGER,
+             shared_blks_read     INTEGER,
+             temp_blks_written    INTEGER,
+             anchor_mean_ms       REAL NOT NULL,
+             anchor_work_per_call REAL
+         );
+         INSERT INTO metric_segments_v2
+             (id, query_id, started_at, ended_at, is_reset, sample_count, elapsed_secs,
+              calls, time_ms, rows_examined, rows_sent, no_index_used,
+              tmp_disk_tables, sort_merge_passes, shared_blks_hit,
+              shared_blks_read, temp_blks_written, anchor_mean_ms, anchor_work_per_call)
+         SELECT
+             id, query_id, started_at,
+             CASE WHEN ended_at < started_at THEN started_at ELSE ended_at END,
+             is_reset,
+             CASE WHEN sample_count < 0 THEN 0 ELSE sample_count END,
+             elapsed_secs,
+             CASE WHEN calls < 0 THEN 0 ELSE calls END,
+             time_ms, rows_examined, rows_sent, no_index_used,
+             tmp_disk_tables, sort_merge_passes, shared_blks_hit,
+             shared_blks_read, temp_blks_written, anchor_mean_ms, anchor_work_per_call
+         FROM metric_segments;
+         DROP TABLE metric_segments;
+         ALTER TABLE metric_segments_v2 RENAME TO metric_segments;
+         CREATE INDEX IF NOT EXISTS idx_segments_query_time
+             ON metric_segments(query_id, started_at);
+         CREATE INDEX IF NOT EXISTS idx_segments_ended_at
+             ON metric_segments(ended_at);",
+    )
+    .context("migrating metric_segments to schema v2")?;
     Ok(())
 }
 
@@ -1585,5 +1638,152 @@ mod tests {
         assert_eq!(hist.segments[0].started_at, after_gap);
         assert_eq!(hist.segments[0].ended_at, after_gap + 30);
         assert_eq!(hist.segments[0].active().unwrap().calls, 100);
+    }
+
+    #[test]
+    fn metric_segments_check_constraints_reject_invalid_rows() {
+        let store = Store::open_in_memory().unwrap();
+        let target = store
+            .ensure_target("mysql://db:3306/shop", Some(Engine::MySql), "shop", 1_000)
+            .unwrap();
+        let qid = store
+            .ensure_query(target, &sample_row(10, 100.0, 100, 10, 0), 1_000)
+            .unwrap();
+
+        // Negative calls must fail CHECK (calls >= 0).
+        let neg_calls = store.history_conn().execute(
+            "INSERT INTO metric_segments
+                (query_id, started_at, ended_at, is_reset, sample_count, elapsed_secs,
+                 calls, time_ms, anchor_mean_ms)
+             VALUES (?1, 1000, 1030, 0, 1, 30.0, -5, 10.0, 1.0)",
+            params![qid],
+        );
+        assert!(neg_calls.is_err(), "negative calls must violate CHECK");
+
+        // Inverted bounds must fail CHECK (ended_at >= started_at).
+        let inverted = store.history_conn().execute(
+            "INSERT INTO metric_segments
+                (query_id, started_at, ended_at, is_reset, sample_count, elapsed_secs,
+                 calls, time_ms, anchor_mean_ms)
+             VALUES (?1, 1050, 1000, 0, 1, 30.0, 10, 10.0, 1.0)",
+            params![qid],
+        );
+        assert!(inverted.is_err(), "ended_at < started_at must violate CHECK");
+    }
+
+    #[test]
+    fn migrates_v1_database_to_v2_with_check_constraints_preserving_data() {
+        let dir = crate::test_util::TempDir::new("qprof_v1_migrate");
+        let path = dir.path().join("legacy.sqlite3");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "PRAGMA user_version = 1;
+                 CREATE TABLE saved_views (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                     description TEXT NOT NULL DEFAULT '',
+                     engine TEXT,
+                     filters_json TEXT NOT NULL,
+                     sort_json TEXT NOT NULL,
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL
+                 );
+                 CREATE TABLE targets (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     target_key TEXT NOT NULL UNIQUE,
+                     engine TEXT,
+                     label TEXT NOT NULL,
+                     created_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE tracked_queries (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     target_id INTEGER NOT NULL REFERENCES targets(id) ON DELETE CASCADE,
+                     digest TEXT NOT NULL,
+                     schema_name TEXT NOT NULL DEFAULT '',
+                     db_name TEXT NOT NULL DEFAULT '',
+                     user_name TEXT NOT NULL DEFAULT '',
+                     digest_text TEXT NOT NULL,
+                     watched INTEGER NOT NULL DEFAULT 0,
+                     last_raw_at INTEGER,
+                     last_calls INTEGER,
+                     last_time_ms REAL,
+                     last_rows_examined INTEGER,
+                     last_rows_sent INTEGER,
+                     last_no_index_used INTEGER,
+                     last_tmp_disk_tables INTEGER,
+                     last_sort_merge_passes INTEGER,
+                     last_shared_blks_hit INTEGER,
+                     last_shared_blks_read INTEGER,
+                     last_temp_blks_written INTEGER,
+                     last_plan_check_at INTEGER,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     UNIQUE(target_id, digest, schema_name, db_name, user_name)
+                 );
+                 CREATE TABLE metric_segments (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     query_id INTEGER NOT NULL REFERENCES tracked_queries(id) ON DELETE CASCADE,
+                     started_at INTEGER NOT NULL,
+                     ended_at INTEGER NOT NULL,
+                     is_reset INTEGER NOT NULL DEFAULT 0,
+                     sample_count INTEGER NOT NULL,
+                     elapsed_secs REAL NOT NULL,
+                     calls INTEGER NOT NULL,
+                     time_ms REAL NOT NULL,
+                     rows_examined INTEGER,
+                     rows_sent INTEGER,
+                     no_index_used INTEGER,
+                     tmp_disk_tables INTEGER,
+                     sort_merge_passes INTEGER,
+                     shared_blks_hit INTEGER,
+                     shared_blks_read INTEGER,
+                     temp_blks_written INTEGER,
+                     anchor_mean_ms REAL NOT NULL,
+                     anchor_work_per_call REAL
+                 );
+                 CREATE TABLE plan_versions (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     query_id INTEGER NOT NULL REFERENCES tracked_queries(id) ON DELETE CASCADE,
+                     plan_hash TEXT NOT NULL,
+                     captured_at INTEGER NOT NULL,
+                     plan_source TEXT NOT NULL,
+                     summary TEXT NOT NULL,
+                     canonical_json TEXT NOT NULL,
+                     rendered_plan TEXT NOT NULL,
+                     diff_summary TEXT NOT NULL DEFAULT ''
+                 );
+                 INSERT INTO targets (id, target_key, engine, label, created_at)
+                 VALUES (1, 'mysql://db:3306/shop', 'mysql', 'shop', 1000);
+                 INSERT INTO tracked_queries (id, target_id, digest, digest_text, watched, created_at, updated_at)
+                 VALUES (1, 1, 'd1', 'SELECT 1', 1, 1000, 1000);
+                 INSERT INTO metric_segments
+                     (id, query_id, started_at, ended_at, is_reset, sample_count, elapsed_secs,
+                      calls, time_ms, anchor_mean_ms)
+                 VALUES (1, 1, 1000, 1060, 0, 2, 60.0, 50, 250.0, 5.0);",
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&path).unwrap();
+        let ver: u32 = store
+            .history_conn()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 2);
+
+        let hist = store.load_history(1, None).unwrap().unwrap();
+        assert_eq!(hist.segments.len(), 1);
+        assert_eq!(hist.segments[0].active().unwrap().calls, 50);
+
+        // Migrated table now enforces CHECK constraints.
+        let bad = store.history_conn().execute(
+            "INSERT INTO metric_segments
+                (query_id, started_at, ended_at, is_reset, sample_count, elapsed_secs,
+                 calls, time_ms, anchor_mean_ms)
+             VALUES (1, 2000, 1900, 0, 1, 10.0, 5, 10.0, 2.0)",
+            [],
+        );
+        assert!(bad.is_err());
     }
 }

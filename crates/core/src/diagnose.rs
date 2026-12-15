@@ -93,15 +93,16 @@ pub fn counter_findings(row: &QueryRow, metrics: Metrics) -> Vec<String> {
     }
 
     if metrics.shared_blocks() {
-        if let Some(hit) = row.cache_hit_pct
-            && row.blocks_touched.unwrap_or(0) >= 1_000
+        let blocks = row.blocks_touched();
+        if let Some(hit) = row.cache_hit_pct()
+            && blocks.unwrap_or(0) >= 1_000
             && hit < 95.0
         {
             out.push(format!(
                 "Shared-buffer cache hit ratio is {hit:.1}% (below 95%)."
             ));
         }
-        if let Some(blocks) = row.blocks_touched {
+        if let Some(blocks) = blocks {
             let per_call = blocks as f64 / calls;
             if per_call >= 1_000.0 {
                 out.push(format!(
@@ -350,8 +351,6 @@ mod tests {
             rows_sent: None,
             no_index_used: None,
             tmp_disk_tables: None,
-            blocks_touched: None,
-            cache_hit_pct: None,
             first_seen: None,
             last_seen: None,
             interval: None,
@@ -431,8 +430,8 @@ mod tests {
         assert!(mysql.iter().any(|f| f.contains("rows examined")));
         assert!(counter_findings(&r, Metrics::POSTGRES).is_empty());
 
-        r.cache_hit_pct = Some(80.0);
-        r.blocks_touched = Some(2_000_000);
+        r.shared_blks_hit = Some(1_600_000);
+        r.shared_blks_read = Some(400_000);
         let pg = counter_findings(&r, Metrics::POSTGRES);
         assert!(pg.iter().any(|f| f.contains("cache hit")));
         assert!(pg.iter().any(|f| f.contains("blocks")));

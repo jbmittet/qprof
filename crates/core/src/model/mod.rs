@@ -214,15 +214,12 @@ pub struct QueryRow {
     pub tmp_disk_tables: Option<u64>,
     /// MySQL: SUM_SORT_MERGE_PASSES.
     pub sort_merge_passes: Option<u64>,
-    /// PostgreSQL: shared_blks_hit + shared_blks_read.
-    pub blocks_touched: Option<u64>,
-    /// PostgreSQL: raw monotonic shared_blks_hit counter (for interval deltas).
+    /// PostgreSQL: raw monotonic shared_blks_hit counter.
     pub shared_blks_hit: Option<u64>,
-    /// PostgreSQL: raw monotonic shared_blks_read counter (for interval deltas).
+    /// PostgreSQL: raw monotonic shared_blks_read counter.
     pub shared_blks_read: Option<u64>,
     /// PostgreSQL: raw monotonic temp_blks_written counter.
     pub temp_blks_written: Option<u64>,
-    pub cache_hit_pct: Option<f64>,
     pub first_seen: Option<DateTime<Utc>>,
     pub last_seen: Option<DateTime<Utc>>,
     /// MySQL 8.0+ `QUERY_SAMPLE_TEXT`: transient in-memory sample used only to
@@ -234,6 +231,22 @@ pub struct QueryRow {
 }
 
 impl QueryRow {
+    /// Total shared buffer blocks touched (`shared_blks_hit + shared_blks_read`).
+    pub fn blocks_touched(&self) -> Option<u64> {
+        match (self.shared_blks_hit, self.shared_blks_read) {
+            (Some(hit), Some(read)) => Some(hit.saturating_add(read)),
+            _ => None,
+        }
+    }
+
+    /// Buffer-cache hit percentage (`hit * 100 / (hit + read)`), or `None` when
+    /// no blocks were touched or block counters are unavailable.
+    pub fn cache_hit_pct(&self) -> Option<f64> {
+        let hit = self.shared_blks_hit?;
+        let total = self.blocks_touched()?;
+        (total > 0).then(|| hit as f64 * 100.0 / total as f64)
+    }
+
     pub fn table_list(&self) -> String {
         if self.tables.is_empty() {
             "—".to_string()

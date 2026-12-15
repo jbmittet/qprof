@@ -88,11 +88,6 @@ impl PostgresSource {
             let total_ms = opt_f64(&row, 5).unwrap_or(0.0);
             let hit = opt_i64(&row, 8).unwrap_or(0).max(0);
             let read = opt_i64(&row, 9).unwrap_or(0).max(0);
-            let cache_hit_pct = if hit + read > 0 {
-                Some(hit as f64 * 100.0 / (hit + read) as f64)
-            } else {
-                None
-            };
             out.push(QueryRow {
                 digest: opt_string(&row, 0).unwrap_or_default(),
                 tables: extract_tables(&query),
@@ -113,11 +108,9 @@ impl PostgresSource {
                 no_index_used: None,
                 tmp_disk_tables: None,
                 sort_merge_passes: None,
-                blocks_touched: Some((hit + read) as u64),
                 shared_blks_hit: Some(hit as u64),
                 shared_blks_read: Some(read as u64),
                 temp_blks_written: opt_i64(&row, 10).map(|v| v.max(0) as u64),
-                cache_hit_pct,
                 first_seen: None,
                 last_seen: None,
                 sample_query: None,

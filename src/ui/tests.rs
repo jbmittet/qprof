@@ -1683,8 +1683,8 @@ fn hidden_columns_render_their_real_values() {
     let row = &mut fx.app.queries.visible[0];
     row.max_time_ms = Some(2_312.7);
     row.no_index_used = Some(12_004);
-    row.blocks_touched = Some(5_154_249);
-    row.cache_hit_pct = Some(88.0);
+    row.shared_blks_hit = Some(4_535_739);
+    row.shared_blks_read = Some(618_510);
     row.last_seen = Some(fixed);
     let expected_last_seen = fixed
         .with_timezone(&Local)

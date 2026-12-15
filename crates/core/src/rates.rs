@@ -59,8 +59,6 @@ mod tests {
             rows_sent: None,
             no_index_used: None,
             tmp_disk_tables: None,
-            blocks_touched: None,
-            cache_hit_pct: None,
             first_seen: None,
             last_seen: None,
             interval: None,

@@ -14,7 +14,7 @@ pub const DEFAULT_STORE_FILE: &str = "qprof.sqlite3";
 pub const EXPORT_FORMAT: &str = "qprof-views";
 const LEGACY_EXPORT_FORMAT: &str = "db-tools-views";
 pub const EXPORT_VERSION: u32 = 1;
-const CURRENT_SCHEMA_VERSION: u32 = 1;
+const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 /// Unified local SQLite persistence for saved filter views, coalesced query
 /// performance history, and structural EXPLAIN plan versions.
@@ -229,6 +229,9 @@ fn init_unified_schema(conn: &mut Connection) -> Result<()> {
     )
     .context("initializing saved-views schema")?;
     history::init_history_tables(&tx)?;
+    if version == 1 {
+        history::migrate_v1_to_v2(&tx)?;
+    }
     if version < CURRENT_SCHEMA_VERSION {
         tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
             .context("updating SQLite schema version")?;

@@ -396,7 +396,6 @@ impl QuerySource for DemoSource {
                     sort_merge_passes: Some(if q.tmp_disk_tables.unwrap_or(0) > 0 { 14 } else { 0 }),
                     // Alternate which engine-specific metric block is present
                     // so both MySQL-only and PostgreSQL-only columns are shown.
-                    blocks_touched: blocks,
                     shared_blks_hit,
                     shared_blks_read,
                     temp_blks_written: if i % 3 == 0 {
@@ -404,7 +403,6 @@ impl QuerySource for DemoSource {
                     } else {
                         None
                     },
-                    cache_hit_pct,
                     first_seen: Some(now - Duration::days(7)),
                     last_seen: Some(now - Duration::seconds((i as i64) * 37)),
                     sample_query: None,
