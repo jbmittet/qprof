@@ -544,8 +544,9 @@ Notes:
   SQL text. Schema-qualified and quoted names work; CTE names, subquery aliases
   and table-valued functions are handled heuristically.
 - **Only the top `--max-rows` aggregates by total time are fetched.** Filtering
-  and sorting happen over that set. If you need statements with a small total
-  time but many calls, raise `--max-rows`.
+  and sorting happen over that set; whenever the server has more digests than
+  the limit, the Queries header displays `⚠ capped at N (--max-rows)`. If you
+  need statements with a small total time but many calls, raise `--max-rows`.
 
 ### What “Calls” and “Total time” cover
 
