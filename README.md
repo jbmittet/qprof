@@ -1073,7 +1073,7 @@ crates/db/        qprof_db: query-performance sources
   demo/           synthetic dataset, schemas, EXPLAIN generator, and seeded history for --demo and tests
 src/              qprof binary (TUI)
   main.rs         CLI, settings/config resolution, connection setup, event loop
-  app/            application state split by concern (mod, input, columns,
+  app/            application state split by concern (mod, ports, input, columns,
                   views, details, history, settings)
   ui/             ratatui rendering split by concern (mod, tables, popups,
                   history + HistoryChartModel, tests)

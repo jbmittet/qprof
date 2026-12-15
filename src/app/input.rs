@@ -77,35 +77,12 @@ impl App {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn copy_detail_payload(&self, popup: &Popup) -> Option<(String, &'static str)> {
-        match popup {
-            Popup::Detail {
-                kind: DetailKind::Query(row),
-                ..
-            } => Some((row.query.clone(), "query")),
-            Popup::Detail { doc, kind, .. } => {
-                if doc.is_empty() {
-                    None
-                } else {
-                    let label = match kind {
-                        DetailKind::LivePlan | DetailKind::HistoryPlan => "plan text",
-                        DetailKind::Query(_) | DetailKind::Info => "detail text",
-                    };
-                    Some((doc.text(), label))
-                }
-            }
-            Popup::Error { body, .. } => Some((body.clone(), "error text")),
-            _ => None,
-        }
-    }
-
     pub(super) fn copy_text(&mut self, text: &str, label: &str) {
         if text.trim().is_empty() {
             self.set_status(format!("No {label} to copy"));
             return;
         }
-        match clipboard::copy(text) {
+        match self.ports.clipboard.copy(text) {
             Ok(clipboard::CopyOutcome::Native) => {
                 self.set_status(format!("Copied {label} to clipboard"));
             }
@@ -129,32 +106,6 @@ impl App {
                 Some((text, label)) => self.copy_text(&text, label),
                 None => self.set_status("Nothing to copy"),
             },
-        }
-    }
-
-    #[cfg(test)]
-    pub fn copy_payload_for_test(&self) -> Option<(String, &'static str)> {
-        match &self.modal.active {
-            Some(popup) => self.copy_detail_payload(popup),
-            None => self.copy_payload(),
-        }
-    }
-
-    /// `Y` copies the complete rendered detail body (metrics, diagnosis,
-    /// schema and SQL), unlike `y`, which copies only the SQL for a query
-    /// detail. Kept separate from the key handler so tests do not touch the
-    /// real clipboard.
-    #[cfg(test)]
-    pub fn copy_full_payload_for_test(&self) -> Option<(String, &'static str)> {
-        match &self.modal.active {
-            Some(Popup::Detail { doc, kind, .. }) if !doc.is_empty() => {
-                let label = match kind {
-                    DetailKind::LivePlan | DetailKind::HistoryPlan => "plan text",
-                    DetailKind::Query(_) | DetailKind::Info => "detail text",
-                };
-                Some((doc.text(), label))
-            }
-            _ => None,
         }
     }
 

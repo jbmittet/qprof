@@ -4,7 +4,7 @@ use crate::history_store::TrackedQuerySummary;
 use crate::store::Store;
 use crate::tab::Tab;
 use crate::ui::Clamped;
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Local};
 use qprof_core::history::DigestIdentity;
 use qprof_core::model::{
     ColumnLabels, ColumnWeights, FilterSet, QueryRow, SavedView, SessionRow, SortColumn, SortSpec,
@@ -13,18 +13,20 @@ use qprof_core::model::{
 use qprof_core::rates;
 use qprof_db::worker::{DbHandle, DbPayload, DbRequest, DbResponse, RequestId};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 mod columns;
 mod details;
 mod history;
 mod input;
+pub mod ports;
 mod settings;
 mod views;
 
 pub use columns::ColumnLayout;
 pub use history::{HistoryPanel, HistoryViewState};
+pub use ports::{AppPorts, AppStore, Clipboard, Clock, ConfigWriter, DbClient, HistoryStore, ViewStore};
 pub use views::{FILTER_FIELDS, FilterForm};
 
 /// Startup values resolved from the settings file and CLI overrides.
@@ -431,29 +433,30 @@ pub struct RefreshSchedule {
 }
 
 impl RefreshSchedule {
-    fn new(enabled: bool, interval_secs: u64) -> Self {
+    fn new(enabled: bool, interval_secs: u64, now: Instant) -> Self {
         Self {
             enabled: enabled && interval_secs > 0,
             interval_secs: interval_secs.max(1),
-            last_fetch: Instant::now(),
+            last_fetch: now,
             last_completed: None,
             stale_since: None,
         }
     }
 
-    pub(super) fn is_due(&self) -> bool {
+    pub(super) fn is_due(&self, now: Instant) -> bool {
         self.enabled
             && self.interval_secs > 0
-            && self.last_fetch.elapsed() >= Duration::from_secs(self.interval_secs)
+            && now.saturating_duration_since(self.last_fetch)
+                >= Duration::from_secs(self.interval_secs)
     }
 
-    pub(super) fn mark_succeeded(&mut self) {
+    pub(super) fn mark_succeeded(&mut self, local_now: DateTime<Local>) {
         self.stale_since = None;
-        self.last_completed = Some(Local::now());
+        self.last_completed = Some(local_now);
     }
 
-    pub(super) fn mark_failed(&mut self) {
-        self.stale_since.get_or_insert_with(Instant::now);
+    pub(super) fn mark_failed(&mut self, now: Instant) {
+        self.stale_since.get_or_insert(now);
     }
 }
 
@@ -507,9 +510,10 @@ pub struct AppConfig {
 }
 
 pub struct App {
-    db: DbHandle,
+    db: Box<dyn DbClient>,
     pending: Pending,
-    pub store: Store,
+    store: Box<dyn AppStore>,
+    ports: AppPorts,
     /// What we are connected to: dialect (if a server) and reported counters.
     pub profile: SourceProfile,
     pub connection: String,
@@ -530,10 +534,28 @@ pub struct App {
 impl App {
     pub fn new(
         db: DbHandle,
-        mut store: Store,
+        store: Store,
         profile: SourceProfile,
         connection: String,
         startup: StartupSettings,
+    ) -> Self {
+        Self::with_ports(
+            Box::new(db),
+            Box::new(store),
+            profile,
+            connection,
+            startup,
+            AppPorts::default(),
+        )
+    }
+
+    pub fn with_ports(
+        db: Box<dyn DbClient>,
+        mut store: Box<dyn AppStore>,
+        profile: SourceProfile,
+        connection: String,
+        startup: StartupSettings,
+        ports: AppPorts,
     ) -> Self {
         // A settings file or saved view may name a metric the engine cannot
         // populate; sort by the default rather than by a column that is always
@@ -564,7 +586,8 @@ impl App {
                 false,
             )
         });
-        let now_ts = Utc::now().timestamp();
+        let now_ts = ports.clock.utc().timestamp();
+        let now_mono = ports.clock.monotonic();
         let history_target_id = match store.ensure_target(
             &startup.target_key,
             profile.engine,
@@ -587,6 +610,7 @@ impl App {
             db,
             pending: Pending::default(),
             store,
+            ports,
             profile,
             connection,
             tab: startup.tab,
@@ -595,7 +619,7 @@ impl App {
             views: ViewsState::default(),
             history: HistoryState::new(history_target_id, startup.history),
             modal: ModalState::default(),
-            refresh: RefreshSchedule::new(startup.auto_refresh, startup.refresh_secs),
+            refresh: RefreshSchedule::new(startup.auto_refresh, startup.refresh_secs, now_mono),
             banner: StatusBanner::new(deferred_status),
             config: AppConfig {
                 max_rows: startup.max_rows,
@@ -612,6 +636,14 @@ impl App {
             app.refresh_sessions();
         }
         app
+    }
+
+    pub fn store_path(&self) -> &Path {
+        self.store.path()
+    }
+
+    pub fn history_path(&self) -> Option<&Path> {
+        self.store.history_path()
     }
 
     fn set_status(&mut self, msg: impl Into<String>) {
@@ -632,7 +664,7 @@ impl App {
     // ---------------------------------------------------------------- data
 
     pub fn refresh_current(&mut self) {
-        self.refresh.last_fetch = Instant::now();
+        self.refresh.last_fetch = self.ports.clock.monotonic();
         match self.tab {
             Tab::Queries => self.refresh_queries(),
             Tab::Sessions => self.refresh_sessions(),
@@ -697,8 +729,10 @@ impl App {
             self.pending.queries = None;
             match result {
                 Ok(DbPayload::Queries(batch)) => {
-                    let n = self.queries.apply_batch(batch, Instant::now());
-                    self.refresh.mark_succeeded();
+                    let now_mono = self.ports.clock.monotonic();
+                    let local_now = self.ports.clock.local();
+                    let n = self.queries.apply_batch(batch, now_mono);
+                    self.refresh.mark_succeeded(local_now);
                     let history_err = self.record_queries_for_history();
                     if let Some(err) = history_err {
                         self.banner.clear_deferred();
@@ -711,8 +745,9 @@ impl App {
                 }
                 Ok(_) => unreachable!("queries request answered with another payload"),
                 Err(e) => {
+                    let now_mono = self.ports.clock.monotonic();
                     self.banner.clear_deferred();
-                    self.refresh.mark_failed();
+                    self.refresh.mark_failed(now_mono);
                     self.set_error(format!("{e:#}"));
                 }
             }
@@ -720,11 +755,12 @@ impl App {
             self.pending.sessions = None;
             match result {
                 Ok(DbPayload::Sessions(rows)) => {
+                    let local_now = self.ports.clock.local();
                     let n = rows.len();
                     self.sessions.items = rows;
                     self.sessions.loaded = true;
                     self.sessions.clamp_selection();
-                    self.refresh.mark_succeeded();
+                    self.refresh.mark_succeeded(local_now);
                     self.set_status(format!(
                         "{n} sessions loaded in {} ms",
                         elapsed.as_millis()
@@ -732,7 +768,8 @@ impl App {
                 }
                 Ok(_) => unreachable!("sessions request answered with another payload"),
                 Err(e) => {
-                    self.refresh.mark_failed();
+                    let now_mono = self.ports.clock.monotonic();
+                    self.refresh.mark_failed(now_mono);
                     self.set_error(format!("{e:#}"));
                 }
             }
@@ -786,7 +823,8 @@ impl App {
     /// Called from the event loop when no event arrived. Triggers periodic
     /// refresh, but never while a modal window is open.
     pub fn tick(&mut self) -> bool {
-        if self.quit || self.modal.active.is_some() || !self.refresh.is_due() {
+        let now = self.ports.clock.monotonic();
+        if self.quit || self.modal.active.is_some() || !self.refresh.is_due(now) {
             return false;
         }
         if matches!(self.tab, Tab::Queries | Tab::Sessions | Tab::History) {

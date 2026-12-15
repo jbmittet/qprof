@@ -1,6 +1,6 @@
 //! Rendering for the History tab and the interactive Query Timeline & Graph modal.
 
-use crate::app::{App, HistoryPanel, HistoryViewState};
+use crate::app::{HistoryPanel, HistoryState, HistoryViewState};
 use super::{
     ACCENT, ERROR, MUTED, OK, SELECTED_BG, centered, overlay_message, right, single_line, truncate,
 };
@@ -19,12 +19,19 @@ use ratatui::widgets::{
     Axis, Block, Borders, Cell, Chart, Clear, Dataset, GraphType, List, ListItem, ListState,
     Paragraph, Row as TuiRow, Table, TableState,
 };
+use std::path::Path;
 
 const PLAN_COLOR: Color = Color::Magenta;
 const PLAN_SELECTED: Color = Color::Yellow;
 
-pub fn draw_history_tab(f: &mut Frame, app: &App, state: &mut TableState, area: Rect) {
-    let metrics = app.profile.metrics;
+pub fn draw_history_tab(
+    f: &mut Frame,
+    history: &HistoryState,
+    metrics: Metrics,
+    history_path: Option<&Path>,
+    state: &mut TableState,
+    area: Rect,
+) {
     let work_header = match (metrics.rows_examined(), metrics.shared_blocks()) {
         (true, true) => "Work/call",
         (true, false) => "Exam/call",
@@ -49,8 +56,7 @@ pub fn draw_history_tab(f: &mut Frame, app: &App, state: &mut TableState, area: 
             .add_modifier(Modifier::BOLD),
     );
 
-    let rows: Vec<TuiRow> = app
-        .history
+    let rows: Vec<TuiRow> = history
         .items
         .iter()
         .map(|item| {
@@ -118,15 +124,13 @@ pub fn draw_history_tab(f: &mut Frame, app: &App, state: &mut TableState, area: 
         Constraint::Length(16),
     ];
 
-    let store_label = app
-        .store
-        .history_path()
+    let store_label = history_path
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "in-memory (demo)".to_string());
-    let watched_count = app.history.items.iter().filter(|i| i.watched).count();
+    let watched_count = history.items.iter().filter(|i| i.watched).count();
     let title = format!(
         " History · {} tracked ({} ★ watched) · {} ",
-        app.history.items.len(),
+        history.items.len(),
         watched_count,
         store_label
     );
@@ -147,14 +151,14 @@ pub fn draw_history_tab(f: &mut Frame, app: &App, state: &mut TableState, area: 
         )
         .highlight_symbol("▸ ");
 
-    state.select(if app.history.items.is_empty() {
+    state.select(if history.items.is_empty() {
         None
     } else {
-        Some(app.history.selected)
+        Some(history.selected)
     });
     f.render_stateful_widget(table, area, state);
 
-    if app.history.items.is_empty() {
+    if history.items.is_empty() {
         overlay_message(
             f,
             area,
@@ -163,7 +167,7 @@ pub fn draw_history_tab(f: &mut Frame, app: &App, state: &mut TableState, area: 
     }
 }
 
-pub fn draw_history_popup(f: &mut Frame, app: &App, state: &HistoryViewState) {
+pub fn draw_history_popup(f: &mut Frame, metrics: Metrics, state: &HistoryViewState) {
     let area = centered(
         f.area(),
         (f.area().width * 94 / 100).max(66),
@@ -201,8 +205,8 @@ pub fn draw_history_popup(f: &mut Frame, app: &App, state: &HistoryViewState) {
         .split(inner);
 
     draw_history_header(f, state, chunks[0]);
-    draw_history_chart(f, app, state, chunks[1]);
-    draw_history_bottom(f, app, state, chunks[2]);
+    draw_history_chart(f, metrics, state, chunks[1]);
+    draw_history_bottom(f, metrics, state, chunks[2]);
 }
 
 fn draw_history_header(f: &mut Frame, state: &HistoryViewState, area: Rect) {
@@ -535,8 +539,8 @@ impl HistoryChartModel {
     }
 }
 
-fn draw_history_chart(f: &mut Frame, app: &App, state: &HistoryViewState, area: Rect) {
-    let model = HistoryChartModel::build(state, app.profile.metrics);
+fn draw_history_chart(f: &mut Frame, metrics: Metrics, state: &HistoryViewState, area: Rect) {
+    let model = HistoryChartModel::build(state, metrics);
 
     let mut title_spans = vec![Span::styled(
         format!(
@@ -828,7 +832,7 @@ fn paint_badge(
     buf.set_string(start_x, y, text, style);
 }
 
-fn draw_history_bottom(f: &mut Frame, app: &App, state: &HistoryViewState, area: Rect) {
+fn draw_history_bottom(f: &mut Frame, metrics: Metrics, state: &HistoryViewState, area: Rect) {
     let plans_active = state.panel == HistoryPanel::Plans;
     let title = Line::from(vec![
         Span::raw(" "),
@@ -892,7 +896,7 @@ fn draw_history_bottom(f: &mut Frame, app: &App, state: &HistoryViewState, area:
                     before_after_summary(
                         &state.history.segments,
                         plan.captured_at,
-                        app.profile.metrics,
+                        metrics,
                     )
                 } else {
                     None
@@ -936,7 +940,6 @@ fn draw_history_bottom(f: &mut Frame, app: &App, state: &HistoryViewState, area:
             overlay_message(f, area, "No metric segments recorded in this window.");
             return;
         }
-        let metrics = app.profile.metrics;
         let mut active_num = 0usize;
         let items: Vec<ListItem> = state
             .history

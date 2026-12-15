@@ -4,9 +4,9 @@
 use super::{
     ACCENT, ERROR, MUTED, OK, SELECTED_BG, SORT_POPUP_TITLE, centered, history,
 };
-use crate::app::{App, DetailKind, FILTER_FIELDS, FilterForm, PathAction, Popup};
+use crate::app::{ColumnLayout, DetailKind, FILTER_FIELDS, FilterForm, PathAction, Popup};
 use crate::palette;
-use qprof_core::model::SortColumn;
+use qprof_core::model::{Metrics, SortColumn, SortSpec};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -36,8 +36,16 @@ fn weight_style(column: SortColumn, weight: i32) -> Style {
     }
 }
 
+/// Narrow read-only context required by popup renderers.
+pub(super) struct PopupContext<'a> {
+    pub sort: SortSpec,
+    pub columns: &'a ColumnLayout,
+    pub refresh_enabled: bool,
+    pub metrics: Metrics,
+}
+
 /// Returns the clamped scroll offset when the popup is a detail.
-pub(super) fn draw_popup(f: &mut Frame, app: &App, popup: &Popup) -> Option<u16> {
+pub(super) fn draw_popup(f: &mut Frame, ctx: PopupContext<'_>, popup: &Popup) -> Option<u16> {
     match popup {
         Popup::Help { scroll } => {
             let area = centered(
@@ -158,11 +166,11 @@ pub(super) fn draw_popup(f: &mut Frame, app: &App, popup: &Popup) -> Option<u16>
                 .iter()
                 .enumerate()
                 .map(|(index, col)| {
-                    let current = *col == app.queries.sort.column;
+                    let current = *col == ctx.sort.column;
                     let shown_direction = if index == *selected {
-                        direction.or_else(|| current.then_some(app.queries.sort.desc))
+                        direction.or_else(|| current.then_some(ctx.sort.desc))
                     } else if direction.is_none() && current {
-                        Some(app.queries.sort.desc)
+                        Some(ctx.sort.desc)
                     } else {
                         None
                     };
@@ -171,11 +179,11 @@ pub(super) fn draw_popup(f: &mut Frame, app: &App, popup: &Popup) -> Option<u16>
                         Some(false) => "▲",
                         None => " ",
                     };
-                    let label = format!("{arrow} {}", app.queries.columns.labels.label(*col));
-                    let hidden = app.queries.columns.hidden.contains(col);
+                    let label = format!("{arrow} {}", ctx.columns.labels.label(*col));
+                    let hidden = ctx.columns.hidden.contains(col);
                     let mark = if hidden {
                         "✕"
-                    } else if app.queries.columns.sticky.contains(col) {
+                    } else if ctx.columns.sticky.contains(col) {
                         "*"
                     } else {
                         " "
@@ -195,7 +203,7 @@ pub(super) fn draw_popup(f: &mut Frame, app: &App, popup: &Popup) -> Option<u16>
                     } else {
                         col.hint().unwrap_or("")
                     };
-                    let weight = app.queries.columns.weights.get(col).copied().unwrap_or(0);
+                    let weight = ctx.columns.weights.get(col).copied().unwrap_or(0);
                     let weight_label = weight_text(*col, weight);
                     ListItem::new(Line::from(vec![
                         Span::styled(format!("{label:<22}"), label_style),
@@ -343,7 +351,7 @@ pub(super) fn draw_popup(f: &mut Frame, app: &App, popup: &Popup) -> Option<u16>
         }
         Popup::RefreshInterval { value, error } => {
             let area = centered(f.area(), 70, 10);
-            let state = if app.refresh.enabled { "on" } else { "off" };
+            let state = if ctx.refresh_enabled { "on" } else { "off" };
             let mut text = vec![
                 Line::from("How often the Queries/Sessions views refresh automatically."),
                 Line::from(""),
@@ -441,7 +449,7 @@ pub(super) fn draw_popup(f: &mut Frame, app: &App, popup: &Popup) -> Option<u16>
             ));
         }
         Popup::History(state) => {
-            history::draw_history_popup(f, app, state);
+            history::draw_history_popup(f, ctx.metrics, state);
         }
         Popup::Error { title, body } => {
             let area = centered(

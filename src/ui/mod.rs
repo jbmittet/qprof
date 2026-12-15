@@ -4,7 +4,7 @@ mod tables;
 #[cfg(test)]
 mod tests;
 
-use crate::app::{App, DetailKind, Popup};
+use crate::app::{App, DetailKind, Popup, StatusBanner};
 use crate::tab::Tab;
 use chrono::{DateTime, Local};
 use ratatui::Frame;
@@ -63,18 +63,49 @@ pub fn draw(f: &mut Frame, app: &App, view: &mut ViewState) -> Clamped {
     let mut cols_overflow = false;
     match app.tab {
         Tab::Queries => {
-            let (offset, overflow) = tables::draw_queries(f, app, &mut view.q_table, chunks[1]);
+            let (offset, overflow) = tables::draw_queries(
+                f,
+                &app.queries,
+                &app.history,
+                app.profile.metrics,
+                app.config.max_rows,
+                &mut view.q_table,
+                chunks[1],
+            );
             clamped.q_col_offset = Some(offset);
             cols_overflow = overflow;
         }
-        Tab::Sessions => tables::draw_sessions(f, app, &mut view.s_table, chunks[1]),
-        Tab::Views => tables::draw_views(f, app, &mut view.v_table, chunks[1]),
-        Tab::History => history::draw_history_tab(f, app, &mut view.h_table, chunks[1]),
+        Tab::Sessions => tables::draw_sessions(f, &app.sessions, &mut view.s_table, chunks[1]),
+        Tab::Views => {
+            tables::draw_views(f, &app.views, app.store_path(), &mut view.v_table, chunks[1])
+        }
+        Tab::History => history::draw_history_tab(
+            f,
+            &app.history,
+            app.profile.metrics,
+            app.history_path(),
+            &mut view.h_table,
+            chunks[1],
+        ),
     }
-    draw_footer(f, app, chunks[2], cols_overflow);
+    draw_footer(
+        f,
+        &app.banner,
+        app.refresh.last_completed,
+        app.tab,
+        app.modal.active.as_ref(),
+        chunks[2],
+        cols_overflow,
+    );
 
     if let Some(popup) = &app.modal.active {
-        clamped.detail_scroll = popups::draw_popup(f, app, popup);
+        let ctx = popups::PopupContext {
+            sort: app.queries.sort,
+            columns: &app.queries.columns,
+            refresh_enabled: app.refresh.enabled,
+            metrics: app.profile.metrics,
+        };
+        clamped.detail_scroll = popups::draw_popup(f, ctx, popup);
     }
     clamped
 }
@@ -202,20 +233,26 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
 }
 
 
-fn draw_footer(f: &mut Frame, app: &App, area: Rect, cols_overflow: bool) {
-    let status_style = if app.banner.is_error {
+fn draw_footer(
+    f: &mut Frame,
+    banner: &StatusBanner,
+    last_completed: Option<DateTime<Local>>,
+    tab: Tab,
+    active_popup: Option<&Popup>,
+    area: Rect,
+    cols_overflow: bool,
+) {
+    let status_style = if banner.is_error {
         Style::default().fg(ERROR).add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(OK)
     };
-    let status = if app.banner.text.is_empty() {
+    let status = if banner.text.is_empty() {
         "Ready — press ? for help".to_string()
     } else {
-        app.banner.text.clone()
+        banner.text.clone()
     };
-    let refreshed = app
-        .refresh
-        .last_completed
+    let refreshed = last_completed
         .map(|t| {
             format!(
                 "  ·  refreshed {}",
@@ -223,7 +260,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect, cols_overflow: bool) {
             )
         })
         .unwrap_or_default();
-    let (keys, context) = footer_hints(app, cols_overflow);
+    let (keys, context) = footer_hints(tab, active_popup, cols_overflow);
     let lines = vec![
         Line::from(vec![
             Span::styled(status, status_style),
@@ -238,12 +275,16 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect, cols_overflow: bool) {
 /// The first line is global and identical on every normal screen. The second
 /// line is context-specific, and follows the popup while one is open so the
 /// footer never advertises a shortcut that does nothing.
-fn footer_hints(app: &App, cols_overflow: bool) -> (&'static str, &'static str) {
+fn footer_hints(
+    tab: Tab,
+    active_popup: Option<&Popup>,
+    cols_overflow: bool,
+) -> (&'static str, &'static str) {
     const GLOBAL: &str =
         "1-4/Tab · j/k · Enter · r refresh · A auto · I delay · W save · ? help · q quit";
-    match &app.modal.active {
+    match active_popup {
         None => {
-            let context = match app.tab {
+            let context = match tab {
                 Tab::Queries if cols_overflow => {
                     "Queries: s sort · ←→ cols · f filter · c clear · w watch · t timeline · Ctrl+S view · y SQL"
                 }

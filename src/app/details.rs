@@ -160,7 +160,7 @@ impl App {
         } else {
             row.schema.clone().or_else(|| row.database.clone())
         };
-        let now = Instant::now();
+        let now = self.ports.clock.monotonic();
         let limited: Vec<String> = row.tables.iter().take(MAX_DETAIL_TABLES).cloned().collect();
         let missing: Vec<String> = limited
             .iter()
@@ -212,7 +212,7 @@ impl App {
         tables: &[String],
         default_schema: &Option<String>,
     ) -> Vec<TableSchema> {
-        let now = Instant::now();
+        let now = self.ports.clock.monotonic();
         tables
             .iter()
             .filter_map(|t| {
@@ -236,7 +236,7 @@ impl App {
         let mut note = request.note;
         match result {
             Ok(DbPayload::Schemas(schemas)) => {
-                let now = Instant::now();
+                let now = self.ports.clock.monotonic();
                 self.schema_cache.retain(|_, (_, cached_at)| {
                     now.saturating_duration_since(*cached_at) < SCHEMA_CACHE_TTL
                 });
@@ -372,7 +372,7 @@ impl App {
             && let DetailKind::Query(row) = &kind
         {
             let row = (**row).clone();
-            let now_ts = chrono::Utc::now().timestamp();
+            let now_ts = self.ports.clock.utc().timestamp();
             self.toggle_watch_row(&row, now_ts);
             let (schemas, note) = self.table_schemas_for(&row);
             let history_note = self.query_history_badge(&row);

@@ -1,7 +1,7 @@
 //! Filters (the filter form) and saved views: save, apply, delete, export, import.
 
 use super::*;
-use crate::store::{export_to_file, import_from_file, import_views, make_view};
+use crate::store::{export_to_file, import_from_file, make_view};
 use crate::tab::Tab;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use qprof_core::model::{FilterSet, Metrics, SavedView, SortSpec};
@@ -313,7 +313,9 @@ impl App {
     pub(super) fn import_views(&mut self, path: &str) {
         let result = import_from_file(path).and_then(|views| {
             let n = views.len();
-            import_views(&mut self.store, views, false).map(|imported| (n, imported))
+            self.store
+                .import_views(views, false)
+                .map(|imported| (n, imported))
         });
         match result {
             Ok((n, imported)) => {

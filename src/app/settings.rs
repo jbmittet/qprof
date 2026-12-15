@@ -1,10 +1,9 @@
 //! Refresh settings and the settings file (save / reset).
 
 use super::*;
-use crate::config::{self};
+use crate::config;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use std::path::PathBuf;
-use std::time::Instant;
+use std::path::Path;
 
 pub(super) fn parse_refresh_interval(value: &str) -> Result<u64, String> {
     let secs = value
@@ -36,7 +35,7 @@ impl App {
         self.refresh.interval_secs = secs;
         // Start the new delay from now instead of firing immediately because
         // the previous interval had already elapsed.
-        self.refresh.last_fetch = Instant::now();
+        self.refresh.last_fetch = self.ports.clock.monotonic();
         if self.refresh.enabled {
             self.set_status(format!("Auto-refresh every {secs}s"));
         } else {
@@ -63,7 +62,7 @@ impl App {
             startup_tab: self.tab,
             explain_query_position: self.config.explain_query_position,
         };
-        match config::write_settings(&self.config.path, &values) {
+        match self.ports.config.write_settings(&self.config.path, &values) {
             Ok(path) => {
                 self.set_status(format!("Settings saved to {}", path.display()));
                 true
@@ -75,8 +74,8 @@ impl App {
         }
     }
 
-    pub(super) fn reset_settings(&mut self, path: &PathBuf) {
-        match config::write_default_settings(path) {
+    pub(super) fn reset_settings(&mut self, path: &Path) {
+        match self.ports.config.write_default_settings(path) {
             Ok(path) => self.set_status(format!(
                 "Settings reset to defaults at {} (restart to apply)",
                 path.display()

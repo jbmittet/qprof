@@ -1,9 +1,10 @@
 use super::*;
 use super::tables::{TABLE_CHROME, max_scroll_offset, scroll_budget, spec_for};
-use crate::app::{DetailKind, Popup};
-use chrono::Utc;
+use crate::app::ports::{FsConfigWriter, SystemClock};
+use crate::app::{AppPorts, Clipboard, Clock, ConfigWriter, DetailKind, Popup, StartupSettings};
+use crate::clipboard::CopyOutcome;
+use chrono::{DateTime, Duration as ChronoDuration, Local, TimeZone, Utc};
 use qprof_core::model::{QueryRow, scroll_columns_for};
-use crate::app::StartupSettings;
 use crate::config;
 use crate::store::Store;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
@@ -15,7 +16,9 @@ use qprof_db::demo::DemoSource;
 use qprof_db::worker::DbHandle;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
@@ -71,9 +74,83 @@ fn header_x(screen: &str, label: &str) -> usize {
         .expect("label position")
 }
 
+#[derive(Clone, Default)]
+struct RecordingClipboard {
+    copied: Arc<Mutex<Vec<String>>>,
+    fail_with: Option<String>,
+}
+
+impl RecordingClipboard {
+    fn last(&self) -> Option<String> {
+        self.copied.lock().unwrap().last().cloned()
+    }
+
+    fn count(&self) -> usize {
+        self.copied.lock().unwrap().len()
+    }
+}
+
+impl Clipboard for RecordingClipboard {
+    fn copy(&mut self, text: &str) -> anyhow::Result<CopyOutcome> {
+        if let Some(err) = &self.fail_with {
+            anyhow::bail!("{err}");
+        }
+        self.copied.lock().unwrap().push(text.to_string());
+        Ok(CopyOutcome::Native)
+    }
+}
+
+#[derive(Clone)]
+struct FakeClock {
+    inner: Arc<Mutex<(Instant, DateTime<Utc>)>>,
+}
+
+impl FakeClock {
+    fn new(utc: DateTime<Utc>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new((Instant::now(), utc))),
+        }
+    }
+
+    fn advance(&self, delta: Duration) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.0 += delta;
+        guard.1 += ChronoDuration::from_std(delta).unwrap();
+    }
+}
+
+impl Clock for FakeClock {
+    fn monotonic(&self) -> Instant {
+        self.inner.lock().unwrap().0
+    }
+
+    fn utc(&self) -> DateTime<Utc> {
+        self.inner.lock().unwrap().1
+    }
+
+    fn local(&self) -> DateTime<Local> {
+        self.inner.lock().unwrap().1.with_timezone(&Local)
+    }
+}
+
+struct FailingConfigWriter {
+    message: String,
+}
+
+impl ConfigWriter for FailingConfigWriter {
+    fn write_settings(&mut self, _path: &Path, _settings: &config::Settings) -> anyhow::Result<PathBuf> {
+        anyhow::bail!("{}", self.message)
+    }
+
+    fn write_default_settings(&mut self, _path: &Path) -> anyhow::Result<PathBuf> {
+        anyhow::bail!("{}", self.message)
+    }
+}
+
 struct Fixture {
     app: App,
     view: ViewState,
+    clipboard: RecordingClipboard,
     store_path: PathBuf,
     config_path: PathBuf,
 }
@@ -110,6 +187,23 @@ fn fixture_startup(profile: SourceProfile, startup: StartupSettings) -> Fixture 
 }
 
 fn fixture_with(db: DbHandle, profile: SourceProfile, startup: StartupSettings) -> Fixture {
+    let clipboard = RecordingClipboard::default();
+    let ports = AppPorts {
+        clipboard: Box::new(clipboard.clone()),
+        config: Box::new(FsConfigWriter),
+        clock: Box::new(SystemClock),
+    };
+    fixture_with_store_and_ports(db, profile, startup, ports, clipboard, |_| {})
+}
+
+fn fixture_with_store_and_ports(
+    db: DbHandle,
+    profile: SourceProfile,
+    mut startup: StartupSettings,
+    ports: AppPorts,
+    clipboard: RecordingClipboard,
+    init_store: impl FnOnce(&mut Store),
+) -> Fixture {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let store_path = std::env::temp_dir().join(format!(
@@ -122,19 +216,21 @@ fn fixture_with(db: DbHandle, profile: SourceProfile, startup: StartupSettings) 
         seq
     ));
     let config_path = store_path.with_extension("toml");
-    let store = Store::open(&store_path).unwrap();
-    let mut startup = startup;
+    let mut store = Store::open(&store_path).unwrap();
+    init_store(&mut store);
     startup.config_path = config_path.clone();
-    let app = App::new(
-        db,
-        store,
+    let app = App::with_ports(
+        Box::new(db),
+        Box::new(store),
         profile,
         "synthetic demo dataset".into(),
         startup,
+        ports,
     );
     Fixture {
         app,
         view: ViewState::default(),
+        clipboard,
         store_path,
         config_path,
     }
@@ -737,44 +833,54 @@ fn mouse_wheel_scrolls_detail_and_help() {
 fn copy_payload_tracks_the_active_context() {
     let mut fx = fixture();
 
-    let (text, label) = fx.app.copy_payload_for_test().unwrap();
-    assert_eq!(label, "query");
-    assert!(text.contains("SELECT"));
-
-    fx.app.handle_key(key(KeyCode::Char('2')));
-    let (text, label) = fx.app.copy_payload_for_test().unwrap();
-    assert_eq!(label, "session statement");
-    assert!(!text.trim().is_empty());
-
-    fx.app.handle_key(key(KeyCode::Char('3')));
-    assert!(fx.app.copy_payload_for_test().is_none());
+    // Queries tab: `y` copies SQL through the Clipboard port.
     fx.app.handle_key(key(KeyCode::Char('y')));
+    assert!(fx.app.banner.text.contains("Copied query"));
+    let sql = fx.clipboard.last().unwrap();
+    assert!(sql.contains("SELECT"));
+
+    // Sessions tab: `y` copies the active session statement.
+    fx.app.handle_key(key(KeyCode::Char('2')));
+    fx.app.handle_key(key(KeyCode::Char('y')));
+    assert!(fx.app.banner.text.contains("Copied session statement"));
+    assert!(!fx.clipboard.last().unwrap().trim().is_empty());
+
+    // Saved views tab: `y` does not write to the clipboard.
+    let count_before_views = fx.clipboard.count();
+    fx.app.handle_key(key(KeyCode::Char('3')));
+    fx.app.handle_key(key(KeyCode::Char('y')));
+    assert_eq!(fx.clipboard.count(), count_before_views);
     assert!(fx.app.banner.text.contains("No query text to copy"));
 
+    // Query detail popup: `y` copies SQL, `Y` copies full rendered panel.
     fx.app.handle_key(key(KeyCode::Char('1')));
     fx.app.handle_key(key(KeyCode::Enter));
-    let (text, label) = fx.app.copy_payload_for_test().unwrap();
-    assert_eq!(label, "query");
-    assert!(text.contains("SELECT"));
+    fx.app.handle_key(key(KeyCode::Char('y')));
+    assert!(fx.app.banner.text.contains("Copied query"));
+    let detail_sql = fx.clipboard.last().unwrap();
+    assert!(detail_sql.contains("SELECT"));
 
-    let (full, full_label) = fx.app.copy_full_payload_for_test().unwrap();
-    assert_eq!(full_label, "detail text");
+    fx.app.handle_key(key(KeyCode::Char('Y')));
+    assert!(fx.app.banner.text.contains("Copied detail text"));
+    let full = fx.clipboard.last().unwrap();
     assert!(full.contains("Digest:"));
     assert!(full.contains("Query:"));
-    assert!(full.len() > text.len());
+    assert!(full.len() > detail_sql.len());
 
+    // Live EXPLAIN popup: `y` copies plan text.
     fx.app.handle_key(key(KeyCode::Char('x')));
-    let (text, label) = fx.app.copy_payload_for_test().unwrap();
-    assert_eq!(label, "plan text");
-    assert!(text.contains("Execution plan:"));
+    fx.app.handle_key(key(KeyCode::Char('y')));
+    assert!(fx.app.banner.text.contains("Copied plan text"));
+    assert!(fx.clipboard.last().unwrap().contains("Execution plan:"));
 
+    // Session detail popup: `y` copies full session detail text.
     fx.app.handle_key(key(KeyCode::Esc));
     fx.app.handle_key(key(KeyCode::Esc));
     fx.app.handle_key(key(KeyCode::Char('2')));
     fx.app.handle_key(key(KeyCode::Enter));
-    let (text, label) = fx.app.copy_payload_for_test().unwrap();
-    assert_eq!(label, "detail text");
-    assert!(!text.trim().is_empty());
+    fx.app.handle_key(key(KeyCode::Char('y')));
+    assert!(fx.app.banner.text.contains("Copied detail text"));
+    assert!(!fx.clipboard.last().unwrap().trim().is_empty());
 }
 
 #[test]
@@ -2457,15 +2563,30 @@ fn rates_appear_after_the_second_refresh() {
 
 #[test]
 fn watch_history_tab_timeline_chart_and_plan_diff_flow() {
-    let mut fx = fixture();
-    // Seed demo history into the fixture's in-memory history store.
     let now_ts = chrono::Utc::now().timestamp();
     let seeds = qprof_db::demo::demo_seed_history(now_ts);
-    fx.app
-        .store
-        .seed_demo(fx.app.history.target_id.unwrap(), &seeds, now_ts)
-        .unwrap();
-    fx.app.reload_history_summaries();
+    let clipboard = RecordingClipboard::default();
+    let ports = AppPorts {
+        clipboard: Box::new(clipboard.clone()),
+        config: Box::new(FsConfigWriter),
+        clock: Box::new(SystemClock),
+    };
+    let mut fx = fixture_with_store_and_ports(
+        DbHandle::inline(Box::new(DemoSource::new())),
+        SourceProfile::DEMO,
+        StartupSettings {
+            auto_refresh: false,
+            ..Default::default()
+        },
+        ports,
+        clipboard,
+        |store| {
+            let tid = store
+                .ensure_target("demo", None, "synthetic demo dataset", now_ts)
+                .unwrap();
+            store.seed_demo(tid, &seeds, now_ts).unwrap();
+        },
+    );
 
     // Queries tab marks watched queries with a star.
     let screen = render(&mut fx, 140, 40);
@@ -2663,5 +2784,75 @@ fn help_popup_clamps_scroll_and_save_view_supports_ctrl_u() {
     match &fx.app.modal.active {
         Some(Popup::SaveView { name }) => assert!(name.is_empty()),
         other => panic!("expected empty SaveView popup, got {other:?}"),
+    }
+}
+
+#[test]
+fn fake_clock_drives_tick_and_rate_window_without_sleeping() {
+    let clock = FakeClock::new(Utc.with_ymd_and_hms(2026, 5, 1, 12, 0, 0).unwrap());
+    let clipboard = RecordingClipboard::default();
+    let ports = AppPorts {
+        clipboard: Box::new(clipboard.clone()),
+        config: Box::new(FsConfigWriter),
+        clock: Box::new(clock.clone()),
+    };
+    let mut fx = fixture_with_store_and_ports(
+        DbHandle::inline(Box::new(DemoSource::new())),
+        SourceProfile::DEMO,
+        StartupSettings {
+            auto_refresh: true,
+            refresh_secs: 5,
+            ..Default::default()
+        },
+        ports,
+        clipboard,
+        |_| {},
+    );
+
+    assert!(fx.app.queries.rate_window.is_none());
+    clock.advance(Duration::from_secs(4));
+    assert!(!fx.app.tick(), "4s < 5s interval must not trigger refresh");
+
+    clock.advance(Duration::from_secs(1));
+    assert!(fx.app.tick(), "5s elapsed must trigger deterministic refresh");
+    assert_eq!(fx.app.queries.rate_window, Some(Duration::from_secs(5)));
+}
+
+#[test]
+fn config_writer_and_clipboard_ports_surface_errors_without_os_io() {
+    let failing_clip = RecordingClipboard {
+        copied: Arc::new(Mutex::new(Vec::new())),
+        fail_with: Some("simulated clipboard failure".into()),
+    };
+    let ports = AppPorts {
+        clipboard: Box::new(failing_clip.clone()),
+        config: Box::new(FailingConfigWriter {
+            message: "read-only filesystem".into(),
+        }),
+        clock: Box::new(SystemClock),
+    };
+    let mut fx = fixture_with_store_and_ports(
+        DbHandle::inline(Box::new(DemoSource::new())),
+        SourceProfile::DEMO,
+        StartupSettings {
+            auto_refresh: false,
+            ..Default::default()
+        },
+        ports,
+        failing_clip,
+        |_| {},
+    );
+
+    fx.app.handle_key(key(KeyCode::Char('y')));
+    assert!(fx.app.banner.is_error);
+    assert!(fx.app.banner.text.contains("simulated clipboard failure"));
+
+    fx.app.handle_key(key(KeyCode::Char('W')));
+    match &fx.app.modal.active {
+        Some(Popup::Error { title, body }) => {
+            assert_eq!(title, "Could not save settings");
+            assert!(body.contains("read-only filesystem"));
+        }
+        other => panic!("expected error popup from ConfigWriter failure, got {other:?}"),
     }
 }

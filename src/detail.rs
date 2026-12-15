@@ -50,11 +50,6 @@ impl Doc {
         self.push(String::new());
     }
 
-    #[cfg(test)]
-    pub fn is_empty(&self) -> bool {
-        self.lines.is_empty()
-    }
-
     /// Each line's text without tags.
     pub fn plain_lines(&self) -> Vec<String> {
         self.lines

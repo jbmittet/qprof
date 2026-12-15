@@ -5,12 +5,13 @@ use super::{
     ACCENT, COLUMN_SPACING, ERROR, HIGHLIGHT_SYMBOL, MUTED, SELECTED_BG, na_style, overlay_message,
     parse_time, right, short_time, single_line, truncate,
 };
-use crate::app::App;
+use crate::app::{HistoryState, QueriesState, SessionsState, ViewsState};
 use chrono::{DateTime, Local, Utc};
 use qprof_core::fmt::{fmt_compact, fmt_compact_opt, fmt_ms, fmt_rate};
 use qprof_core::model::{
-    ColumnLabels, QueryRow, SortColumn, scroll_columns_for, sticky_columns_for,
+    ColumnLabels, Metrics, QueryRow, SortColumn, scroll_columns_for, sticky_columns_for,
 };
+use std::path::Path;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -330,8 +331,16 @@ fn stable_query_width(
 }
 
 /// Returns `(clamped_offset, cols_overflow)` for the scrollable Queries columns.
-pub(super) fn draw_queries(f: &mut Frame, app: &App, state: &mut TableState, area: Rect) -> (usize, bool) {
-    let sort = app.queries.sort;
+pub(super) fn draw_queries(
+    f: &mut Frame,
+    queries: &QueriesState,
+    history: &HistoryState,
+    metrics: Metrics,
+    max_rows: usize,
+    state: &mut TableState,
+    area: Rect,
+) -> (usize, bool) {
+    let sort = queries.sort;
     let header = |label: &str, col: SortColumn, alignment: Alignment| -> Cell<'static> {
         let sorted = sort.column == col;
         let arrow = if sorted {
@@ -347,28 +356,28 @@ pub(super) fn draw_queries(f: &mut Frame, app: &App, state: &mut TableState, are
         Cell::from(Line::from(format!("{label}{arrow}")).alignment(alignment)).style(style)
     };
 
-    let hidden = app.queries.columns.hidden.clone();
+    let hidden = queries.columns.hidden.clone();
     // `d` selects the column and its direction immediately, so the pinned area
     // follows the active sort column.
     let sticky = sticky_columns_for(
-        app.profile.metrics,
+        metrics,
         sort.column,
-        &app.queries.columns.sticky,
-        &app.queries.columns.weights,
+        &queries.columns.sticky,
+        &queries.columns.weights,
     );
     let scroll = scroll_columns_for(
-        app.profile.metrics,
+        metrics,
         sort.column,
         &sticky,
         &hidden,
-        &app.queries.columns.weights,
+        &queries.columns.weights,
     );
-    let labels = app.queries.columns.labels;
+    let labels = queries.columns.labels;
     let inner = area.width.saturating_sub(TABLE_CHROME);
     let query_width = stable_query_width(inner, &sticky, &scroll, labels, sort.column);
     let (start, end) = visible_scroll_window(
         &scroll,
-        app.queries.columns.offset,
+        queries.columns.offset,
         scroll_budget(inner, &sticky, labels, sort.column),
         labels,
         sort.column,
@@ -400,12 +409,11 @@ pub(super) fn draw_queries(f: &mut Frame, app: &App, state: &mut TableState, are
         .bottom_margin(1)
         .style(Style::default().add_modifier(Modifier::BOLD));
 
-    let rows: Vec<TuiRow> = app
-        .queries
+    let rows: Vec<TuiRow> = queries
         .visible
         .iter()
         .map(|r| {
-            let watched = app.is_row_watched(r);
+            let watched = history.is_row_watched(r);
             TuiRow::new(
                 rendered
                     .iter()
@@ -426,9 +434,9 @@ pub(super) fn draw_queries(f: &mut Frame, app: &App, state: &mut TableState, are
 
     let mut title = format!(
         " Queries · {} match{} of {} · {}",
-        app.queries.visible.len(),
-        if app.queries.visible.len() == 1 { "" } else { "es" },
-        app.queries.all.len(),
+        queries.visible.len(),
+        if queries.visible.len() == 1 { "" } else { "es" },
+        queries.all.len(),
         sort.summary()
     );
     if start > 0 || end < scroll.len() {
@@ -442,9 +450,9 @@ pub(super) fn draw_queries(f: &mut Frame, app: &App, state: &mut TableState, are
     }
     title.push(' ');
     let mut title_spans = vec![Span::styled(title, Style::default().fg(ACCENT))];
-    if app.queries.truncated {
+    if queries.truncated {
         title_spans.push(Span::styled(
-            format!("· ⚠ capped at {} (--max-rows) ", app.config.max_rows),
+            format!("· ⚠ capped at {max_rows} (--max-rows) "),
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
@@ -480,10 +488,10 @@ pub(super) fn draw_queries(f: &mut Frame, app: &App, state: &mut TableState, are
         )
         .highlight_symbol(HIGHLIGHT_SYMBOL);
 
-    state.select(if app.queries.visible.is_empty() {
+    state.select(if queries.visible.is_empty() {
         None
     } else {
-        Some(app.queries.selected)
+        Some(queries.selected)
     });
     f.render_stateful_widget(table, area, state);
 
@@ -493,16 +501,15 @@ pub(super) fn draw_queries(f: &mut Frame, app: &App, state: &mut TableState, are
     let table_inner = area.inner(Margin::new(1, 1));
     // Header row plus the blank margin row that holds the horizontal rule.
     let body_height = table_inner.height.saturating_sub(2);
-    let visible_rows = app
-        .queries
+    let visible_rows = queries
         .visible
         .len()
         .saturating_sub(state.offset())
         .min(body_height as usize) as u16;
     draw_column_separators(f, area, &col_widths, visible_rows);
 
-    if app.queries.visible.is_empty() {
-        let msg = if app.queries.all.is_empty() {
+    if queries.visible.is_empty() {
+        let msg = if queries.all.is_empty() {
             "No query statistics yet. Press r to refresh."
         } else {
             "No query matches the current filters. Press c to clear them or f to edit."
@@ -559,7 +566,12 @@ fn grid_cell(buf: &mut ratatui::buffer::Buffer, x: u16, y: u16, symbol: &str) {
     cell.set_style(Style::default().fg(MUTED).remove_modifier(Modifier::BOLD));
 }
 
-pub(super) fn draw_sessions(f: &mut Frame, app: &App, state: &mut TableState, area: Rect) {
+pub(super) fn draw_sessions(
+    f: &mut Frame,
+    sessions: &SessionsState,
+    state: &mut TableState,
+    area: Rect,
+) {
     let head = TuiRow::new(vec![
         Cell::from("PID"),
         Cell::from("User"),
@@ -575,8 +587,7 @@ pub(super) fn draw_sessions(f: &mut Frame, app: &App, state: &mut TableState, ar
             .add_modifier(Modifier::BOLD),
     );
 
-    let rows: Vec<TuiRow> = app
-        .sessions
+    let rows: Vec<TuiRow> = sessions
         .items
         .iter()
         .map(|s| {
@@ -627,19 +638,25 @@ pub(super) fn draw_sessions(f: &mut Frame, app: &App, state: &mut TableState, ar
         )
         .highlight_symbol("▸ ");
 
-    state.select(if app.sessions.items.is_empty() {
+    state.select(if sessions.items.is_empty() {
         None
     } else {
-        Some(app.sessions.selected)
+        Some(sessions.selected)
     });
     f.render_stateful_widget(table, area, state);
 
-    if app.sessions.items.is_empty() {
+    if sessions.items.is_empty() {
         overlay_message(f, area, "No sessions returned. Press r to refresh.");
     }
 }
 
-pub(super) fn draw_views(f: &mut Frame, app: &App, state: &mut TableState, area: Rect) {
+pub(super) fn draw_views(
+    f: &mut Frame,
+    views: &ViewsState,
+    store_path: &Path,
+    state: &mut TableState,
+    area: Rect,
+) {
     let head = TuiRow::new(vec![
         Cell::from("Name"),
         Cell::from("Engine"),
@@ -653,8 +670,7 @@ pub(super) fn draw_views(f: &mut Frame, app: &App, state: &mut TableState, area:
             .add_modifier(Modifier::BOLD),
     );
 
-    let rows: Vec<TuiRow> = app
-        .views
+    let rows: Vec<TuiRow> = views
         .items
         .iter()
         .map(|v| {
@@ -689,8 +705,8 @@ pub(super) fn draw_views(f: &mut Frame, app: &App, state: &mut TableState, area:
                 .title(Span::styled(
                     format!(
                         " Saved views · {} · {} ",
-                        app.views.items.len(),
-                        app.store.path().display()
+                        views.items.len(),
+                        store_path.display()
                     ),
                     Style::default().fg(ACCENT),
                 )),
@@ -702,14 +718,14 @@ pub(super) fn draw_views(f: &mut Frame, app: &App, state: &mut TableState, area:
         )
         .highlight_symbol("▸ ");
 
-    state.select(if app.views.items.is_empty() {
+    state.select(if views.items.is_empty() {
         None
     } else {
-        Some(app.views.selected)
+        Some(views.selected)
     });
     f.render_stateful_widget(table, area, state);
 
-    if app.views.items.is_empty() {
+    if views.items.is_empty() {
         overlay_message(
             f,
             area,

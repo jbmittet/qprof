@@ -4,12 +4,11 @@
 use super::*;
 use crate::detail;
 use crate::history_store::{PlanRecordOutcome, QueryHistory};
-use chrono::Utc;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use qprof_core::history::{DigestIdentity, HistoryMetric, TimeRange};
 use qprof_core::model::{PlanReport, QueryRow};
 use qprof_db::worker::{DbPayload, DbRequest};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HistoryPanel {
@@ -87,13 +86,14 @@ impl App {
         if !self.history.settings.enabled || self.queries.all.is_empty() {
             return None;
         }
+        let now_mono = self.ports.clock.monotonic();
         let interval = Duration::from_secs(self.history.settings.interval_secs.max(1));
         if let Some(last) = self.history.last_record
-            && last.elapsed() < interval
+            && now_mono.saturating_duration_since(last) < interval
         {
             return None;
         }
-        let now_ts = Utc::now().timestamp();
+        let now_ts = self.ports.clock.utc().timestamp();
         let plan_check_secs = self.history.settings.plan_check_secs.max(1) as i64;
         match self.store.record_refresh(
             target_id,
@@ -102,7 +102,7 @@ impl App {
             plan_check_secs,
         ) {
             Ok(res) => {
-                self.history.last_record = Some(Instant::now());
+                self.history.last_record = Some(now_mono);
                 for (query_id, row_idx, _priority) in res.plan_check_candidates {
                     if let Some(row) = self.queries.all.get(row_idx) {
                         self.enqueue_history_plan_check(query_id, row.clone());
@@ -132,7 +132,7 @@ impl App {
         let Some(signature) = report.signature.as_ref() else {
             return Ok(None);
         };
-        let now_ts = Utc::now().timestamp();
+        let now_ts = self.ports.clock.utc().timestamp();
         let query_id = self
             .store
             .ensure_query(target_id, row, now_ts)
@@ -190,7 +190,7 @@ impl App {
         query_id: i64,
         result: anyhow::Result<DbPayload>,
     ) {
-        let now_ts = Utc::now().timestamp();
+        let now_ts = self.ports.clock.utc().timestamp();
         match result {
             Ok(DbPayload::HistoryPlan(report)) => {
                 if let Some(sig) = report.signature.as_ref() {
@@ -243,7 +243,7 @@ impl App {
 
     /// Toggle Watch status on the currently selected query (Queries or History tab).
     pub(super) fn toggle_watch_selected(&mut self) {
-        let now_ts = Utc::now().timestamp();
+        let now_ts = self.ports.clock.utc().timestamp();
         match self.tab {
             Tab::Queries => {
                 let Some(row) = self.queries.selected_row().cloned() else {
@@ -335,7 +335,7 @@ impl App {
             self.set_error("History store is unavailable for this session");
             return;
         };
-        let now_ts = Utc::now().timestamp();
+        let now_ts = self.ports.clock.utc().timestamp();
         match self.store.ensure_query(target_id, row, now_ts) {
             Ok(query_id) => self.open_history_by_id(query_id, Some(row.clone()), back),
             Err(e) => self.set_error(format!("Could not open history: {e:#}")),
@@ -391,7 +391,7 @@ impl App {
         let Some(Popup::History(state)) = self.modal.active.as_mut() else {
             return;
         };
-        let now_ts = Utc::now().timestamp();
+        let now_ts = self.ports.clock.utc().timestamp();
         let since = state.range.since_ts(now_ts);
         if let Ok(Some(history)) = self.store.load_history(state.query_id, since) {
             state.history = history;
@@ -525,7 +525,7 @@ impl App {
             }
             KeyCode::Char('w') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 let next = !state.history.watched;
-                let now_ts = Utc::now().timestamp();
+                let now_ts = self.ports.clock.utc().timestamp();
                 match self
                     .store
                     .set_watched_by_id(state.query_id, next, now_ts)
@@ -560,7 +560,7 @@ impl App {
     }
 
     fn reload_history_state(&mut self, state: &mut HistoryViewState) {
-        let now_ts = Utc::now().timestamp();
+        let now_ts = self.ports.clock.utc().timestamp();
         let since = state.range.since_ts(now_ts);
         match self.store.load_history(state.query_id, since) {
             Ok(Some(history)) => {
