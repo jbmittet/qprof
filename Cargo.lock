@@ -1467,7 +1467,7 @@ dependencies = [
 
 [[package]]
 name = "qprof"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1484,7 +1484,7 @@ dependencies = [
 
 [[package]]
 name = "qprof_core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "serde",
@@ -1493,7 +1493,7 @@ dependencies = [
 
 [[package]]
 name = "qprof_db"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
