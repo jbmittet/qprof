@@ -1,13 +1,16 @@
 //! Rendering for the History tab and the interactive Query Timeline & Graph modal.
 
 use crate::app::{App, HistoryPanel, HistoryViewState};
+use crate::ui::{
+    ACCENT, ERROR, MUTED, OK, SELECTED_BG, centered, overlay_message, right, single_line, truncate,
+};
 use chrono::{DateTime, Local};
 use qprof_core::fmt::{fmt_compact, fmt_ms};
 use qprof_core::history::{
     HistoryMetric, MetricSegment, TimeRange, before_after_summary, sparkline_string,
 };
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
@@ -16,17 +19,17 @@ use ratatui::widgets::{
     Paragraph, Row as TuiRow, Table, TableState,
 };
 
-const ACCENT: Color = Color::Cyan;
-const MUTED: Color = Color::DarkGray;
-const OK: Color = Color::Green;
-const ERROR: Color = Color::Red;
 const PLAN_COLOR: Color = Color::Magenta;
 const PLAN_SELECTED: Color = Color::Yellow;
-const SELECTED_BG: Color = Color::Rgb(30, 60, 90);
 
 pub fn draw_history_tab(f: &mut Frame, app: &App, state: &mut TableState, area: Rect) {
-    let show_mysql = app.profile.metrics.mysql();
-    let work_header = if show_mysql { "Exam/call" } else { "Blks/call" };
+    let metrics = app.profile.metrics;
+    let work_header = match (metrics.rows_examined(), metrics.shared_blocks()) {
+        (true, true) => "Work/call",
+        (true, false) => "Exam/call",
+        (false, true) => "Blks/call",
+        (false, false) => "Work/call",
+    };
 
     let head = TuiRow::new(vec![
         Cell::from("★"),
@@ -68,13 +71,18 @@ pub fn draw_history_tab(f: &mut Frame, app: &App, state: &mut TableState, area: 
                 .map(fmt_ms)
                 .unwrap_or_else(|| "—".to_string());
             let (trend_text, trend_style) = format_trend(item.prev_mean_ms, item.latest_mean_ms);
-            let work_val = if show_mysql {
+            let work_val = if metrics.rows_examined() {
                 item.latest_rows_exam_per_call
                     .map(|v| HistoryMetric::RowsExaminedPerCall.format_value(v))
             } else {
-                item.latest_blocks_per_call
-                    .map(|v| HistoryMetric::BlocksPerCall.format_value(v))
+                None
             }
+            .or_else(|| {
+                metrics.shared_blocks().then(|| {
+                    item.latest_blocks_per_call
+                        .map(|v| HistoryMetric::BlocksPerCall.format_value(v))
+                })?
+            })
             .unwrap_or_else(|| "—".to_string());
             let spark = sparkline_string(&item.sparkline_means, 10);
             let last_plan = item
@@ -810,7 +818,7 @@ fn draw_history_bottom(f: &mut Frame, app: &App, state: &HistoryViewState, area:
             overlay_message(f, area, "No metric segments recorded in this window.");
             return;
         }
-        let show_mysql = app.profile.metrics.mysql();
+        let metrics = app.profile.metrics;
         let mut active_num = 0usize;
         let items: Vec<ListItem> = state
             .history
@@ -840,7 +848,9 @@ fn draw_history_bottom(f: &mut Frame, app: &App, state: &HistoryViewState, area:
                     .mean_latency_ms()
                     .map(fmt_ms)
                     .unwrap_or_else(|| "—".into());
-                let extra = if show_mysql {
+                let extra = if metrics.rows_examined()
+                    && (seg.rows_examined_per_call().is_some() || !metrics.shared_blocks())
+                {
                     let exam = seg
                         .rows_examined_per_call()
                         .map(|v| HistoryMetric::RowsExaminedPerCall.format_value(v))
@@ -942,55 +952,4 @@ fn format_segment_span(start: i64, end: i64) -> String {
         }
         _ => format!("{start}–{end}"),
     }
-}
-
-fn right(s: impl Into<String>) -> Line<'static> {
-    Line::from(s.into()).alignment(Alignment::Right)
-}
-
-fn single_line(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else if max <= 1 {
-        "…".to_string()
-    } else {
-        let mut out: String = s.chars().take(max - 1).collect();
-        out.push('…');
-        out
-    }
-}
-
-fn centered(area: Rect, width: u16, height: u16) -> Rect {
-    let w = width.min(area.width);
-    let h = height.min(area.height);
-    Rect {
-        x: area.x + (area.width.saturating_sub(w)) / 2,
-        y: area.y + (area.height.saturating_sub(h)) / 2,
-        width: w,
-        height: h,
-    }
-}
-
-fn overlay_message(f: &mut Frame, area: Rect, msg: &str) {
-    if area.height < 4 || area.width < 20 {
-        return;
-    }
-    let width = (msg.chars().count() as u16 + 4).min(area.width.saturating_sub(4));
-    let rect = Rect {
-        x: area.x + (area.width - width) / 2,
-        y: area.y + area.height / 2,
-        width,
-        height: 1,
-    };
-    f.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            msg.to_string(),
-            Style::default().fg(MUTED),
-        ))),
-        rect,
-    );
 }

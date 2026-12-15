@@ -559,6 +559,16 @@ impl QuerySource for DemoSource {
         );
         Ok(report)
     }
+
+    fn explain_for_history(&mut self, row: &QueryRow) -> Result<PlanReport> {
+        if !matches!(
+            qprof_core::sql::first_keyword(&row.query).as_deref(),
+            Some("SELECT" | "WITH")
+        ) {
+            anyhow::bail!("automatic plan tracking only explains SELECT/WITH statements");
+        }
+        self.explain_query(row)
+    }
 }
 
 /// Seed data for one demo query's synthetic multi-day history, used when
@@ -1254,6 +1264,7 @@ fn long_demo_plan(row: &QueryRow) -> Result<PlanReport> {
     let plan = json!([{ "Plan": sort }]);
 
     let mut report = postgres_json_plan_report(&plan, true)?;
+    report.plan_source = PlanSource::Demo;
     report.note = Some(
         "Demo plan — no database was contacted. This is an intentionally long \
          synthetic plan with estimated costs, not measured time; use it to test \
@@ -2023,5 +2034,24 @@ mod tests {
             assert!(b.calls >= a.calls && b.total_time_ms >= a.total_time_ms);
         }
         assert!(second.iter().zip(&first).any(|(b, a)| b.calls > a.calls));
+    }
+
+    #[test]
+    fn demo_explain_for_history_rejects_dml_and_sets_demo_source() {
+        let mut source = DemoSource::new();
+        let dml = QueryRow {
+            digest: "dml".into(),
+            query: "DELETE FROM orders WHERE id = ?".into(),
+            ..Default::default()
+        };
+        assert!(source.explain_for_history(&dml).is_err());
+
+        let select = QueryRow {
+            digest: "sel".into(),
+            query: "SELECT id FROM orders WHERE id = ?".into(),
+            ..Default::default()
+        };
+        let report = source.explain_for_history(&select).unwrap();
+        assert_eq!(report.plan_source, PlanSource::Demo);
     }
 }

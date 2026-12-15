@@ -46,27 +46,36 @@ impl<'de> Deserialize<'de> for Engine {
     }
 }
 
-/// The families of per-statement counters a source reports. MySQL and
-/// PostgreSQL expose different counters; the synthetic demo reports both.
+/// Counter capabilities reported by a query-performance source.
+///
+/// Modeled as per-counter capability flags rather than vendor names so adding a
+/// new database engine or version-specific metric set does not require vendor
+/// branching across core, UI, or history logic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Metrics {
-    mysql: bool,
-    postgres: bool,
-}
+pub struct Metrics(u32);
 
 impl Metrics {
-    pub const MYSQL: Metrics = Metrics {
-        mysql: true,
-        postgres: false,
-    };
-    pub const POSTGRES: Metrics = Metrics {
-        mysql: false,
-        postgres: true,
-    };
-    pub const ALL: Metrics = Metrics {
-        mysql: true,
-        postgres: true,
-    };
+    const ROWS_EXAMINED: u32 = 1 << 0;
+    const NO_INDEX_USED: u32 = 1 << 1;
+    const TMP_DISK_TABLES: u32 = 1 << 2;
+    const SORT_MERGE_PASSES: u32 = 1 << 3;
+    const TIMESTAMPS: u32 = 1 << 4;
+    const SHARED_BLOCKS: u32 = 1 << 5;
+    const TEMP_BLOCKS: u32 = 1 << 6;
+    const MAX_TIME: u32 = 1 << 7;
+    const USER_ATTRIBUTION: u32 = 1 << 8;
+
+    pub const MYSQL: Metrics = Metrics(
+        Self::ROWS_EXAMINED
+            | Self::NO_INDEX_USED
+            | Self::TMP_DISK_TABLES
+            | Self::SORT_MERGE_PASSES
+            | Self::TIMESTAMPS,
+    );
+    pub const POSTGRES: Metrics = Metrics(
+        Self::SHARED_BLOCKS | Self::TEMP_BLOCKS | Self::MAX_TIME | Self::USER_ATTRIBUTION,
+    );
+    pub const ALL: Metrics = Metrics(Self::MYSQL.0 | Self::POSTGRES.0);
 
     pub fn of(engine: Engine) -> Metrics {
         match engine {
@@ -75,14 +84,50 @@ impl Metrics {
         }
     }
 
-    /// MySQL `performance_schema` counters (rows examined, no-index use, …).
-    pub fn mysql(self) -> bool {
-        self.mysql
+    pub const fn rows_examined(self) -> bool {
+        (self.0 & Self::ROWS_EXAMINED) != 0
     }
 
-    /// PostgreSQL `pg_stat_statements` counters (blocks, cache hits, …).
-    pub fn postgres(self) -> bool {
-        self.postgres
+    pub const fn no_index_used(self) -> bool {
+        (self.0 & Self::NO_INDEX_USED) != 0
+    }
+
+    pub const fn tmp_disk_tables(self) -> bool {
+        (self.0 & Self::TMP_DISK_TABLES) != 0
+    }
+
+    pub const fn sort_merge_passes(self) -> bool {
+        (self.0 & Self::SORT_MERGE_PASSES) != 0
+    }
+
+    pub const fn timestamps(self) -> bool {
+        (self.0 & Self::TIMESTAMPS) != 0
+    }
+
+    pub const fn shared_blocks(self) -> bool {
+        (self.0 & Self::SHARED_BLOCKS) != 0
+    }
+
+    pub const fn temp_blocks(self) -> bool {
+        (self.0 & Self::TEMP_BLOCKS) != 0
+    }
+
+    pub const fn max_time(self) -> bool {
+        (self.0 & Self::MAX_TIME) != 0
+    }
+
+    pub const fn user_attribution(self) -> bool {
+        (self.0 & Self::USER_ATTRIBUTION) != 0
+    }
+
+    /// True when the source exposes MySQL-family scan counters (rows examined / no-index).
+    pub const fn mysql(self) -> bool {
+        self.rows_examined() || self.no_index_used() || self.tmp_disk_tables()
+    }
+
+    /// True when the source exposes PostgreSQL-family buffer counters (shared/temp blocks).
+    pub const fn postgres(self) -> bool {
+        self.shared_blocks() || self.temp_blocks()
     }
 }
 
@@ -327,7 +372,6 @@ impl PlanNodeKind {
 /// One node in a parsed plan with its own estimated cost and share of the
 /// total plan cost. Percentages are planner estimates, never elapsed time.
 #[derive(Debug, Clone, Default)]
-#[allow(dead_code)]
 pub struct PlanNode {
     /// Preorder index, used as a stable tiebreaker.
     pub id: usize,
@@ -346,11 +390,8 @@ pub struct PlanNode {
     pub node_type: Option<String>,
     pub relation: Option<String>,
     pub alias: Option<String>,
-    pub index: Option<String>,
     /// Filter / Index Cond / Hash Cond / attached_condition expressions.
     pub conditions: Vec<String>,
-    pub sort_keys: Vec<String>,
-    pub group_keys: Vec<String>,
 }
 
 /// Result of an on-demand EXPLAIN. `lines` is already flattened and capped;
@@ -547,17 +588,13 @@ impl SortColumn {
         }
     }
 
-    /// Whether the connected engine can populate this column at all.
-    /// Columns with no source are hidden from the table window and the sort
-    /// popup instead of showing an always-empty column. `User` and `MaxTime`
-    /// stay available on MySQL (they render `—`), matching the previous UI.
     /// Whether a source reporting `metrics` can populate this column.
     pub fn available_for(self, metrics: Metrics) -> bool {
         match self {
-            SortColumn::BlocksTouched | SortColumn::CacheHit => metrics.postgres(),
-            SortColumn::RowsExamined | SortColumn::NoIndexUsed | SortColumn::LastSeen => {
-                metrics.mysql()
-            }
+            SortColumn::BlocksTouched | SortColumn::CacheHit => metrics.shared_blocks(),
+            SortColumn::RowsExamined => metrics.rows_examined(),
+            SortColumn::NoIndexUsed => metrics.no_index_used(),
+            SortColumn::LastSeen => metrics.timestamps(),
             _ => true,
         }
     }
@@ -757,7 +794,7 @@ pub struct FilterSet {
 
 impl FilterSet {
     pub fn is_empty(&self) -> bool {
-        *self == FilterSet::default()
+        self.active_count() == 0
     }
 
     pub fn active_count(&self) -> usize {
@@ -1413,5 +1450,19 @@ mod tests {
         })
         .unwrap();
         assert!(json.contains(r#""engine":"mysql""#), "{json}");
+    }
+
+    #[test]
+    fn filter_set_whitespace_only_is_empty() {
+        let f = FilterSet {
+            query_contains: "   ".into(),
+            table: "\t\n".into(),
+            schema: " ".into(),
+            user: "  ".into(),
+            ..Default::default()
+        };
+        assert_eq!(f.active_count(), 0);
+        assert!(f.is_empty());
+        assert_eq!(f.summary(), "no filters");
     }
 }

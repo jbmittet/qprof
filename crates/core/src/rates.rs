@@ -6,6 +6,7 @@
 //! rates are computed from it, so a delta presentation can be added later
 //! without changing how the data is collected.
 
+use crate::history::{DigestKey, MIN_ELAPSED_SECS};
 use crate::model::QueryRow;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -32,36 +33,25 @@ impl Interval {
     }
 }
 
-/// Shorter windows are treated as "no data" rather than dividing by ~0.
-const MIN_WINDOW: Duration = Duration::from_millis(100);
-
-/// Identity of a statement across snapshots. MySQL keys digests by
-/// (schema, digest); PostgreSQL by (user, database, queryid).
-fn key(row: &QueryRow) -> (&str, Option<&str>, Option<&str>, Option<&str>) {
-    (
-        row.digest.as_str(),
-        row.schema.as_deref(),
-        row.database.as_deref(),
-        row.user.as_deref(),
-    )
-}
-
 /// Set `interval` on each row of `current` from the matching row of
 /// `previous`, taken `elapsed` earlier. Rows without a previous match (first
 /// snapshot, newly fetched statement) or whose counters went down (reset on
 /// the server) get `None`.
 pub fn attach_intervals(previous: &[QueryRow], current: &mut [QueryRow], elapsed: Duration) {
-    let usable = elapsed >= MIN_WINDOW;
-    let before: HashMap<_, &QueryRow> = if usable {
-        previous.iter().map(|row| (key(row), row)).collect()
+    let usable = elapsed.as_secs_f64() >= MIN_ELAPSED_SECS;
+    let before: HashMap<DigestKey<'_>, &QueryRow> = if usable {
+        previous
+            .iter()
+            .map(|row| (DigestKey::from_row(row), row))
+            .collect()
     } else {
         HashMap::new()
     };
     for row in current {
-        row.interval = before.get(&key(row)).and_then(|old| {
+        row.interval = before.get(&DigestKey::from_row(row)).and_then(|old| {
             let calls = row.calls.checked_sub(old.calls)?;
             let time_ms = row.total_time_ms - old.total_time_ms;
-            (time_ms >= 0.0).then_some(Interval {
+            (time_ms.is_finite() && time_ms >= 0.0).then_some(Interval {
                 calls,
                 time_ms,
                 elapsed,

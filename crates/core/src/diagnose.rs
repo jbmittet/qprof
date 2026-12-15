@@ -37,23 +37,21 @@ pub fn counter_findings(row: &QueryRow, metrics: Metrics) -> Vec<String> {
         return out;
     }
     let calls = row.calls as f64;
-    let mysql = metrics.mysql();
-    let pg = metrics.postgres();
-
-    if mysql {
-        if let Some(no_index) = row.no_index_used
-            && no_index > 0
-        {
-            let pct = (no_index as f64 / calls * 100.0).min(100.0);
-            if pct >= 1.0 {
-                out.push(format!(
-                    "{pct:.1}% of executions reported no index use ({} of {}).",
-                    fmt_int(no_index),
-                    fmt_int(row.calls)
-                ));
-            }
+    if metrics.no_index_used()
+        && let Some(no_index) = row.no_index_used
+        && no_index > 0
+    {
+        let pct = (no_index as f64 / calls * 100.0).min(100.0);
+        if pct >= 1.0 {
+            out.push(format!(
+                "{pct:.1}% of executions reported no index use ({} of {}).",
+                fmt_int(no_index),
+                fmt_int(row.calls)
+            ));
         }
+    }
 
+    if metrics.rows_examined() {
         let keyword = first_keyword(&row.query);
         if matches!(keyword.as_deref(), Some("SELECT" | "WITH"))
             && let Some(examined) = row.rows_examined
@@ -82,18 +80,19 @@ pub fn counter_findings(row: &QueryRow, metrics: Metrics) -> Vec<String> {
                 _ => {}
             }
         }
-
-        if let Some(tmp) = row.tmp_disk_tables
-            && tmp > 0
-        {
-            out.push(format!(
-                "{} execution(s) created on-disk temporary tables.",
-                fmt_int(tmp)
-            ));
-        }
     }
 
-    if pg {
+    if metrics.tmp_disk_tables()
+        && let Some(tmp) = row.tmp_disk_tables
+        && tmp > 0
+    {
+        out.push(format!(
+            "{} execution(s) created on-disk temporary tables.",
+            fmt_int(tmp)
+        ));
+    }
+
+    if metrics.shared_blocks() {
         if let Some(hit) = row.cache_hit_pct
             && row.blocks_touched.unwrap_or(0) >= 1_000
             && hit < 95.0

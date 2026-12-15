@@ -84,22 +84,6 @@ pub(crate) fn json_detail(value: &Value, key: &str) -> Option<String> {
     }
 }
 
-pub(crate) fn json_text_list(value: &Value, key: &str) -> Vec<String> {
-    match value.get(key) {
-        Some(Value::String(text)) => vec![text.clone()],
-        Some(Value::Number(number)) => vec![number.to_string()],
-        Some(Value::Array(items)) => items
-            .iter()
-            .filter_map(|item| match item {
-                Value::String(text) => Some(text.clone()),
-                Value::Number(number) => Some(number.to_string()),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
 fn subtree_cost(
     index: usize,
     nodes: &[PlanNode],

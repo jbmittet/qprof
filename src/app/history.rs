@@ -75,7 +75,8 @@ impl App {
     }
 
     pub fn is_row_watched(&self, row: &QueryRow) -> bool {
-        self.watched_digests.contains(&DigestIdentity::from_row(row))
+        !self.watched_digests.is_empty()
+            && self.watched_digests.iter().any(|id| id.matches_row(row))
     }
 
     /// Persist freshly fetched query counters into the coalesced history store
@@ -179,10 +180,7 @@ impl App {
             return;
         }
         if let Some((query_id, row)) = self.pending_plan_queue.pop_front() {
-            let id = self.db.send(DbRequest::ExplainForHistory {
-                query_id,
-                row: Box::new(row),
-            });
+            let id = self.db.send(DbRequest::ExplainForHistory(Box::new(row)));
             self.pending.history_plan = Some((id, query_id));
         }
     }
@@ -194,7 +192,7 @@ impl App {
     ) {
         let now_ts = Utc::now().timestamp();
         match result {
-            Ok(DbPayload::HistoryPlan { report, .. }) => {
+            Ok(DbPayload::HistoryPlan(report)) => {
                 if let Some(sig) = report.signature.as_ref() {
                     let rendered = report.lines.join("\n");
                     match self.store.record_plan(

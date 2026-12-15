@@ -63,12 +63,12 @@ impl Default for StartupSettings {
             hidden_columns: Vec::new(),
             column_weights: ColumnWeights::new(),
             auto_refresh: true,
-            refresh_secs: 10,
-            max_rows: 5000,
+            refresh_secs: crate::config::DEFAULT_REFRESH_SECS,
+            max_rows: qprof_db::DEFAULT_MAX_ROWS,
             explain_query_position: ExplainQueryPosition::After,
             history: HistorySettings::default(),
             target_key: "demo".to_string(),
-            config_path: PathBuf::from("qprof.toml"),
+            config_path: PathBuf::from(crate::config::LOCAL_CONFIG_FILE),
         }
     }
 }
@@ -245,7 +245,6 @@ pub struct App {
     pub explain_query_position: ExplainQueryPosition,
     /// TOML file written by the TUI save/reset actions.
     pub config_path: PathBuf,
-    last_refresh_ms: u128,
     /// When the current query snapshot arrived.
     snapshot_at: Option<Instant>,
     /// Time covered by the rates in the current snapshot (`None` until the
@@ -352,7 +351,6 @@ impl App {
             max_rows: startup.max_rows,
             explain_query_position: startup.explain_query_position,
             config_path: startup.config_path,
-            last_refresh_ms: 0,
             snapshot_at: None,
             rate_window: None,
         };
@@ -468,7 +466,7 @@ impl App {
                     self.stale_since = None;
                     self.recompute();
                     let history_err = self.record_queries_for_history();
-                    self.mark_refreshed(elapsed);
+                    self.mark_refreshed();
                     if let Some(err) = history_err {
                         self.deferred_status = None;
                         self.set_error(err);
@@ -478,7 +476,7 @@ impl App {
                             Some((notice, false)) => self.set_status(notice),
                             None => self.set_status(format!(
                                 "{n} query digests loaded in {} ms",
-                                self.last_refresh_ms
+                                elapsed.as_millis()
                             )),
                         }
                     }
@@ -498,11 +496,11 @@ impl App {
                     self.sessions = rows;
                     self.sessions_loaded = true;
                     self.stale_since = None;
-                    self.mark_refreshed(elapsed);
+                    self.mark_refreshed();
                     self.clamp_selection();
                     self.set_status(format!(
                         "{n} sessions loaded in {} ms",
-                        self.last_refresh_ms
+                        elapsed.as_millis()
                     ));
                 }
                 Ok(_) => unreachable!("sessions request answered with another payload"),
@@ -540,9 +538,8 @@ impl App {
         }
     }
 
-    fn mark_refreshed(&mut self, elapsed: Duration) {
+    fn mark_refreshed(&mut self) {
         self.last_refresh = Some(Local::now());
-        self.last_refresh_ms = elapsed.as_millis();
     }
 
     pub fn recompute(&mut self) {

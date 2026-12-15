@@ -141,12 +141,13 @@ fn main() -> Result<()> {
         .path()
         .map(Path::to_path_buf)
         .unwrap_or_else(config::default_config_write_path);
-    let mut store = Store::open(&settings.store_path)?;
 
     if let Some(Command::Views { cmd }) = command {
+        let mut store = Store::open(&settings.store_path)?;
         return run_views(&mut store, cmd);
     }
     if let Some(Command::History { cmd }) = command {
+        let mut store = Store::open(&settings.store_path)?;
         return run_history(&mut store, cmd);
     }
 
@@ -156,12 +157,20 @@ fn main() -> Result<()> {
     let demo_mode = cli.demo
         || engine_arg.is_some_and(|e| e.eq_ignore_ascii_case("demo"))
         || (engine_arg.is_none() && cli.url.as_deref().is_some_and(db::is_demo_url));
+    let mut store = if demo_mode && cli.store.is_none() {
+        // Keep `--demo` completely self-contained unless `--store` was explicitly passed.
+        Store::open_in_memory()?
+    } else {
+        Store::open(&settings.store_path)?
+    };
     let (source, profile, connection_label, target_key) = if demo_mode {
         let source: Box<dyn db::QuerySource> = Box::new(db::demo::DemoSource::new());
-        store.enable_demo_history()?;
+        if cli.store.is_some() {
+            store.enable_demo_history()?;
+        }
         let now_ts = Utc::now().timestamp();
         let tid = store.ensure_target("demo", None, "synthetic demo dataset", now_ts)?;
-        let _ = store.seed_demo(tid, &db::demo::demo_seed_history(now_ts), now_ts);
+        store.seed_demo(tid, &db::demo::demo_seed_history(now_ts), now_ts)?;
         (
             source,
             SourceProfile::DEMO,
@@ -339,23 +348,7 @@ fn run_settings(cli: &Cli, cmd: &SettingsCmd) -> Result<()> {
                 .path()
                 .map(Path::to_path_buf)
                 .unwrap_or_else(config::default_config_write_path);
-            let path = config::write_settings(
-                &target,
-                &config::PersistedSettings {
-                    refresh_enabled: settings.refresh_enabled,
-                    refresh_secs: settings.refresh_secs,
-                    sort: settings.sort,
-                    column_labels: settings.column_labels,
-                    sticky_columns: settings.sticky_columns,
-                    hidden_columns: settings.hidden_columns,
-                    column_weights: settings.column_weights,
-                    max_rows: settings.max_rows,
-                    store_path: settings.store_path,
-                    history: settings.history,
-                    startup_tab: settings.startup_tab,
-                    explain_query_position: settings.explain_query_position,
-                },
-            )?;
+            let path = config::write_settings(&target, &settings)?;
             println!("Saved settings to {}", path.display());
         }
     }

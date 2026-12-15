@@ -389,11 +389,18 @@ impl App {
                 if name.is_empty() {
                     self.set_error("A view name is required");
                     Some(Popup::SaveView { name })
-                } else if self.store.find_by_name(&name).ok().flatten().is_some() {
-                    Some(Popup::ConfirmOverwrite { name })
                 } else {
-                    self.save_view(&name);
-                    None
+                    match self.store.find_by_name(&name) {
+                        Ok(Some(_)) => Some(Popup::ConfirmOverwrite { name }),
+                        Ok(None) => {
+                            self.save_view(&name);
+                            None
+                        }
+                        Err(err) => {
+                            self.set_error(format!("Checking existing views: {err:#}"));
+                            Some(Popup::SaveView { name })
+                        }
+                    }
                 }
             }
             KeyCode::Backspace => {

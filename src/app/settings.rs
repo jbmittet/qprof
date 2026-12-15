@@ -49,7 +49,7 @@ impl App {
     /// Persist the effective settings plus the current UI sort, auto-refresh
     /// state and tab to the active TOML file.
     pub(super) fn save_settings(&mut self) -> bool {
-        let values = config::PersistedSettings {
+        let values = config::Settings {
             refresh_enabled: self.auto_refresh,
             refresh_secs: self.refresh_secs,
             sort: self.sort,

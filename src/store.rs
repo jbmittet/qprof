@@ -41,8 +41,7 @@ impl Store {
         })
     }
 
-    /// Ephemeral in-memory unified database (used in unit tests).
-    #[cfg(test)]
+    /// Ephemeral in-memory unified database (used in `--demo` mode and tests).
     pub fn open_in_memory() -> Result<Self> {
         let mut conn = Connection::open_in_memory().context("opening in-memory database")?;
         init_unified_schema(&mut conn)?;
@@ -91,23 +90,43 @@ impl Store {
              FROM saved_views ORDER BY name COLLATE NOCASE",
         )?;
         let rows = stmt.query_map([], |row| {
+            let id: Option<i64> = row.get(0)?;
+            let name: String = row.get(1)?;
+            let description: String = row.get(2)?;
             let engine: Option<String> = row.get(3)?;
             let filters_json: String = row.get(4)?;
             let sort_json: String = row.get(5)?;
-            Ok(SavedView {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                description: row.get(2)?,
-                engine: engine.as_deref().and_then(Engine::from_id),
-                filters: serde_json::from_str(&filters_json).unwrap_or_default(),
-                sort: serde_json::from_str(&sort_json).unwrap_or_default(),
-                created_at: row.get(6)?,
-                updated_at: row.get(7)?,
-            })
+            let created_at: String = row.get(6)?;
+            let updated_at: String = row.get(7)?;
+            Ok((
+                id,
+                name,
+                description,
+                engine,
+                filters_json,
+                sort_json,
+                created_at,
+                updated_at,
+            ))
         })?;
         let mut views = Vec::new();
         for row in rows {
-            views.push(row?);
+            let (id, name, description, engine, filters_json, sort_json, created_at, updated_at) =
+                row?;
+            let filters: FilterSet = serde_json::from_str(&filters_json)
+                .with_context(|| format!("corrupted filters_json for saved view {name:?}"))?;
+            let sort: SortSpec = serde_json::from_str(&sort_json)
+                .with_context(|| format!("corrupted sort_json for saved view {name:?}"))?;
+            views.push(SavedView {
+                id,
+                name,
+                description,
+                engine: engine.as_deref().and_then(Engine::from_id),
+                filters,
+                sort,
+                created_at,
+                updated_at,
+            });
         }
         Ok(views)
     }
@@ -616,5 +635,21 @@ mod tests {
         assert_eq!(views[0].filters.min_calls, Some(3));
         assert_eq!(views[0].sort.column, SortColumn::Calls);
         assert!(!views[0].sort.desc);
+    }
+
+    #[test]
+    fn list_views_surfaces_corrupted_json_instead_of_silently_defaulting() {
+        let (store, _d) = tmp_store();
+        store
+            .conn
+            .execute(
+                "INSERT INTO saved_views
+                    (name, description, engine, filters_json, sort_json, created_at, updated_at)
+                 VALUES ('broken', '', NULL, '{not json', '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        let err = store.list_views().unwrap_err();
+        assert!(err.to_string().contains("corrupted filters_json"), "{err:#}");
     }
 }

@@ -596,13 +596,19 @@ fn parse_pem_certificates(pem: &[u8]) -> Result<Vec<native_tls::Certificate>> {
 }
 
 fn sanitize_url(url: &str) -> Result<(String, TlsOptions)> {
-    let Some((base, query)) = url.split_once('?') else {
-        return Ok((url.to_string(), TlsOptions::default()));
-    };
-    if !(base.starts_with("postgres://") || base.starts_with("postgresql://")) {
+    let Some((scheme, _)) = url.split_once("://") else {
         // Keyword/value DSN: leave it to the driver.
         return Ok((url.to_string(), TlsOptions::default()));
+    };
+    if !(scheme.eq_ignore_ascii_case("postgres") || scheme.eq_ignore_ascii_case("postgresql")) {
+        return Ok((url.to_string(), TlsOptions::default()));
     }
+    // Strip any URL #fragment before inspecting query parameters so it does not
+    // contaminate the last query value (e.g. `sslmode=verify-ca#frag`).
+    let without_fragment = url.split_once('#').map_or(url, |(head, _)| head);
+    let Some((base, query)) = without_fragment.split_once('?') else {
+        return Ok((without_fragment.to_string(), TlsOptions::default()));
+    };
     let mut kept = Vec::new();
     let mut tls = TlsOptions::default();
     for pair in query.split('&') {
@@ -820,6 +826,20 @@ mod tests {
         let read = 100i64;
         let pct = hit as f64 * 100.0 / (hit + read) as f64;
         assert!((pct - 90.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn sanitize_url_handles_uppercase_scheme_and_fragment() {
+        let (clean, tls) = sanitize_url(
+            "POSTGRES://u:p@host:5432/db?sslmode=verify-ca&sslrootcert=/ca.pem#section",
+        )
+        .unwrap();
+        assert_eq!(clean, "POSTGRES://u:p@host:5432/db?sslmode=require");
+        assert!(tls.skip_hostname_verification);
+        assert_eq!(tls.root_cert.as_deref(), Some("/ca.pem"));
+
+        let (no_query, _) = sanitize_url("PostgreSQL://u:p@host/db#frag").unwrap();
+        assert_eq!(no_query, "PostgreSQL://u:p@host/db");
     }
 }
 

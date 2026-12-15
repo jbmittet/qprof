@@ -137,7 +137,7 @@ fn mysql_tree_table(label: &str) -> Option<String> {
     (!table.is_empty()).then(|| table.to_string())
 }
 
-fn mysql_tree_metadata(label: &str) -> (PlanNodeKind, Option<String>, Option<String>, Vec<String>) {
+fn mysql_tree_metadata(label: &str) -> (PlanNodeKind, Option<String>, Vec<String>) {
     let kind = PlanNodeKind::from_type(label);
     let lower = label.to_ascii_lowercase();
     let relation = if kind == PlanNodeKind::Scan {
@@ -145,7 +145,6 @@ fn mysql_tree_metadata(label: &str) -> (PlanNodeKind, Option<String>, Option<Str
     } else {
         None
     };
-    let index = token_after(label, &lower, " using ");
     let mut conditions = Vec::new();
     if kind == PlanNodeKind::Filter
         && let Some((_, condition)) = label.split_once(':')
@@ -153,7 +152,7 @@ fn mysql_tree_metadata(label: &str) -> (PlanNodeKind, Option<String>, Option<Str
     {
         conditions.push(condition.trim().to_string());
     }
-    (kind, relation, index, conditions)
+    (kind, relation, conditions)
 }
 
 fn token_after(label: &str, lower: &str, marker: &str) -> Option<String> {
@@ -191,7 +190,7 @@ pub fn mysql_tree_plan_report(output: &str) -> Result<PlanReport> {
         let parent = stack.last().map(|&(_, id)| id);
         let depth = parent.map(|id| nodes[id].depth + 1).unwrap_or(0);
         let label = mysql_tree_label(line);
-        let (kind, relation, index, conditions) = mysql_tree_metadata(&label);
+        let (kind, relation, conditions) = mysql_tree_metadata(&label);
         let node_type = Some(label.clone());
         let id = nodes.len();
         nodes.push(PlanNode {
@@ -207,10 +206,7 @@ pub fn mysql_tree_plan_report(output: &str) -> Result<PlanReport> {
             node_type,
             relation,
             alias: None,
-            index,
             conditions,
-            sort_keys: Vec::new(),
-            group_keys: Vec::new(),
         });
         children.push(Vec::new());
         if let Some(parent) = parent {
@@ -713,10 +709,7 @@ fn add_mysql_json_table(value: &Value, name: &str, depth: usize, build: &mut MyS
         }),
         relation: Some(name.to_string()),
         alias: None,
-        index: key.clone(),
         conditions: json_str(value, "attached_condition").into_iter().collect(),
-        sort_keys: Vec::new(),
-        group_keys: Vec::new(),
     });
     if let Some(condition) = json_str(value, "attached_condition") {
         build.lines.push(format!(

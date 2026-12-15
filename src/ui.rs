@@ -16,11 +16,11 @@ use ratatui::widgets::{
     Row as TuiRow, Scrollbar, ScrollbarOrientation, ScrollbarState, Table, TableState, Wrap,
 };
 
-const ACCENT: Color = Color::Cyan;
-const MUTED: Color = Color::DarkGray;
-const ERROR: Color = Color::Red;
-const OK: Color = Color::Green;
-const SELECTED_BG: Color = Color::Rgb(30, 60, 90);
+pub(crate) const ACCENT: Color = Color::Cyan;
+pub(crate) const MUTED: Color = Color::DarkGray;
+pub(crate) const ERROR: Color = Color::Red;
+pub(crate) const OK: Color = Color::Green;
+pub(crate) const SELECTED_BG: Color = Color::Rgb(30, 60, 90);
 /// Blank cells between columns. The middle cell is painted with a divider.
 const COLUMN_SPACING: u16 = 3;
 const HIGHLIGHT_SYMBOL: &str = "▸ ";
@@ -63,15 +63,18 @@ pub fn draw(f: &mut Frame, app: &App, view: &mut ViewState) -> Clamped {
         .split(f.area());
 
     draw_header(f, app, chunks[0]);
+    let mut cols_overflow = false;
     match app.tab {
         Tab::Queries => {
-            clamped.q_col_offset = Some(draw_queries(f, app, &mut view.q_table, chunks[1]));
+            let (offset, overflow) = draw_queries(f, app, &mut view.q_table, chunks[1]);
+            clamped.q_col_offset = Some(offset);
+            cols_overflow = overflow;
         }
         Tab::Sessions => draw_sessions(f, app, &mut view.s_table, chunks[1]),
         Tab::Views => draw_views(f, app, &mut view.v_table, chunks[1]),
         Tab::History => ui_history::draw_history_tab(f, app, &mut view.h_table, chunks[1]),
     }
-    draw_footer(f, app, chunks[2]);
+    draw_footer(f, app, chunks[2], cols_overflow);
 
     if let Some(popup) = &app.popup {
         clamped.detail_scroll = draw_popup(f, app, popup);
@@ -518,8 +521,8 @@ fn stable_query_width(
         .max(column_width(SortColumn::Query, labels, sort))
 }
 
-/// Returns the width-clamped first scrollable column.
-fn draw_queries(f: &mut Frame, app: &App, state: &mut TableState, area: Rect) -> usize {
+/// Returns `(clamped_offset, cols_overflow)` for the scrollable Queries columns.
+fn draw_queries(f: &mut Frame, app: &App, state: &mut TableState, area: Rect) -> (usize, bool) {
     let sort = app.sort;
     let header = |label: &str, col: SortColumn, alignment: Alignment| -> Cell<'static> {
         let sorted = sort.column == col;
@@ -688,7 +691,7 @@ fn draw_queries(f: &mut Frame, app: &App, state: &mut TableState, area: Rect) ->
         };
         overlay_message(f, area, msg);
     }
-    start
+    (start, start > 0 || end < scroll.len())
 }
 
 /// Paint the column grid: a muted vertical rule in the middle of each
@@ -895,7 +898,7 @@ fn draw_views(f: &mut Frame, app: &App, state: &mut TableState, area: Rect) {
     }
 }
 
-fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
+fn draw_footer(f: &mut Frame, app: &App, area: Rect, cols_overflow: bool) {
     let status_style = if app.status_is_error {
         Style::default().fg(ERROR).add_modifier(Modifier::BOLD)
     } else {
@@ -915,7 +918,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             )
         })
         .unwrap_or_default();
-    let (keys, context) = footer_hints(app, column_window_overflows(app, area.width));
+    let (keys, context) = footer_hints(app, cols_overflow);
     let lines = vec![
         Line::from(vec![
             Span::styled(status, status_style),
@@ -925,37 +928,6 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         Line::from(Span::styled(context, Style::default().fg(MUTED))),
     ];
     f.render_widget(Paragraph::new(lines), area);
-}
-
-/// Whether any Queries columns are off-screen, so `←`/`→` would do something.
-/// On a wide terminal every column fits and the footer should not advertise the
-/// keys or the position indicator.
-fn column_window_overflows(app: &App, width: u16) -> bool {
-    if app.tab != Tab::Queries {
-        return false;
-    }
-    let sticky = sticky_columns_for(
-        app.profile.metrics,
-        app.sort.column,
-        &app.columns.sticky,
-        &app.columns.weights,
-    );
-    let scroll = scroll_columns_for(
-        app.profile.metrics,
-        app.sort.column,
-        &sticky,
-        &app.columns.hidden,
-        &app.columns.weights,
-    );
-    if scroll.is_empty() {
-        return false;
-    }
-    let labels = app.columns.labels;
-    let inner = width.saturating_sub(TABLE_CHROME);
-    let budget = scroll_budget(inner, &sticky, labels, app.sort.column);
-    let (start, end) =
-        visible_scroll_window(&scroll, app.columns.offset, budget, labels, app.sort.column);
-    start > 0 || end < scroll.len()
 }
 
 /// The first line is global and identical on every normal screen. The second
@@ -987,7 +959,7 @@ fn footer_hints(app: &App, cols_overflow: bool) -> (&'static str, &'static str) 
         ),
         Some(Popup::Sort { .. }) => (SORT_POPUP_HINTS, ""),
         Some(Popup::Filter(_)) => (
-            "Filters: Tab/↑↓ field · ←→ move · Enter apply · Esc cancel",
+            "Filters: Tab/↑↓ field · Space toggle · Enter apply · Esc cancel",
             "",
         ),
         Some(Popup::SaveView { .. }) => ("Type a view name · Enter save · Esc cancel", ""),
@@ -1576,7 +1548,7 @@ fn render_popup_paragraph(
     f.render_widget(Paragraph::new(hint_line), layout[1]);
 }
 
-fn overlay_message(f: &mut Frame, area: Rect, msg: &str) {
+pub(crate) fn overlay_message(f: &mut Frame, area: Rect, msg: &str) {
     if area.height < 4 || area.width < 20 {
         return;
     }
@@ -1596,7 +1568,7 @@ fn overlay_message(f: &mut Frame, area: Rect, msg: &str) {
     );
 }
 
-fn centered(area: Rect, width: u16, height: u16) -> Rect {
+pub(crate) fn centered(area: Rect, width: u16, height: u16) -> Rect {
     let w = width.min(area.width);
     let h = height.min(area.height);
     Rect {
@@ -1607,7 +1579,7 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
     }
 }
 
-fn right(s: impl Into<String>) -> Line<'static> {
+pub(crate) fn right(s: impl Into<String>) -> Line<'static> {
     Line::from(s.into()).alignment(Alignment::Right)
 }
 
@@ -1619,11 +1591,11 @@ fn na_style(missing: bool) -> Style {
     }
 }
 
-fn single_line(s: &str) -> String {
+pub(crate) fn single_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn truncate(s: &str, max: usize) -> String {
+pub(crate) fn truncate(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.to_string()
     } else if max <= 1 {

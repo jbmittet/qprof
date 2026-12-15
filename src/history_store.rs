@@ -468,108 +468,107 @@ impl Store {
     /// List all queries for `target_id` that are watched or have recorded
     /// metric segments / plan versions.
     pub fn list_summaries(&self, target_id: i64) -> Result<Vec<TrackedQuerySummary>> {
-        let conn = self.history_conn();
-        let mut stmt = conn.prepare(
-            "SELECT q.id, q.digest, q.schema_name, q.db_name, q.user_name,
-                    q.digest_text, q.watched, q.updated_at,
-                    (SELECT COUNT(*) FROM metric_segments s WHERE s.query_id = q.id AND s.is_reset = 0) AS seg_cnt,
-                    (SELECT COUNT(*) FROM plan_versions p WHERE p.query_id = q.id) AS plan_cnt,
-                    (SELECT MAX(captured_at) FROM plan_versions p WHERE p.query_id = q.id) AS last_plan_at
-             FROM tracked_queries q
-             WHERE q.target_id = ?1
-               AND (q.watched = 1
-                    OR EXISTS (SELECT 1 FROM metric_segments s WHERE s.query_id = q.id)
-                    OR EXISTS (SELECT 1 FROM plan_versions p WHERE p.query_id = q.id))
-             ORDER BY q.watched DESC,
-                      (CASE WHEN plan_cnt > 1 THEN 1 ELSE 0 END) DESC,
-                      (CASE WHEN seg_cnt > 1 THEN 1 ELSE 0 END) DESC,
-                      q.updated_at DESC",
-        )?;
+        with_read_snapshot(self.history_conn(), |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT q.id, q.digest, q.schema_name, q.db_name, q.user_name,
+                        q.digest_text, q.watched,
+                        (SELECT COUNT(*) FROM metric_segments s WHERE s.query_id = q.id AND s.is_reset = 0) AS seg_cnt,
+                        (SELECT COUNT(*) FROM plan_versions p WHERE p.query_id = q.id) AS plan_cnt,
+                        (SELECT MAX(captured_at) FROM plan_versions p WHERE p.query_id = q.id) AS last_plan_at
+                 FROM tracked_queries q
+                 WHERE q.target_id = ?1
+                   AND (q.watched = 1
+                        OR EXISTS (SELECT 1 FROM metric_segments s WHERE s.query_id = q.id)
+                        OR EXISTS (SELECT 1 FROM plan_versions p WHERE p.query_id = q.id))
+                 ORDER BY q.watched DESC,
+                          (CASE WHEN plan_cnt > 1 THEN 1 ELSE 0 END) DESC,
+                          (CASE WHEN seg_cnt > 1 THEN 1 ELSE 0 END) DESC,
+                          q.updated_at DESC",
+            )?;
 
-        let base_rows = stmt
-            .query_map(params![target_id], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    DigestIdentity {
-                        digest: r.get(1)?,
-                        schema: non_empty(r.get(2)?),
-                        database: non_empty(r.get(3)?),
-                        user: non_empty(r.get(4)?),
-                    },
-                    r.get::<_, String>(5)?,
-                    r.get::<_, i64>(6)? != 0,
-                    r.get::<_, i64>(7)?,
-                    r.get::<_, i64>(8)?.max(0) as usize,
-                    r.get::<_, i64>(9)?.max(0) as usize,
-                    r.get::<_, Option<i64>>(10)?,
-                ))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+            let base_rows = stmt
+                .query_map(params![target_id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        DigestIdentity {
+                            digest: r.get(1)?,
+                            schema: non_empty(r.get(2)?),
+                            database: non_empty(r.get(3)?),
+                            user: non_empty(r.get(4)?),
+                        },
+                        r.get::<_, String>(5)?,
+                        r.get::<_, i64>(6)? != 0,
+                        r.get::<_, i64>(7)?.max(0) as usize,
+                        r.get::<_, i64>(8)?.max(0) as usize,
+                        r.get::<_, Option<i64>>(9)?,
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
 
-        let mut seg_stmt = conn.prepare(
-            "SELECT calls, time_ms, rows_examined, shared_blks_hit, shared_blks_read
-             FROM metric_segments
-             WHERE query_id = ?1 AND is_reset = 0 AND calls > 0
-             ORDER BY started_at ASC, id ASC",
-        )?;
+            let mut seg_stmt = conn.prepare(
+                "SELECT calls, time_ms, rows_examined, shared_blks_hit, shared_blks_read
+                 FROM metric_segments
+                 WHERE query_id = ?1 AND is_reset = 0 AND calls > 0
+                 ORDER BY started_at ASC, id ASC",
+            )?;
 
-        let mut out = Vec::with_capacity(base_rows.len());
-        for (
-            query_id,
-            identity,
-            digest_text,
-            watched,
-            _last_seen_at,
-            segment_count,
-            plan_count,
-            last_plan_at,
-        ) in base_rows
-        {
-            let mut sparkline_means = Vec::new();
-            let mut latest_rows_exam_per_call = None;
-            let mut latest_blocks_per_call = None;
-            let segs = seg_stmt.query_map(params![query_id], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?.max(0) as u64,
-                    r.get::<_, f64>(1)?,
-                    opt_u64(r.get::<_, Option<i64>>(2)?),
-                    opt_u64(r.get::<_, Option<i64>>(3)?),
-                    opt_u64(r.get::<_, Option<i64>>(4)?),
-                ))
-            })?;
-            for seg in segs {
-                let (calls, time_ms, rows_exam, hit, read) = seg?;
-                if calls > 0 {
-                    sparkline_means.push(time_ms / calls as f64);
-                    latest_rows_exam_per_call = rows_exam.map(|v| v as f64 / calls as f64);
-                    latest_blocks_per_call = match (hit, read) {
-                        (Some(h), Some(rd)) => Some((h + rd) as f64 / calls as f64),
-                        _ => None,
-                    };
-                }
-            }
-            let latest_mean_ms = sparkline_means.last().copied();
-            let prev_mean_ms = sparkline_means
-                .len()
-                .checked_sub(2)
-                .map(|i| sparkline_means[i]);
-
-            out.push(TrackedQuerySummary {
+            let mut out = Vec::with_capacity(base_rows.len());
+            for (
                 query_id,
                 identity,
                 digest_text,
                 watched,
                 segment_count,
                 plan_count,
-                latest_mean_ms,
-                prev_mean_ms,
-                latest_rows_exam_per_call,
-                latest_blocks_per_call,
                 last_plan_at,
-                sparkline_means,
-            });
-        }
-        Ok(out)
+            ) in base_rows
+            {
+                let mut sparkline_means = Vec::new();
+                let mut latest_rows_exam_per_call = None;
+                let mut latest_blocks_per_call = None;
+                let segs = seg_stmt.query_map(params![query_id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?.max(0) as u64,
+                        r.get::<_, f64>(1)?,
+                        opt_u64(r.get::<_, Option<i64>>(2)?),
+                        opt_u64(r.get::<_, Option<i64>>(3)?),
+                        opt_u64(r.get::<_, Option<i64>>(4)?),
+                    ))
+                })?;
+                for seg in segs {
+                    let (calls, time_ms, rows_exam, hit, read) = seg?;
+                    if calls > 0 {
+                        sparkline_means.push(time_ms / calls as f64);
+                        latest_rows_exam_per_call = rows_exam.map(|v| v as f64 / calls as f64);
+                        latest_blocks_per_call = match (hit, read) {
+                            (Some(h), Some(rd)) => Some(h.saturating_add(rd) as f64 / calls as f64),
+                            _ => None,
+                        };
+                    }
+                }
+                let latest_mean_ms = sparkline_means.last().copied();
+                let prev_mean_ms = sparkline_means
+                    .len()
+                    .checked_sub(2)
+                    .map(|i| sparkline_means[i]);
+
+                out.push(TrackedQuerySummary {
+                    query_id,
+                    identity,
+                    digest_text,
+                    watched,
+                    segment_count,
+                    plan_count,
+                    latest_mean_ms,
+                    prev_mean_ms,
+                    latest_rows_exam_per_call,
+                    latest_blocks_per_call,
+                    last_plan_at,
+                    sparkline_means,
+                });
+            }
+            Ok(out)
+        })
     }
 
     /// Load segments and plan versions for one query, optionally filtered to
@@ -579,93 +578,63 @@ impl Store {
         query_id: i64,
         since_ts: Option<i64>,
     ) -> Result<Option<QueryHistory>> {
-        let conn = self.history_conn();
-        let info: Option<(DigestIdentity, String, bool)> = conn
-            .query_row(
-                "SELECT digest, schema_name, db_name, user_name, digest_text, watched
-                 FROM tracked_queries WHERE id = ?1",
-                params![query_id],
-                |r| {
-                    Ok((
-                        DigestIdentity {
-                            digest: r.get(0)?,
-                            schema: non_empty(r.get(1)?),
-                            database: non_empty(r.get(2)?),
-                            user: non_empty(r.get(3)?),
-                        },
-                        r.get(4)?,
-                        r.get::<_, i64>(5)? != 0,
-                    ))
-                },
-            )
-            .optional()?;
-        let Some((identity, digest_text, watched)) = info else {
-            return Ok(None);
-        };
+        with_read_snapshot(self.history_conn(), |conn| {
+            let info: Option<(DigestIdentity, String, bool)> = conn
+                .query_row(
+                    "SELECT digest, schema_name, db_name, user_name, digest_text, watched
+                     FROM tracked_queries WHERE id = ?1",
+                    params![query_id],
+                    |r| {
+                        Ok((
+                            DigestIdentity {
+                                digest: r.get(0)?,
+                                schema: non_empty(r.get(1)?),
+                                database: non_empty(r.get(2)?),
+                                user: non_empty(r.get(3)?),
+                            },
+                            r.get(4)?,
+                            r.get::<_, i64>(5)? != 0,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((identity, digest_text, watched)) = info else {
+                return Ok(None);
+            };
 
-        let segments = match since_ts {
-            Some(since) => {
-                let mut stmt = conn.prepare(
-                    "SELECT id, started_at, ended_at, is_reset, sample_count, elapsed_secs,
-                            calls, time_ms, rows_examined, rows_sent, no_index_used,
-                            tmp_disk_tables, sort_merge_passes, shared_blks_hit,
-                            shared_blks_read, temp_blks_written, anchor_mean_ms,
-                            anchor_work_per_call
-                     FROM metric_segments
-                     WHERE query_id = ?1 AND ended_at >= ?2
-                     ORDER BY started_at ASC, id ASC",
-                )?;
-                stmt.query_map(params![query_id, since], map_segment)?
-                    .collect::<std::result::Result<Vec<_>, _>>()?
-            }
-            None => {
-                let mut stmt = conn.prepare(
-                    "SELECT id, started_at, ended_at, is_reset, sample_count, elapsed_secs,
-                            calls, time_ms, rows_examined, rows_sent, no_index_used,
-                            tmp_disk_tables, sort_merge_passes, shared_blks_hit,
-                            shared_blks_read, temp_blks_written, anchor_mean_ms,
-                            anchor_work_per_call
-                     FROM metric_segments
-                     WHERE query_id = ?1
-                     ORDER BY started_at ASC, id ASC",
-                )?;
-                stmt.query_map(params![query_id], map_segment)?
-                    .collect::<std::result::Result<Vec<_>, _>>()?
-            }
-        };
+            let mut seg_stmt = conn.prepare(
+                "SELECT id, started_at, ended_at, is_reset, sample_count, elapsed_secs,
+                        calls, time_ms, rows_examined, rows_sent, no_index_used,
+                        tmp_disk_tables, sort_merge_passes, shared_blks_hit,
+                        shared_blks_read, temp_blks_written, anchor_mean_ms,
+                        anchor_work_per_call
+                 FROM metric_segments
+                 WHERE query_id = ?1 AND (?2 IS NULL OR ended_at >= ?2)
+                 ORDER BY started_at ASC, id ASC",
+            )?;
+            let segments = seg_stmt
+                .query_map(params![query_id, since_ts], map_segment)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
 
-        let plans = match since_ts {
-            Some(since) => {
-                let mut stmt = conn.prepare(
-                    "SELECT id, plan_hash, captured_at, plan_source, summary,
-                            canonical_json, rendered_plan, diff_summary
-                     FROM plan_versions
-                     WHERE query_id = ?1 AND captured_at >= ?2
-                     ORDER BY captured_at ASC, id ASC",
-                )?;
-                stmt.query_map(params![query_id, since], map_plan)?
-                    .collect::<std::result::Result<Vec<_>, _>>()?
-            }
-            None => {
-                let mut stmt = conn.prepare(
-                    "SELECT id, plan_hash, captured_at, plan_source, summary,
-                            canonical_json, rendered_plan, diff_summary
-                     FROM plan_versions
-                     WHERE query_id = ?1
-                     ORDER BY captured_at ASC, id ASC",
-                )?;
-                stmt.query_map(params![query_id], map_plan)?
-                    .collect::<std::result::Result<Vec<_>, _>>()?
-            }
-        };
+            let mut plan_stmt = conn.prepare(
+                "SELECT id, plan_hash, captured_at, plan_source, summary,
+                        canonical_json, rendered_plan, diff_summary
+                 FROM plan_versions
+                 WHERE query_id = ?1 AND (?2 IS NULL OR captured_at >= ?2)
+                 ORDER BY captured_at ASC, id ASC",
+            )?;
+            let plans = plan_stmt
+                .query_map(params![query_id, since_ts], map_plan)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
 
-        Ok(Some(QueryHistory {
-            identity,
-            digest_text,
-            watched,
-            segments,
-            plans,
-        }))
+            Ok(Some(QueryHistory {
+                identity,
+                digest_text,
+                watched,
+                segments,
+                plans,
+            }))
+        })
     }
 
     /// Delete recorded segments and plan versions for a query (and unwatch it).
@@ -901,6 +870,27 @@ pub(crate) fn init_history_tables(conn: &Connection) -> Result<()> {
     )
     .context("initializing history database schema")?;
     Ok(())
+}
+
+/// Run multiple read queries inside a single SQLite read snapshot so concurrent
+/// writers in another process cannot produce torn multi-query results.
+fn with_read_snapshot<T, F>(conn: &Connection, f: F) -> Result<T>
+where
+    F: FnOnce(&Connection) -> Result<T>,
+{
+    conn.execute_batch("SAVEPOINT qprof_read;")?;
+    match f(conn) {
+        Ok(val) => {
+            conn.execute_batch("RELEASE SAVEPOINT qprof_read;")?;
+            Ok(val)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT qprof_read; RELEASE SAVEPOINT qprof_read;",
+            );
+            Err(err)
+        }
+    }
 }
 
 fn non_empty(s: String) -> Option<String> {

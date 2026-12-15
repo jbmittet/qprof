@@ -105,32 +105,13 @@ struct Config {
     fetch: FetchConfig,
     store: StoreConfig,
     explain: ExplainConfig,
-    history: HistoryConfig,
+    history: HistorySettings,
     startup: StartupConfig,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// History-tracking settings shared across TOML config, CLI, and TUI.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
-struct HistoryConfig {
-    enabled: bool,
-    interval_secs: u64,
-    plan_check_secs: u64,
-    retention_days: u32,
-}
-
-impl Default for HistoryConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            interval_secs: DEFAULT_HISTORY_INTERVAL_SECS,
-            plan_check_secs: DEFAULT_HISTORY_PLAN_CHECK_SECS,
-            retention_days: DEFAULT_HISTORY_RETENTION_DAYS,
-        }
-    }
-}
-
-/// Resolved history-tracking settings shared across CLI, config, and TUI.
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistorySettings {
     pub enabled: bool,
     pub interval_secs: u64,
@@ -352,15 +333,12 @@ impl LoadedConfig {
             bail!("refresh interval must be at least 1 second");
         }
 
-        let column_weights = sanitize_weights(&self.config.queries.column_weights);
-        let sticky_columns = sanitize_sticky(&self.config.queries.sticky_columns, &column_weights);
-        // A pinned column stays visible even if the file lists it as hidden.
-        let hidden_columns = sanitize_hidden(&self.config.queries.hidden_columns, &column_weights)
-            .into_iter()
-            .filter(|column| {
-                !sticky_columns.contains(column) && *column != self.config.queries.sort_by
-            })
-            .collect();
+        let (column_weights, sticky_columns, hidden_columns) = sanitize_query_columns(
+            self.config.queries.sort_by,
+            &self.config.queries.sticky_columns,
+            &self.config.queries.hidden_columns,
+            &self.config.queries.column_weights,
+        );
 
         Ok(Settings {
             refresh_enabled,
@@ -375,12 +353,7 @@ impl LoadedConfig {
             column_weights,
             max_rows,
             store_path,
-            history: HistorySettings {
-                enabled: self.config.history.enabled,
-                interval_secs: self.config.history.interval_secs,
-                plan_check_secs: self.config.history.plan_check_secs,
-                retention_days: self.config.history.retention_days,
-            },
+            history: self.config.history.clone(),
             startup_tab: self.config.startup.tab,
             explain_query_position: self.config.explain.query_position,
         })
@@ -391,38 +364,36 @@ impl LoadedConfig {
     }
 }
 
-/// Values written back to the TOML file by the save action.
-#[derive(Debug, Clone)]
-pub struct PersistedSettings {
-    pub refresh_enabled: bool,
-    pub refresh_secs: u64,
-    pub sort: SortSpec,
-    pub column_labels: ColumnLabels,
-    pub sticky_columns: Vec<SortColumn>,
-    pub hidden_columns: Vec<SortColumn>,
-    pub column_weights: ColumnWeights,
-    pub max_rows: usize,
-    pub store_path: PathBuf,
-    pub history: HistorySettings,
-    pub startup_tab: Tab,
-    pub explain_query_position: ExplainQueryPosition,
+fn sanitize_query_columns(
+    sort_by: SortColumn,
+    sticky: &[SortColumn],
+    hidden: &[SortColumn],
+    weights: &ColumnWeights,
+) -> (ColumnWeights, Vec<SortColumn>, Vec<SortColumn>) {
+    let column_weights = sanitize_weights(weights);
+    let sticky_columns = sanitize_sticky(sticky, &column_weights);
+    // Pinned columns and the active sort column always stay visible.
+    let hidden_columns = sanitize_hidden(hidden, &column_weights)
+        .into_iter()
+        .filter(|column| !sticky_columns.contains(column) && *column != sort_by)
+        .collect();
+    (column_weights, sticky_columns, hidden_columns)
 }
 
 /// Save settings to `path`, creating parent directories if needed. The store
 /// path is rewritten relative to the config directory when possible so that a
 /// subsequent load resolves to the same place.
-pub fn write_settings(path: impl AsRef<Path>, values: &PersistedSettings) -> Result<PathBuf> {
+pub fn write_settings(path: impl AsRef<Path>, values: &Settings) -> Result<PathBuf> {
     let path = path.as_ref();
-    if values.refresh_secs == 0 {
-        bail!("refresh interval must be at least 1 second");
-    }
-    if values.max_rows == 0 {
-        bail!("max rows must be at least 1");
-    }
     if values.store_path.as_os_str().is_empty() {
         bail!("store path must not be empty");
     }
-    let column_weights = sanitize_weights(&values.column_weights);
+    let (column_weights, sticky_columns, hidden_columns) = sanitize_query_columns(
+        values.sort.column,
+        &values.sticky_columns,
+        &values.hidden_columns,
+        &values.column_weights,
+    );
     let config = Config {
         refresh: RefreshConfig {
             enabled: values.refresh_enabled,
@@ -432,8 +403,8 @@ pub fn write_settings(path: impl AsRef<Path>, values: &PersistedSettings) -> Res
             sort_by: values.sort.column,
             descending: values.sort.desc,
             column_labels: values.column_labels,
-            sticky_columns: sanitize_sticky(&values.sticky_columns, &column_weights),
-            hidden_columns: sanitize_hidden(&values.hidden_columns, &column_weights),
+            sticky_columns,
+            hidden_columns,
             column_weights,
         },
         fetch: FetchConfig {
@@ -449,16 +420,12 @@ pub fn write_settings(path: impl AsRef<Path>, values: &PersistedSettings) -> Res
         explain: ExplainConfig {
             query_position: values.explain_query_position,
         },
-        history: HistoryConfig {
-            enabled: values.history.enabled,
-            interval_secs: values.history.interval_secs.max(1),
-            plan_check_secs: values.history.plan_check_secs.max(1),
-            retention_days: values.history.retention_days,
-        },
+        history: values.history.clone(),
         startup: StartupConfig {
             tab: values.startup_tab,
         },
     };
+    config.validate()?;
     let text = format!(
         "# qprof settings (written by qprof)\n{}",
         toml::to_string_pretty(&config).context("serializing settings")?
@@ -1004,7 +971,7 @@ mod write_tests {
         let dir = TempDir::new("qprof_settings_write");
         let config_path = dir.path().join("qprof.toml");
         let store_path = dir.path().join("views.sqlite3");
-        let values = PersistedSettings {
+        let values = Settings {
             refresh_enabled: false,
             refresh_secs: 7,
             sort: SortSpec {
@@ -1080,7 +1047,7 @@ mod write_tests {
         let settings = loaded.resolve(&Overrides::default()).unwrap();
         assert_eq!(settings.store_path, xdg_store_path());
 
-        let values = PersistedSettings {
+        let values = Settings {
             refresh_enabled: settings.refresh_enabled,
             refresh_secs: settings.refresh_secs,
             sort: settings.sort,
@@ -1104,7 +1071,7 @@ mod write_tests {
         let other_dir = TempDir::new("qprof_settings_abs");
         let config_path = config_dir.path().join("qprof.toml");
         let store_path = other_dir.path().join("views.sqlite3");
-        let values = PersistedSettings {
+        let values = Settings {
             refresh_enabled: true,
             refresh_secs: 10,
             sort: SortSpec::default(),
@@ -1149,7 +1116,7 @@ mod write_tests {
     fn empty_weights_are_omitted_from_saved_toml() {
         let dir = TempDir::new("qprof_settings_weights_empty");
         let config_path = dir.path().join("qprof.toml");
-        let values = PersistedSettings {
+        let values = Settings {
             refresh_enabled: true,
             refresh_secs: 10,
             sort: SortSpec::default(),

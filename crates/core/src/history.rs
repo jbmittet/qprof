@@ -14,10 +14,31 @@ use std::collections::BTreeSet;
 pub const MAX_COALESCE_GAP_SECS: i64 = 30 * 60;
 
 /// Minimum elapsed seconds between two raw snapshots before computing rates.
-const MIN_ELAPSED_SECS: f64 = 0.1;
+pub(crate) const MIN_ELAPSED_SECS: f64 = 0.1;
 
-/// Statement identity within one database target. Matches `rates.rs`:
-/// MySQL keys by `(digest, schema)`, PostgreSQL by `(digest, database, user)`.
+/// Borrowed statement identity key (zero-allocation counterpart to
+/// [`DigestIdentity`]). MySQL keys by `(digest, schema)`, PostgreSQL by
+/// `(digest, database, user)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DigestKey<'a> {
+    pub digest: &'a str,
+    pub schema: Option<&'a str>,
+    pub database: Option<&'a str>,
+    pub user: Option<&'a str>,
+}
+
+impl<'a> DigestKey<'a> {
+    pub fn from_row(row: &'a QueryRow) -> Self {
+        Self {
+            digest: row.digest.as_str(),
+            schema: row.schema.as_deref(),
+            database: row.database.as_deref(),
+            user: row.user.as_deref(),
+        }
+    }
+}
+
+/// Statement identity within one database target.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DigestIdentity {
     pub digest: String,
@@ -34,6 +55,108 @@ impl DigestIdentity {
             database: row.database.clone(),
             user: row.user.clone(),
         }
+    }
+
+    pub fn matches_row(&self, row: &QueryRow) -> bool {
+        self.digest == row.digest
+            && self.schema.as_deref() == row.schema.as_deref()
+            && self.database.as_deref() == row.database.as_deref()
+            && self.user.as_deref() == row.user.as_deref()
+    }
+}
+
+/// Shared aggregated counter totals used by both [`CounterDelta`] and
+/// [`MetricSegment`] so every derived metric formula lives in one place.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct CounterTotals {
+    pub calls: u64,
+    pub time_ms: f64,
+    pub rows_examined: Option<u64>,
+    pub rows_sent: Option<u64>,
+    pub no_index_used: Option<u64>,
+    pub tmp_disk_tables: Option<u64>,
+    pub sort_merge_passes: Option<u64>,
+    pub shared_blks_hit: Option<u64>,
+    pub shared_blks_read: Option<u64>,
+    pub temp_blks_written: Option<u64>,
+}
+
+impl CounterTotals {
+    fn presence_matches(&self, other: &Self) -> bool {
+        self.rows_examined.is_some() == other.rows_examined.is_some()
+            && self.rows_sent.is_some() == other.rows_sent.is_some()
+            && self.no_index_used.is_some() == other.no_index_used.is_some()
+            && self.tmp_disk_tables.is_some() == other.tmp_disk_tables.is_some()
+            && self.sort_merge_passes.is_some() == other.sort_merge_passes.is_some()
+            && self.shared_blks_hit.is_some() == other.shared_blks_hit.is_some()
+            && self.shared_blks_read.is_some() == other.shared_blks_read.is_some()
+            && self.temp_blks_written.is_some() == other.temp_blks_written.is_some()
+    }
+
+    fn add_assign(&mut self, other: &Self) {
+        self.calls = self.calls.saturating_add(other.calls);
+        self.time_ms += other.time_ms;
+        self.rows_examined = add_opt_u64(self.rows_examined, other.rows_examined);
+        self.rows_sent = add_opt_u64(self.rows_sent, other.rows_sent);
+        self.no_index_used = add_opt_u64(self.no_index_used, other.no_index_used);
+        self.tmp_disk_tables = add_opt_u64(self.tmp_disk_tables, other.tmp_disk_tables);
+        self.sort_merge_passes = add_opt_u64(self.sort_merge_passes, other.sort_merge_passes);
+        self.shared_blks_hit = add_opt_u64(self.shared_blks_hit, other.shared_blks_hit);
+        self.shared_blks_read = add_opt_u64(self.shared_blks_read, other.shared_blks_read);
+        self.temp_blks_written = add_opt_u64(self.temp_blks_written, other.temp_blks_written);
+    }
+
+    fn mean_latency_ms(&self) -> Option<f64> {
+        (self.calls > 0).then_some(self.time_ms / self.calls as f64)
+    }
+
+    fn rows_examined_per_call(&self) -> Option<f64> {
+        (self.calls > 0).then_some(self.rows_examined? as f64 / self.calls as f64)
+    }
+
+    fn rows_examined_per_sent(&self) -> Option<f64> {
+        let examined = self.rows_examined?;
+        let sent = self.rows_sent?;
+        (sent > 0).then_some(examined as f64 / sent as f64)
+    }
+
+    fn no_index_pct(&self) -> Option<f64> {
+        (self.calls > 0)
+            .then_some((self.no_index_used? as f64 / self.calls as f64 * 100.0).min(100.0))
+    }
+
+    fn tmp_disk_per_call(&self) -> Option<f64> {
+        (self.calls > 0).then_some(self.tmp_disk_tables? as f64 / self.calls as f64)
+    }
+
+    fn sort_merges_per_call(&self) -> Option<f64> {
+        (self.calls > 0).then_some(self.sort_merge_passes? as f64 / self.calls as f64)
+    }
+
+    fn blocks_per_call(&self) -> Option<f64> {
+        if self.calls == 0 {
+            return None;
+        }
+        match (self.shared_blks_hit, self.shared_blks_read) {
+            (Some(h), Some(r)) => Some(h.saturating_add(r) as f64 / self.calls as f64),
+            _ => None,
+        }
+    }
+
+    fn cache_hit_pct(&self) -> Option<f64> {
+        let hit = self.shared_blks_hit?;
+        let read = self.shared_blks_read?;
+        let total = hit.saturating_add(read);
+        (total > 0).then_some(hit as f64 * 100.0 / total as f64)
+    }
+
+    fn temp_blks_per_call(&self) -> Option<f64> {
+        (self.calls > 0).then_some(self.temp_blks_written? as f64 / self.calls as f64)
+    }
+
+    fn primary_work_per_call(&self) -> Option<f64> {
+        self.rows_examined_per_call()
+            .or_else(|| self.blocks_per_call())
     }
 }
 
@@ -89,63 +212,61 @@ pub struct CounterDelta {
 }
 
 impl CounterDelta {
-    pub fn mean_latency_ms(&self) -> f64 {
-        if self.calls == 0 {
-            0.0
-        } else {
-            self.time_ms / self.calls as f64
+    fn totals(&self) -> CounterTotals {
+        CounterTotals {
+            calls: self.calls,
+            time_ms: self.time_ms,
+            rows_examined: self.rows_examined,
+            rows_sent: self.rows_sent,
+            no_index_used: self.no_index_used,
+            tmp_disk_tables: self.tmp_disk_tables,
+            sort_merge_passes: self.sort_merge_passes,
+            shared_blks_hit: self.shared_blks_hit,
+            shared_blks_read: self.shared_blks_read,
+            temp_blks_written: self.temp_blks_written,
         }
+    }
+
+    pub fn mean_latency_ms(&self) -> f64 {
+        self.totals().mean_latency_ms().unwrap_or(0.0)
     }
 
     pub fn rows_examined_per_call(&self) -> Option<f64> {
-        (self.calls > 0).then_some(self.rows_examined? as f64 / self.calls as f64)
+        self.totals().rows_examined_per_call()
     }
 
     pub fn rows_examined_per_sent(&self) -> Option<f64> {
-        let examined = self.rows_examined?;
-        let sent = self.rows_sent?;
-        (sent > 0).then_some(examined as f64 / sent as f64)
+        self.totals().rows_examined_per_sent()
     }
 
     pub fn no_index_pct(&self) -> Option<f64> {
-        (self.calls > 0)
-            .then_some((self.no_index_used? as f64 / self.calls as f64 * 100.0).min(100.0))
+        self.totals().no_index_pct()
     }
 
     pub fn tmp_disk_per_call(&self) -> Option<f64> {
-        (self.calls > 0).then_some(self.tmp_disk_tables? as f64 / self.calls as f64)
+        self.totals().tmp_disk_per_call()
     }
 
     pub fn sort_merges_per_call(&self) -> Option<f64> {
-        (self.calls > 0).then_some(self.sort_merge_passes? as f64 / self.calls as f64)
+        self.totals().sort_merges_per_call()
     }
 
     pub fn blocks_per_call(&self) -> Option<f64> {
-        if self.calls == 0 {
-            return None;
-        }
-        match (self.shared_blks_hit, self.shared_blks_read) {
-            (Some(h), Some(r)) => Some((h + r) as f64 / self.calls as f64),
-            _ => None,
-        }
+        self.totals().blocks_per_call()
     }
 
     pub fn cache_hit_pct(&self) -> Option<f64> {
-        let hit = self.shared_blks_hit?;
-        let read = self.shared_blks_read?;
-        let total = hit + read;
-        (total > 0).then_some(hit as f64 * 100.0 / total as f64)
+        self.totals().cache_hit_pct()
     }
 
     pub fn temp_blks_per_call(&self) -> Option<f64> {
-        (self.calls > 0).then_some(self.temp_blks_written? as f64 / self.calls as f64)
+        self.totals().temp_blks_per_call()
     }
 
     /// Primary "work per execution" metric used as a drift anchor:
     /// MySQL `rows_examined / call`, or PostgreSQL `blocks / call`.
     pub fn primary_work_per_call(&self) -> Option<f64> {
-        self.rows_examined_per_call()
-            .or_else(|| self.blocks_per_call())
+        self.totals().primary_work_per_call()
     }
 }
 
@@ -173,8 +294,8 @@ pub fn diff_counters(prev: &RawCounters, curr: &RawCounters) -> DeltaOutcome {
         return DeltaOutcome::Reset;
     };
     let time_ms = curr.total_time_ms - prev.total_time_ms;
-    // Allow tiny floating-point jitter around 0, but reject genuine drops.
-    if time_ms < -1e-3 {
+    // Allow tiny floating-point jitter around 0, but reject NaN/inf and genuine drops.
+    if !time_ms.is_finite() || time_ms < -1e-3 {
         return DeltaOutcome::Reset;
     }
     let time_ms = time_ms.max(0.0);
@@ -265,14 +386,7 @@ fn add_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 }
 
 fn counter_presence_matches(open: &MetricSegment, delta: &CounterDelta) -> bool {
-    open.rows_examined.is_some() == delta.rows_examined.is_some()
-        && open.rows_sent.is_some() == delta.rows_sent.is_some()
-        && open.no_index_used.is_some() == delta.no_index_used.is_some()
-        && open.tmp_disk_tables.is_some() == delta.tmp_disk_tables.is_some()
-        && open.sort_merge_passes.is_some() == delta.sort_merge_passes.is_some()
-        && open.shared_blks_hit.is_some() == delta.shared_blks_hit.is_some()
-        && open.shared_blks_read.is_some() == delta.shared_blks_read.is_some()
-        && open.temp_blks_written.is_some() == delta.temp_blks_written.is_some()
+    open.totals().presence_matches(&delta.totals())
 }
 
 impl MetricSegment {
@@ -324,6 +438,38 @@ impl MetricSegment {
         }
     }
 
+    fn totals(&self) -> CounterTotals {
+        CounterTotals {
+            calls: self.calls,
+            time_ms: self.time_ms,
+            rows_examined: self.rows_examined,
+            rows_sent: self.rows_sent,
+            no_index_used: self.no_index_used,
+            tmp_disk_tables: self.tmp_disk_tables,
+            sort_merge_passes: self.sort_merge_passes,
+            shared_blks_hit: self.shared_blks_hit,
+            shared_blks_read: self.shared_blks_read,
+            temp_blks_written: self.temp_blks_written,
+        }
+    }
+
+    fn apply_totals(&mut self, totals: CounterTotals) {
+        self.calls = totals.calls;
+        self.time_ms = totals.time_ms;
+        self.rows_examined = totals.rows_examined;
+        self.rows_sent = totals.rows_sent;
+        self.no_index_used = totals.no_index_used;
+        self.tmp_disk_tables = totals.tmp_disk_tables;
+        self.sort_merge_passes = totals.sort_merge_passes;
+        self.shared_blks_hit = totals.shared_blks_hit;
+        self.shared_blks_read = totals.shared_blks_read;
+        self.temp_blks_written = totals.temp_blks_written;
+    }
+
+    fn active_totals(&self) -> Option<CounterTotals> {
+        (!self.is_reset).then(|| self.totals())
+    }
+
     /// Fold another similar interval into this segment losslessly.
     pub fn merge_delta(&mut self, delta: &CounterDelta, ended_at: i64) {
         debug_assert!(!self.is_reset, "cannot merge a delta into a reset marker");
@@ -333,20 +479,13 @@ impl MetricSegment {
         self.ended_at = self.ended_at.max(ended_at);
         self.sample_count = self.sample_count.saturating_add(1);
         self.elapsed_secs += delta.elapsed_secs;
-        self.calls = self.calls.saturating_add(delta.calls);
-        self.time_ms += delta.time_ms;
-        self.rows_examined = add_opt_u64(self.rows_examined, delta.rows_examined);
-        self.rows_sent = add_opt_u64(self.rows_sent, delta.rows_sent);
-        self.no_index_used = add_opt_u64(self.no_index_used, delta.no_index_used);
-        self.tmp_disk_tables = add_opt_u64(self.tmp_disk_tables, delta.tmp_disk_tables);
-        self.sort_merge_passes = add_opt_u64(self.sort_merge_passes, delta.sort_merge_passes);
-        self.shared_blks_hit = add_opt_u64(self.shared_blks_hit, delta.shared_blks_hit);
-        self.shared_blks_read = add_opt_u64(self.shared_blks_read, delta.shared_blks_read);
-        self.temp_blks_written = add_opt_u64(self.temp_blks_written, delta.temp_blks_written);
+        let mut totals = self.totals();
+        totals.add_assign(&delta.totals());
+        self.apply_totals(totals);
     }
 
     pub fn mean_latency_ms(&self) -> Option<f64> {
-        (!self.is_reset && self.calls > 0).then_some(self.time_ms / self.calls as f64)
+        self.active_totals()?.mean_latency_ms()
     }
 
     pub fn calls_per_sec(&self) -> Option<f64> {
@@ -355,61 +494,39 @@ impl MetricSegment {
     }
 
     pub fn rows_examined_per_call(&self) -> Option<f64> {
-        (!self.is_reset && self.calls > 0).then_some(self.rows_examined? as f64 / self.calls as f64)
+        self.active_totals()?.rows_examined_per_call()
     }
 
     pub fn rows_examined_per_sent(&self) -> Option<f64> {
-        if self.is_reset {
-            return None;
-        }
-        let examined = self.rows_examined?;
-        let sent = self.rows_sent?;
-        (sent > 0).then_some(examined as f64 / sent as f64)
+        self.active_totals()?.rows_examined_per_sent()
     }
 
     pub fn no_index_pct(&self) -> Option<f64> {
-        (!self.is_reset && self.calls > 0)
-            .then_some((self.no_index_used? as f64 / self.calls as f64 * 100.0).min(100.0))
+        self.active_totals()?.no_index_pct()
     }
 
     pub fn tmp_disk_per_call(&self) -> Option<f64> {
-        (!self.is_reset && self.calls > 0)
-            .then_some(self.tmp_disk_tables? as f64 / self.calls as f64)
+        self.active_totals()?.tmp_disk_per_call()
     }
 
     pub fn sort_merges_per_call(&self) -> Option<f64> {
-        (!self.is_reset && self.calls > 0)
-            .then_some(self.sort_merge_passes? as f64 / self.calls as f64)
+        self.active_totals()?.sort_merges_per_call()
     }
 
     pub fn blocks_per_call(&self) -> Option<f64> {
-        if self.is_reset || self.calls == 0 {
-            return None;
-        }
-        match (self.shared_blks_hit, self.shared_blks_read) {
-            (Some(h), Some(r)) => Some((h + r) as f64 / self.calls as f64),
-            _ => None,
-        }
+        self.active_totals()?.blocks_per_call()
     }
 
     pub fn cache_hit_pct(&self) -> Option<f64> {
-        if self.is_reset {
-            return None;
-        }
-        let hit = self.shared_blks_hit?;
-        let read = self.shared_blks_read?;
-        let total = hit + read;
-        (total > 0).then_some(hit as f64 * 100.0 / total as f64)
+        self.active_totals()?.cache_hit_pct()
     }
 
     pub fn temp_blks_per_call(&self) -> Option<f64> {
-        (!self.is_reset && self.calls > 0)
-            .then_some(self.temp_blks_written? as f64 / self.calls as f64)
+        self.active_totals()?.temp_blks_per_call()
     }
 
     pub fn primary_work_per_call(&self) -> Option<f64> {
-        self.rows_examined_per_call()
-            .or_else(|| self.blocks_per_call())
+        self.active_totals()?.primary_work_per_call()
     }
 
     pub fn metric_value(&self, metric: HistoryMetric) -> Option<f64> {
@@ -563,14 +680,14 @@ impl HistoryMetric {
     pub fn is_available_for(self, metrics: Metrics) -> bool {
         match self {
             HistoryMetric::MeanLatency | HistoryMetric::CallsPerSec => true,
-            HistoryMetric::RowsExaminedPerCall
-            | HistoryMetric::RowsExaminedPerSent
-            | HistoryMetric::NoIndexPct
-            | HistoryMetric::TmpDiskPerCall
-            | HistoryMetric::SortMergesPerCall => metrics.mysql(),
-            HistoryMetric::BlocksPerCall
-            | HistoryMetric::CacheHitPct
-            | HistoryMetric::TempBlksPerCall => metrics.postgres(),
+            HistoryMetric::RowsExaminedPerCall | HistoryMetric::RowsExaminedPerSent => {
+                metrics.rows_examined()
+            }
+            HistoryMetric::NoIndexPct => metrics.no_index_used(),
+            HistoryMetric::TmpDiskPerCall => metrics.tmp_disk_tables(),
+            HistoryMetric::SortMergesPerCall => metrics.sort_merge_passes(),
+            HistoryMetric::BlocksPerCall | HistoryMetric::CacheHitPct => metrics.shared_blocks(),
+            HistoryMetric::TempBlksPerCall => metrics.temp_blocks(),
         }
     }
 
@@ -766,27 +883,39 @@ impl PlanSignature {
     }
 
     /// Canonical textual representation fed into the structural hash.
-    pub fn canonical_text(&self) -> String {
+    /// Each string field is length-prefixed (`len:val`) so quoted SQL
+    /// identifiers containing delimiters (`|`, `,`, `\n`) cannot collide.
+    pub(crate) fn canonical_text(&self) -> String {
+        fn push_tagged(out: &mut String, tag: &str, val: &str) {
+            out.push_str(&format!("|{tag}={}:{val}", val.len()));
+        }
         let mut out = String::new();
         for step in &self.steps {
-            out.push_str(&format!("d={}|op={}", step.depth, step.op));
+            out.push_str(&format!("d={}", step.depth));
+            push_tagged(&mut out, "op", &step.op);
             if let Some(table) = &step.table {
-                out.push_str(&format!("|t={table}"));
+                push_tagged(&mut out, "t", table);
             }
             if let Some(access) = &step.access {
-                out.push_str(&format!("|a={access}"));
+                push_tagged(&mut out, "a", access);
             }
             if let Some(index) = &step.index {
-                out.push_str(&format!("|k={index}"));
+                push_tagged(&mut out, "k", index);
             }
             if !step.key_parts.is_empty() {
-                out.push_str(&format!("|kp={}", step.key_parts.join(",")));
+                out.push_str(&format!("|kp={}", step.key_parts.len()));
+                for kp in &step.key_parts {
+                    out.push_str(&format!(",{}:{kp}", kp.len()));
+                }
             }
             if !step.flags.is_empty() {
                 let mut flags = step.flags.clone();
                 flags.sort();
                 flags.dedup();
-                out.push_str(&format!("|f={}", flags.join(",")));
+                out.push_str(&format!("|f={}", flags.len()));
+                for f in &flags {
+                    out.push_str(&format!(",{}:{f}", f.len()));
+                }
             }
             out.push('\n');
         }
@@ -968,44 +1097,43 @@ pub fn diff_signatures(old: &PlanSignature, new: &PlanSignature) -> Vec<String> 
     changes
 }
 
+fn aggregate_segments<'a>(
+    iter: impl Iterator<Item = &'a MetricSegment>,
+) -> Option<MetricSegment> {
+    let mut acc: Option<MetricSegment> = None;
+    for seg in iter {
+        if seg.is_reset || seg.calls == 0 {
+            continue;
+        }
+        match &mut acc {
+            None => acc = Some(seg.clone()),
+            Some(total) => {
+                total.ended_at = total.ended_at.max(seg.ended_at);
+                total.sample_count = total.sample_count.saturating_add(seg.sample_count);
+                total.elapsed_secs += seg.elapsed_secs;
+                let mut totals = total.totals();
+                totals.add_assign(&seg.totals());
+                total.apply_totals(totals);
+            }
+        }
+    }
+    acc
+}
+
 /// Summarize before-vs-after weighted averages across a plan-change timestamp.
 pub fn before_after_summary(
     segments: &[MetricSegment],
     at_ts: i64,
     metrics: Metrics,
 ) -> Option<String> {
-    let aggregate = |iter: Box<dyn Iterator<Item = &MetricSegment> + '_>| -> Option<MetricSegment> {
-        let mut acc: Option<MetricSegment> = None;
-        for seg in iter {
-            if seg.is_reset || seg.calls == 0 {
-                continue;
-            }
-            match &mut acc {
-                None => acc = Some(seg.clone()),
-                Some(total) => {
-                    total.calls = total.calls.saturating_add(seg.calls);
-                    total.time_ms += seg.time_ms;
-                    total.elapsed_secs += seg.elapsed_secs;
-                    total.rows_examined = add_opt_u64(total.rows_examined, seg.rows_examined);
-                    total.rows_sent = add_opt_u64(total.rows_sent, seg.rows_sent);
-                    total.no_index_used = add_opt_u64(total.no_index_used, seg.no_index_used);
-                    total.shared_blks_hit = add_opt_u64(total.shared_blks_hit, seg.shared_blks_hit);
-                    total.shared_blks_read =
-                        add_opt_u64(total.shared_blks_read, seg.shared_blks_read);
-                }
-            }
-        }
-        acc
-    };
-
-    let before = aggregate(Box::new(segments.iter().filter(|s| s.ended_at <= at_ts)))?;
-    let after = aggregate(Box::new(segments.iter().filter(|s| s.started_at >= at_ts)))?;
+    let before = aggregate_segments(segments.iter().filter(|s| s.ended_at <= at_ts))?;
+    let after = aggregate_segments(segments.iter().filter(|s| s.started_at >= at_ts))?;
 
     let mut parts = Vec::new();
     if let (Some(a), Some(b)) = (before.mean_latency_ms(), after.mean_latency_ms()) {
         parts.push(format!("mean {} → {}", fmt_ms(a), fmt_ms(b)));
     }
-    if metrics.mysql()
+    if metrics.rows_examined()
         && let (Some(a), Some(b)) = (
             before.rows_examined_per_call(),
             after.rows_examined_per_call(),
@@ -1016,7 +1144,8 @@ pub fn before_after_summary(
             HistoryMetric::RowsExaminedPerCall.format_value(a),
             HistoryMetric::RowsExaminedPerCall.format_value(b)
         ));
-    } else if metrics.postgres()
+    }
+    if metrics.shared_blocks()
         && let (Some(a), Some(b)) = (before.blocks_per_call(), after.blocks_per_call())
     {
         parts.push(format!(
@@ -1402,5 +1531,80 @@ mod tests {
             ..Default::default()
         };
         assert!(!should_merge_segment(&open, &missing_counter, 1_060, false));
+    }
+
+    #[test]
+    fn plan_signature_avoids_delimiter_collisions() {
+        let sig_a = PlanSignature {
+            steps: vec![PlanStep {
+                depth: 0,
+                op: "Seq Scan".into(),
+                table: Some("a|b".into()),
+                access: Some("c".into()),
+                index: None,
+                key_parts: Vec::new(),
+                flags: Vec::new(),
+            }],
+        };
+        let sig_b = PlanSignature {
+            steps: vec![PlanStep {
+                depth: 0,
+                op: "Seq Scan".into(),
+                table: Some("a".into()),
+                access: Some("b|c".into()),
+                index: None,
+                key_parts: Vec::new(),
+                flags: Vec::new(),
+            }],
+        };
+        assert_ne!(sig_a.canonical_text(), sig_b.canonical_text());
+        assert_ne!(sig_a.hash(), sig_b.hash());
+    }
+
+    #[test]
+    fn diff_counters_treats_non_finite_time_as_reset() {
+        let prev = RawCounters {
+            captured_at: 100,
+            calls: 10,
+            total_time_ms: 50.0,
+            ..Default::default()
+        };
+        let curr = RawCounters {
+            captured_at: 110,
+            calls: 15,
+            total_time_ms: f64::NAN,
+            ..Default::default()
+        };
+        assert!(matches!(diff_counters(&prev, &curr), DeltaOutcome::Reset));
+    }
+
+    #[test]
+    fn before_after_summary_shows_pg_blocks_under_metrics_all() {
+        let before = MetricSegment::from_delta(
+            1_000,
+            2_000,
+            &CounterDelta {
+                elapsed_secs: 1_000.0,
+                calls: 100,
+                time_ms: 5_000.0,
+                shared_blks_hit: Some(9_000),
+                shared_blks_read: Some(1_000),
+                ..Default::default()
+            },
+        );
+        let after = MetricSegment::from_delta(
+            2_100,
+            3_100,
+            &CounterDelta {
+                elapsed_secs: 1_000.0,
+                calls: 100,
+                time_ms: 500.0,
+                shared_blks_hit: Some(900),
+                shared_blks_read: Some(100),
+                ..Default::default()
+            },
+        );
+        let summary = before_after_summary(&[before, after], 2_050, Metrics::ALL).unwrap();
+        assert!(summary.contains("blks/call"), "{summary}");
     }
 }

@@ -78,7 +78,9 @@ pub fn fmt_cost(cost: f64) -> String {
 }
 
 pub fn fmt_ms(ms: f64) -> String {
-    if ms >= 60_000.0 {
+    if !ms.is_finite() {
+        "—".into()
+    } else if ms >= 60_000.0 {
         format!("{:.1} min", ms / 60_000.0)
     } else if ms >= 1_000.0 {
         format!("{:.2} s", ms / 1_000.0)
@@ -115,6 +117,9 @@ mod tests {
         assert_eq!(fmt_int(1234567), "1 234 567");
         assert_eq!(fmt_ms(0.0), "0 ms");
         assert_eq!(fmt_ms(2500.0), "2.50 s");
+        assert_eq!(fmt_ms(f64::NAN), "—");
+        assert_eq!(fmt_ms(f64::INFINITY), "—");
+        assert_eq!(fmt_ms(f64::NEG_INFINITY), "—");
         assert_eq!(fmt_compact(999), "999");
         assert_eq!(fmt_compact(18_422), "18.4K");
         assert_eq!(fmt_compact(1_284_402), "1.28M");

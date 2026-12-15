@@ -25,10 +25,7 @@ pub enum DbRequest {
     Queries,
     Sessions,
     Explain(Box<QueryRow>),
-    ExplainForHistory {
-        query_id: i64,
-        row: Box<QueryRow>,
-    },
+    ExplainForHistory(Box<QueryRow>),
     Schemas {
         tables: Vec<String>,
         default_schema: Option<String>,
@@ -40,10 +37,7 @@ pub enum DbPayload {
     Queries(Vec<QueryRow>),
     Sessions(Vec<SessionRow>),
     Plan(Box<PlanReport>),
-    HistoryPlan {
-        query_id: i64,
-        report: Box<PlanReport>,
-    },
+    HistoryPlan(Box<PlanReport>),
     Schemas(Vec<TableSchema>),
 }
 
@@ -186,12 +180,9 @@ fn execute(source: &mut dyn QuerySource, id: RequestId, request: DbRequest) -> D
         DbRequest::Explain(row) => source
             .explain_query(&row)
             .map(|plan| DbPayload::Plan(Box::new(plan))),
-        DbRequest::ExplainForHistory { query_id, row } => source
+        DbRequest::ExplainForHistory(row) => source
             .explain_for_history(&row)
-            .map(|plan| DbPayload::HistoryPlan {
-                query_id,
-                report: Box::new(plan),
-            }),
+            .map(|plan| DbPayload::HistoryPlan(Box::new(plan))),
         DbRequest::Schemas {
             tables,
             default_schema,

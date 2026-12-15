@@ -66,7 +66,6 @@ pub struct QueryScan {
 pub const STEP_PALETTE_LEN: usize = 12;
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct AttributionStep {
     /// 1-based, in plan order (root first).
     pub number: usize,
@@ -75,11 +74,9 @@ pub struct AttributionStep {
     pub short_label: String,
     pub percent: f64,
     pub line_index: Option<usize>,
-    pub depth: usize,
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct StepTag {
     pub number: usize,
     pub short_label: String,
@@ -87,18 +84,13 @@ pub struct StepTag {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct AttributedRegion {
     pub span: ByteSpan,
     pub priority: RegionPriority,
-    pub percent: f64,
     pub primary_step: Option<usize>,
-    pub label: String,
-    pub associated: bool,
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct AttributionEntry {
     pub label: String,
     pub percent: f64,
@@ -333,7 +325,7 @@ fn scan_clauses(sql: &str, tokens: &[Token]) -> Vec<ClauseRange> {
             "JOIN" | "STRAIGHT_JOIN" => (ClauseKind::JoinOn, JOIN_STOPS, index + 1),
             _ => continue,
         };
-        let end = next_stop(sql, tokens, start_index, stops).unwrap_or(sql.len());
+        let end = next_stop(tokens, start_index, stops).unwrap_or(sql.len());
         let span = trim_span(
             sql,
             ByteSpan {
@@ -368,8 +360,7 @@ fn next_word(tokens: &[Token], index: usize, upper: &str) -> bool {
         .is_some_and(|token| token.depth == 0 && token.is_word(upper))
 }
 
-fn next_stop(sql: &str, tokens: &[Token], start: usize, stops: &[&str]) -> Option<usize> {
-    let _ = sql;
+fn next_stop(tokens: &[Token], start: usize, stops: &[&str]) -> Option<usize> {
     for token in &tokens[start.min(tokens.len())..] {
         if token.depth != 0 || token.kind != TokenKind::Word {
             continue;
@@ -427,7 +418,6 @@ pub fn attribute_query(sql: &str, report: &PlanReport) -> Option<Attribution> {
             short_label: short_step_label(node),
             percent: node.percent.unwrap_or(0.0),
             line_index: node.line_index,
-            depth: node.depth,
         });
     }
 
@@ -476,7 +466,6 @@ pub fn attribute_query(sql: &str, report: &PlanReport) -> Option<Attribution> {
                 }
             }
             PlanNodeKind::Join => {
-                let before = primary_nodes.len();
                 for (index, clause) in scan.clauses.iter().enumerate() {
                     if clause.kind == ClauseKind::JoinOn {
                         clause_aggregates
@@ -493,7 +482,6 @@ pub fn attribute_query(sql: &str, report: &PlanReport) -> Option<Attribution> {
                 }) {
                     primary_nodes.insert(node.id);
                 }
-                let _ = before;
             }
             PlanNodeKind::Aggregate => {
                 if let Some(index) = first_clause(&scan.clauses, ClauseKind::GroupBy)
@@ -555,6 +543,7 @@ pub fn attribute_query(sql: &str, report: &PlanReport) -> Option<Attribution> {
 
     let mut logical = Vec::new();
     let mut entries = Vec::new();
+    let sql_tokens = tokenize(sql);
 
     for (index, aggregate) in &table_aggregates {
         let table = &scan.tables[*index];
@@ -567,22 +556,18 @@ pub fn attribute_query(sql: &str, report: &PlanReport) -> Option<Attribution> {
             span: table.span,
             priority: RegionPriority::Table,
             percent,
-            label: label.clone(),
             primary_step,
-            associated: false,
         });
         if let Some(alias_span) = table.alias_span {
             logical.push(RegionDraft {
                 span: alias_span,
                 priority: RegionPriority::Table,
                 percent,
-                label: label.clone(),
                 primary_step,
-                associated: false,
             });
         }
         if let Some(alias) = &table.alias {
-            for token in &tokenize(sql) {
+            for token in &sql_tokens {
                 if matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdent)
                     && token.value(sql).eq_ignore_ascii_case(alias)
                 {
@@ -593,9 +578,7 @@ pub fn attribute_query(sql: &str, report: &PlanReport) -> Option<Attribution> {
                         },
                         priority: RegionPriority::Table,
                         percent,
-                        label: label.clone(),
                         primary_step,
-                        associated: false,
                     });
                 }
             }
@@ -623,9 +606,7 @@ pub fn attribute_query(sql: &str, report: &PlanReport) -> Option<Attribution> {
                 _ => RegionPriority::Clause,
             },
             percent,
-            label: label.clone(),
             primary_step,
-            associated: aggregate.associated,
         });
         entries.push(AttributionEntry {
             label,
@@ -706,9 +687,7 @@ struct RegionDraft {
     span: ByteSpan,
     priority: RegionPriority,
     percent: f64,
-    label: String,
     primary_step: Option<usize>,
-    associated: bool,
 }
 
 enum TableMatch {
@@ -881,10 +860,7 @@ fn paint_regions(sql_len: usize, logical: &[RegionDraft]) -> Vec<AttributedRegio
         regions.push(AttributedRegion {
             span: ByteSpan { start, end: index },
             priority: draft.priority,
-            percent: draft.percent,
             primary_step: draft.primary_step,
-            label: draft.label.clone(),
-            associated: draft.associated,
         });
     }
     regions

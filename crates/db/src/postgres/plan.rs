@@ -2,7 +2,7 @@
 
 use crate::plan_common::{
     MAX_PLAN_LINES, cap_plan_lines, estimated_rows, finalize_plan_nodes, json_detail, json_f64,
-    json_str, json_text_list, json_u64, sum_root_costs,
+    json_str, json_u64, sum_root_costs,
 };
 use anyhow::{Result, bail};
 use qprof_core::fmt::fmt_int;
@@ -288,10 +288,7 @@ fn build_postgres_json_node(
         node_type,
         relation: json_str(node, "Relation Name"),
         alias: json_str(node, "Alias"),
-        index: json_str(node, "Index Name"),
         conditions,
-        sort_keys: json_text_list(node, "Sort Key"),
-        group_keys: json_text_list(node, "Group Key"),
     });
     children.push(Vec::new());
 
