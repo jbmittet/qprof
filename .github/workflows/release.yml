@@ -20,7 +20,7 @@ jobs:
       prerelease: ${{ steps.check.outputs.prerelease }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Check tag against workspace version
         id: check
@@ -61,7 +61,7 @@ jobs:
             os: ubuntu-24.04-arm
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install OpenSSL build dependencies (Linux)
         if: runner.os == 'Linux'
@@ -172,7 +172,7 @@ jobs:
 
       - name: Checkout jbmittet/homebrew-tap
         if: steps.tap_auth.outputs.enabled == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: jbmittet/homebrew-tap
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
